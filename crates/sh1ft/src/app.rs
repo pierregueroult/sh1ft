@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use gpui::{Context, Entity, Window, div, prelude::*, rgb};
 
 use crate::core::{CorePaths, ensure_core, hc_binary, login_env};
+use crate::settings::AgentPath;
 use crate::window::{WindowSettings, WorkspaceWindow};
 use crate::workspace::Workspace;
 
@@ -31,13 +32,18 @@ impl Root {
                 .get("HOME")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| paths.root.clone());
-            anyhow::Ok((client, paths, shell, home))
+            let path = env.get("PATH").cloned();
+            anyhow::Ok((client, paths, shell, home, path))
         });
         cx.spawn_in(window, async move |this, cx| {
             let result = connecting.await;
             let _ = this.update_in(cx, |root, window, cx| {
                 root.state = match result {
-                    Ok((client, paths, shell, home)) => {
+                    Ok((client, paths, shell, home, path)) => {
+                        // Agents are found where the login shell finds them.
+                        if let Some(path) = path {
+                            cx.set_global(AgentPath(path.into()));
+                        }
                         let ui_path = paths.root.join("ui.json");
                         let workspace = Workspace::load(&ui_path);
                         let settings = WindowSettings {

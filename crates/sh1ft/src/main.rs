@@ -11,6 +11,7 @@ fn main() {
         sh1ft::window::bind_keys(cx);
         cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
         cx.on_action(|_: &Quit, cx| cx.quit());
+        sh1ft::settings::init(cx);
         // Closing the window quits; terminals keep running in the core.
         cx.on_window_closed(|cx| {
             if cx.windows().is_empty() {

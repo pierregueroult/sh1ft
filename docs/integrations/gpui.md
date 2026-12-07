@@ -84,3 +84,16 @@ half cell.
   (`esc`, `shift+z`...); screenshots with `screencapture -l <window id>` of the app's window only.
 - A window manager may resize the window at launch; zsh redraws its prompt on resize and may
   overwrite the lines just above it, as in any terminal.
+
+## Settings window (`crates/sh1ft/src/settings.rs`)
+
+- `cmd-,` dispatches `OpenSettings`; no window handles it, so it reaches the app-level handler
+  (`settings::init`), deferred with `cx.defer`: while a key is dispatched its window is taken
+  out of the app, so from the settings window itself `WindowHandle::update` fails. One settings
+  window at most: its handle lives in a GPUI global, and opening again
+  brings it forward and checks the agents again (`WindowHandle::update` fails once it is closed).
+- Each agent's `--version` runs on the background executor, all three at once, and each row says
+  "Checking…" until its answer arrives; a generation counter drops answers from an older check.
+- Agents are looked up in the login shell's `PATH` (global `AgentPath`, set once the core is
+  ready), else the app's own `PATH`, which under Finder is only `/usr/bin:/bin:/usr/sbin:/sbin`.
+- `cmd-w` (`CloseTerminal`) closes the settings window when it has the focus.

@@ -4940,6 +4940,7 @@ dependencies = [
  "gpui",
  "serde",
  "serde_json",
+ "sh1ft-agents",
  "sh1ft-hc",
  "sh1ft-term",
  "smol",

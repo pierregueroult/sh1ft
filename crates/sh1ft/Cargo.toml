@@ -11,6 +11,7 @@ futures = "0.3"
 gpui = "=0.2.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sh1ft-agents = { path = "../sh1ft-agents" }
 sh1ft-hc = { path = "../sh1ft-hc" }
 sh1ft-term = { path = "../sh1ft-term" }
 smol = "2"
