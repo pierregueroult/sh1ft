@@ -1,7 +1,7 @@
 # Architecture overview
 
-Status: proof of concept. Facts below were checked against the vendored sources and the
-headless spike ([spikes/01-headless-attach.md](../spikes/01-headless-attach.md)).
+Status: proof of concept. Facts below were checked against the vendored sources and the spikes
+([01 headless attach](../spikes/01-headless-attach.md), [02 GPUI terminal](../spikes/02-gpui-terminal.md)).
 
 ## Processes
 

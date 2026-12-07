@@ -12,7 +12,9 @@ through `GHOSTTY_SOURCE_DIR` (set in `.cargo/config.toml`).
   `mode`, `scrollbar`, `kitty_keyboard_flags`, colors...
 - `fmt::Formatter` with `Format::Plain | Vt | Html`: dumps the active screen as text
   (used by the spike to check screens).
-- `render::RenderState`: what a renderer reads to draw cells. To be used by the GPUI step.
+- `render::RenderState`: what a renderer reads to draw cells. `update(&terminal)` gives a snapshot
+  with `colors()`, `cursor_visible()`, `cursor_viewport()`; `RowIterator` / `CellIterator` walk it,
+  and each cell resolves `fg_color()`, `bg_color()`, `style()`, `graphemes_utf8()`. Used by spike 02.
 - `key`, `mouse`, `focus`, `paste` encoders: turn UI events into the bytes the program expects,
   following its current modes.
 
