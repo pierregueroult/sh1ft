@@ -18,8 +18,8 @@ Move to the standalone repository once Zed publishes it.
 - The crate pulls Zed sibling crates (`gpui_macros`, `refineable`, `collections`, `util`,
   `sum_tree`, `media`, `http_client`) from crates.io; they are not vendored.
 - On macOS it renders with Metal. Shaders compile at build time with `xcrun metal`, which needs
-  Xcode and its "Metal Toolchain" component; the `runtime_shaders` feature compiles them at app
-  launch instead ([toolchain](../build/toolchain.md)).
+  Xcode and its "Metal Toolchain" component, now installed and used by default; the
+  `runtime_shaders` feature compiles them at app launch instead ([toolchain](../build/toolchain.md)).
 - Start from `repos/gpui/examples` and `repos/gpui/docs`.
 
 ## Terminal rendering (spike 02)

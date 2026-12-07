@@ -1,3 +1,7 @@
 [env]
 # Build libghostty-vt from the vendored ghostty, the commit libghostty-vt-sys pins.
 GHOSTTY_SOURCE_DIR = { value = "repos/ghostty", relative = true }
+# gpui compiles its Metal shaders with `xcrun metal`, which only Xcode (with its Metal Toolchain
+# component) provides. Point the build at Xcode without touching `xcode-select`; a DEVELOPER_DIR
+# already set in the environment wins.
+DEVELOPER_DIR = "/Applications/Xcode.app/Contents/Developer"

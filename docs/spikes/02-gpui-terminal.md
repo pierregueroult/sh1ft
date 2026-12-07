@@ -10,7 +10,7 @@ session, type into it, resize the window, quit the app and get the session back?
 ## Setup
 
 - Same isolated core as [spike 01](01-headless-attach.md).
-- Client: about 400 lines in three files, depends on `gpui` 0.2.2 (`runtime_shaders`),
+- Client: about 400 lines in three files, depends on `gpui` 0.2.2,
   `libghostty-vt` 0.2.2 and `serde_json`.
   - `core.rs`: the protocol client from spike 01, plus `attach_or_start` (attach to a named
     terminal, start it first if missing).
@@ -18,6 +18,10 @@ session, type into it, resize the window, quit the app and get the session back?
   - `keys.rs`: GPUI keystroke to bytes.
 - Input was typed through macOS System Events (`osascript ... keystroke`), so it went through
   the real GPUI key path; checks were made on window screenshots.
+- **Do not repeat blind keystrokes.** Once the spike window was not frontmost and the keystrokes
+  landed in another app. Check `unix id of first process whose frontmost is true` before typing,
+  or send test input through the core instead (`hc send <terminal> '<line>'`), which only reaches
+  the isolated terminal.
 
 ```bash
 PATH="$(brew --prefix zig@0.15)/bin:$PATH" cargo run -p gpui-terminal -- "$HC_SOCKET" [name]
@@ -50,9 +54,9 @@ PATH="$(brew --prefix zig@0.15)/bin:$PATH" cargo run -p gpui-terminal -- "$HC_SO
 
 - **Shaders need the Metal toolchain.** `gpui` compiles `shaders.metal` with `xcrun metal` at
   build time. Command Line Tools lack it, and Xcode 26 needs the separate "Metal Toolchain"
-  component (`xcodebuild -downloadComponent MetalToolchain`). The spike uses the
-  `runtime_shaders` feature instead: shaders compile at app launch, nothing to install
-  ([toolchain](../build/toolchain.md)).
+  component (`xcodebuild -downloadComponent MetalToolchain`). The spike first ran with the
+  `runtime_shaders` feature, then with precompiled shaders once the component was installed
+  (`shaders.metallib` in the build output) ([toolchain](../build/toolchain.md)).
 - **Option composes on macOS.** On the French layout, `[` and `\` need Option (with Shift):
   GPUI reports `alt = true`, the base key in `key` and the composed character in `key_char`
   (`platform/mac/events.rs`). Sending ESC + key (classic Meta) types garbage; send `key_char`

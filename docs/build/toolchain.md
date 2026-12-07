@@ -8,7 +8,7 @@ Build machine only: none of this reaches the end user
 | Rust | 1.100.1 used; herdr-core CI pins 1.95.0, libghostty-rs needs >= 1.90 | everything | rustup |
 | Zig | 0.15.x (0.15.2 tested) | client: ghostty `a887df42` built by `libghostty-vt-sys` | `brew install zig@0.15` |
 | Zig | 0.16.0 | herdr-core and its own ghostty | `brew install zig@0.16` |
-| Xcode + Metal Toolchain | optional | `gpui` compiles its Metal shaders at build time; without them use the `runtime_shaders` feature | Xcode, then `xcodebuild -downloadComponent MetalToolchain` |
+| Xcode + Metal Toolchain | Xcode 26, Metal Toolchain 17C7003j | `gpui` compiles its Metal shaders at build time (`xcrun metal`) | Xcode, then `DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer xcodebuild -downloadComponent MetalToolchain` (about 700 MB) |
 | pnpm + Node | any recent | commit hooks only | - |
 
 Both Zig formulae are keg-only: neither replaces the other, pick one per command through `PATH`.
@@ -29,6 +29,11 @@ PATH="$(brew --prefix zig@0.16)/bin:$PATH" \
 
 - `.cargo/config.toml` sets `GHOSTTY_SOURCE_DIR=repos/ghostty`, so the client compiles the
   vendored ghostty instead of fetching it.
+- `.cargo/config.toml` also sets `DEVELOPER_DIR` to Xcode, so `xcrun metal` works even when
+  `xcode-select` points at Command Line Tools. A `DEVELOPER_DIR` already in the environment wins.
+  Without Xcode or the component, `gpui`'s `runtime_shaders` feature compiles shaders at app
+  launch instead; then also export a valid `DEVELOPER_DIR` (`DEVELOPER_DIR=$(xcode-select -p)`),
+  since every build script, ghostty's Zig build included, inherits the configured one.
 - With the wrong Zig, the ghostty build stops with
   `Your Zig version v0.16.0 does not meet the required build version of v0.15.2`.
 - The ghostty build writes its package cache to `repos/ghostty/zig-pkg/` (ignored by git).
