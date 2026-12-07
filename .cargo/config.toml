@@ -1,0 +1,3 @@
+[env]
+# Build libghostty-vt from the vendored ghostty, the commit libghostty-vt-sys pins.
+GHOSTTY_SOURCE_DIR = { value = "repos/ghostty", relative = true }
