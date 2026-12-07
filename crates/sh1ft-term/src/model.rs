@@ -1,0 +1,77 @@
+//! One terminal's screen state: libghostty-vt fed with the program's output.
+
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use libghostty_vt::render::{CellIterator, RenderState, RowIterator};
+use libghostty_vt::terminal::{Options, ScrollViewport};
+use libghostty_vt::{Error, Terminal};
+
+/// Not `Send`: libghostty-vt objects stay on the thread that made them (the UI thread).
+pub struct TerminalModel {
+    pub(crate) terminal: Terminal<'static, 'static>,
+    pub(crate) render: RenderState<'static>,
+    pub(crate) rows: RowIterator<'static>,
+    pub(crate) cells: CellIterator<'static>,
+    replies: Rc<RefCell<Vec<u8>>>,
+}
+
+impl TerminalModel {
+    pub fn new(cols: u16, rows: u16, scrollback: usize) -> Result<TerminalModel, Error> {
+        let mut terminal = Terminal::new(Options {
+            cols,
+            rows,
+            max_scrollback: scrollback,
+        })?;
+        let replies = Rc::new(RefCell::new(Vec::new()));
+        let sink = Rc::clone(&replies);
+        terminal.on_pty_write(move |_, data| sink.borrow_mut().extend_from_slice(data))?;
+        Ok(TerminalModel {
+            terminal,
+            render: RenderState::new()?,
+            rows: RowIterator::new()?,
+            cells: CellIterator::new()?,
+            replies,
+        })
+    }
+
+    /// Feeds program output.
+    pub fn feed(&mut self, bytes: &[u8]) {
+        self.terminal.vt_write(bytes);
+    }
+
+    /// Bytes the terminal wants written back to the program (query answers), taken once.
+    pub fn take_replies(&mut self) -> Vec<u8> {
+        std::mem::take(&mut *self.replies.borrow_mut())
+    }
+
+    pub fn resize(&mut self, cols: u16, rows: u16, cell_w: u32, cell_h: u32) -> Result<(), Error> {
+        self.terminal.resize(cols, rows, cell_w, cell_h)
+    }
+
+    /// Scrolls the view into history (negative is up).
+    pub fn scroll(&mut self, delta_rows: isize) {
+        self.terminal
+            .scroll_viewport(ScrollViewport::Delta(delta_rows));
+    }
+
+    pub fn scroll_to_bottom(&mut self) {
+        self.terminal.scroll_viewport(ScrollViewport::Bottom);
+    }
+
+    /// The title the program set (OSC 0/2), if any.
+    pub fn title(&self) -> Option<String> {
+        self.terminal
+            .title()
+            .ok()
+            .filter(|t| !t.is_empty())
+            .map(str::to_owned)
+    }
+
+    pub fn size(&self) -> (u16, u16) {
+        (
+            self.terminal.cols().unwrap_or(0),
+            self.terminal.rows().unwrap_or(0),
+        )
+    }
+}

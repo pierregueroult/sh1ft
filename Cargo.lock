@@ -4867,6 +4867,9 @@ dependencies = [
 [[package]]
 name = "sh1ft-term"
 version = "0.0.0"
+dependencies = [
+ "libghostty-vt",
+]
 
 [[package]]
 name = "sha1_smol"
