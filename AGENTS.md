@@ -12,21 +12,22 @@ application before this integration is validated.
 
 ## Vendored Repositories
 
-This project vendors external repositories under @repos/ with `git subtree --squash`.
+This project vendors external repositories under @repos/, with `git subtree --squash` except
+for GPUI (see below).
 
 | Path | Upstream | Pinned ref |
 | --- | --- | --- |
 | `repos/herdr-core` | https://github.com/herdrdev/herdr-core | tag `v0.1.23` |
 | `repos/libghostty-rs` | https://github.com/uzaaft/libghostty-rs | tag `v0.2.2` |
 | `repos/ghostty` | https://github.com/ghostty-org/ghostty | `a887df42c56f6de86c0fe6da9c4eeca37931e083` |
-| `repos/gpui` | https://github.com/zed-industries/gpui | `8d31300b294f6acc0c5809888bd2ff29e0bb7648` (main, no tags yet) |
+| `repos/gpui` | crates.io `gpui` (source in https://github.com/zed-industries/zed) | `0.2.2` |
 
 - Use vendored repositories as read-only reference material when working with related libraries
 - Prefer examples and patterns from the vendored source code over generated guesses or web search results
 - Do not edit files under @repos/ unless explicitly asked
 - Do not import from @repos/ - application code depends on the normal Cargo dependencies
 - Each vendored ref is the exact ref the build uses: when a dependency moves in `Cargo.toml`,
-  move its subtree to the same ref in the same change, and update the table above
+  move its vendored copy to the same ref in the same change, and update the table above
 
 Library-specific pointers:
 
@@ -35,7 +36,7 @@ Library-specific pointers:
 - libghostty-vt: safe API in `repos/libghostty-rs/crates/libghostty-vt`; the reference embedder
   is `repos/libghostty-rs/example/ghostling_rs`
 - ghostty: the C API of libghostty-vt lives in `repos/ghostty/include/`
-- GPUI: read the examples in `repos/gpui` before writing any view or element
+- GPUI: read `repos/gpui/examples` and `repos/gpui/docs` before writing any view or element
 
 ### Updating a subtree
 
@@ -46,6 +47,16 @@ the whole history):
 git fetch --depth 1 --no-tags <upstream-url> <ref>
 git subtree merge --prefix=repos/<name> FETCH_HEAD --squash -m 'chore(deps): update <name> to <ref>'
 ```
+
+### GPUI is a crate snapshot, not a subtree
+
+`zed-industries/gpui` is still an empty placeholder and GPUI lives inside the Zed monorepo.
+`repos/gpui` is the extracted source of the published `gpui` crate, the exact code Cargo builds.
+Its Zed sibling crates (`gpui_macros`, `refineable`, `collections`, `util`, `sum_tree`...) are
+not vendored. To update, download `https://static.crates.io/crates/gpui/gpui-<version>.crate`,
+check its sha256 against the `cksum` of the line whose `vers` is that version in `https://index.crates.io/gp/ui/gpui`,
+then replace `repos/gpui` with the extracted folder. Move to a real subtree once the standalone
+repository is published.
 
 ## Known constraints
 
