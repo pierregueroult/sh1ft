@@ -1,4 +1,4 @@
 [workspace]
 resolver = "3"
-members = ["spikes/headless-attach"]
+members = ["spikes/headless-attach", "spikes/gpui-terminal"]
 exclude = ["repos"]
