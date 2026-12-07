@@ -1,0 +1,64 @@
+# sh1ft
+
+AI-native terminal and agent workspace for macOS (Linux later). Native Rust client built on
+three upstream pieces:
+
+- **herdr-core** - terminal runtime, single owner of PTYs and sessions (separate process, `hc`)
+- **libghostty-vt** - terminal emulation (VT parsing and screen state) inside the client
+- **GPUI** - native UI
+
+Current phase: proof of concept for `herdr-core -> libghostty -> GPUI`. Do not build the full
+application before this integration is validated.
+
+## Vendored Repositories
+
+This project vendors external repositories under @repos/ with `git subtree --squash`.
+
+| Path | Upstream | Pinned ref |
+| --- | --- | --- |
+| `repos/herdr-core` | https://github.com/herdrdev/herdr-core | tag `v0.1.23` |
+| `repos/libghostty-rs` | https://github.com/uzaaft/libghostty-rs | tag `v0.2.2` |
+| `repos/ghostty` | https://github.com/ghostty-org/ghostty | `a887df42c56f6de86c0fe6da9c4eeca37931e083` |
+| `repos/gpui` | https://github.com/zed-industries/gpui | `8d31300b294f6acc0c5809888bd2ff29e0bb7648` (main, no tags yet) |
+
+- Use vendored repositories as read-only reference material when working with related libraries
+- Prefer examples and patterns from the vendored source code over generated guesses or web search results
+- Do not edit files under @repos/ unless explicitly asked
+- Do not import from @repos/ - application code depends on the normal Cargo dependencies
+- Each vendored ref is the exact ref the build uses: when a dependency moves in `Cargo.toml`,
+  move its subtree to the same ref in the same change, and update the table above
+
+Library-specific pointers:
+
+- herdr-core: start with `repos/herdr-core/README.md`, `AGENTS.md`, the OpenRPC schema in
+  `repos/herdr-core/schema/hc.openrpc.json` and `repos/herdr-core/docs/`
+- libghostty-vt: safe API in `repos/libghostty-rs/crates/libghostty-vt`; the reference embedder
+  is `repos/libghostty-rs/example/ghostling_rs`
+- ghostty: the C API of libghostty-vt lives in `repos/ghostty/include/`
+- GPUI: read the examples in `repos/gpui` before writing any view or element
+
+### Updating a subtree
+
+Fetch the exact ref shallowly, then merge it into the prefix (`git subtree pull` would refetch
+the whole history):
+
+```bash
+git fetch --depth 1 --no-tags <upstream-url> <ref>
+git subtree merge --prefix=repos/<name> FETCH_HEAD --squash -m 'chore(deps): update <name> to <ref>'
+```
+
+## Known constraints
+
+- Build needs Zig. herdr-core pins Zig 0.16.0 (`repos/herdr-core/CONTRIBUTING.md`)
+- libghostty-vt-sys builds ghostty from source; point `GHOSTTY_SOURCE_DIR` at `repos/ghostty`
+  so the compiled code is the vendored code
+- herdr-core builds its own ghostty (submodule `vendor/ghostty` at `1e5cdb86`), which differs from
+  the commit libghostty-vt-sys pins. They live in separate processes, but screen state produced by
+  one is not guaranteed to match the other
+- `repos/herdr-core/vendor/ghostty` is an empty gitlink left by the subtree: ignore it
+
+## Conventions
+
+- Code, comments and commits in English
+- Conventional commits, scope mandatory from: `runtime`, `terminal`, `ui`, `context`, `deps`, `repo`
+- Branches: `<type>/<description-kebab-case>`, `main` is the only permanent branch

@@ -1,0 +1,13 @@
+# Rust
+/target/
+
+# Node tooling (commit hooks only)
+/node_modules/
+
+# Environment and secrets
+.env
+.env.*
+
+# OS and editors
+.DS_Store
+.idea/

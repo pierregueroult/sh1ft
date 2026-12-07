@@ -1,0 +1,2 @@
+[ -x ./node_modules/.bin/validate-branch-name ] || { echo "dev dependencies missing - run: pnpm install"; exit 1; }
+./node_modules/.bin/validate-branch-name
