@@ -1,4 +1,8 @@
 [workspace]
 resolver = "3"
-members = ["spikes/headless-attach", "spikes/gpui-terminal"]
+members = ["crates/*", "xtask", "spikes/*"]
 exclude = ["repos"]
+
+[workspace.package]
+edition = "2024"
+publish = false

@@ -1,0 +1,8 @@
+[package]
+name = "sh1ft-hc"
+version = "0.0.0"
+edition.workspace = true
+publish.workspace = true
+description = "herdr-core protocol client"
+
+[dependencies]

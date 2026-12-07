@@ -1,0 +1,1 @@
+//! herdr-core protocol client.

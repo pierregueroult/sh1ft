@@ -1,0 +1,8 @@
+[package]
+name = "sh1ft-term"
+version = "0.0.0"
+edition.workspace = true
+publish.workspace = true
+description = "Terminal model and GPUI terminal view on libghostty-vt"
+
+[dependencies]

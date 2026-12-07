@@ -1,0 +1,8 @@
+[package]
+name = "sh1ft"
+version = "0.0.0"
+edition.workspace = true
+publish.workspace = true
+description = "The sh1ft app"
+
+[dependencies]

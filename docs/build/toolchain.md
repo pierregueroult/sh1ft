@@ -19,11 +19,16 @@ Both Zig formulae are keg-only: neither replaces the other, pick one per command
 # Client (workspace root): Zig 0.15 first in PATH
 PATH="$(brew --prefix zig@0.15)/bin:$PATH" cargo build
 
-# herdr-core binary at the vendored tag: Zig 0.16 first in PATH
-PATH="$(brew --prefix zig@0.16)/bin:$PATH" \
-  cargo install --git https://github.com/herdrdev/herdr-core --tag v0.1.23 --locked \
-  --root <dir> herdr-core
+# herdr-core binary at the pinned commit (tag v0.1.23), into target/herdr-core/bin/herdr-core.
+# Finds Zig 0.16 through Homebrew itself; returns at once when the binary is already there.
+cargo xtask core
 ```
+
+`cargo xtask core` runs `cargo install --git https://github.com/herdrdev/herdr-core --rev
+d21484342a1431b018f41e753b328ad049983649 --locked` (the commit of `v0.1.23`, pinned by rev so a
+moved tag cannot change the build). It runs from outside the workspace and drops
+`GHOSTTY_SOURCE_DIR`, so the client's ghostty never leaks into herdr-core's own build. The tests
+of `sh1ft-hc` and `sh1ft` use that binary, or the one named by `SH1FT_TEST_HC_BIN`.
 
 ## Notes
 

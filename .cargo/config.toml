@@ -5,3 +5,6 @@ GHOSTTY_SOURCE_DIR = { value = "repos/ghostty", relative = true }
 # component) provides. Point the build at Xcode without touching `xcode-select`; a DEVELOPER_DIR
 # already set in the environment wins.
 DEVELOPER_DIR = "/Applications/Xcode.app/Contents/Developer"
+
+[alias]
+xtask = "run -q -p xtask --"
