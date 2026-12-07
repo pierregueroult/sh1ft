@@ -69,6 +69,8 @@ update it in the same change when a fact changes.
 - `docs/integrations/herdr-core/lifecycle.md` - binary, paths, isolation, launchd, updates
 - `docs/integrations/libghostty-vt.md` - API, thread safety, Zig 0.15 constraint
 - `docs/integrations/gpui.md` - which GPUI and why
+- `docs/integrations/agents.md` - agent status through OSC 7501, per agent, hook limits
+- `docs/superpowers/specs/` - approved designs, one per milestone
 - `docs/build/toolchain.md` - Rust, the two Zig versions, build commands
 - `docs/spikes/` - one page per spike: question, setup, results, lessons
 - `docs/risks.md` - brief risks and their current status
