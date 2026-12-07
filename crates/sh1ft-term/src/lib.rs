@@ -6,7 +6,7 @@ mod model;
 mod rows;
 mod view;
 
-pub use element::TerminalElement;
+pub use element::{TerminalElement, grid_for};
 pub use keys::KeyInput;
 pub use model::TerminalModel;
 pub use rows::{CellRun, CursorInfo, CursorShape, Rgb, RowCache, RowLine, RowUpdate};

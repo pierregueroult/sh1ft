@@ -2,8 +2,8 @@
 
 use gpui::{
     App, Bounds, Element, ElementId, Entity, Font, GlobalElementId, Hsla, InspectorElementId,
-    IntoElement, LayoutId, Pixels, Rgba, Style, TextRun, UnderlineStyle, Window, fill, font, point,
-    px, relative, size,
+    IntoElement, LayoutId, Pixels, Rgba, Size, Style, TextRun, UnderlineStyle, Window, fill, font,
+    point, px, relative, size,
 };
 
 use crate::view::{Selection, TerminalView};
@@ -35,6 +35,15 @@ pub(crate) fn metrics(window: &Window) -> (Pixels, Pixels) {
         .advance(font_id, px(FONT_SIZE), 'm')
         .map_or(px(8.), |a| a.width);
     (width, px(LINE_HEIGHT))
+}
+
+/// Columns and rows that fit in `size`: what a view of that size asks its program for. Known
+/// before a view exists, so an attach can ask the core for the right size at once.
+pub fn grid_for(size: Size<Pixels>, window: &Window) -> (u16, u16) {
+    let (cell_w, line_h) = metrics(window);
+    let cols = (size.width / cell_w).floor().max(2.) as u16;
+    let rows = (size.height / line_h).floor().max(2.) as u16;
+    (cols, rows)
 }
 
 pub struct TerminalElement {
@@ -100,8 +109,7 @@ impl Element for TerminalElement {
         cx: &mut App,
     ) -> Frame {
         let (cell_w, line_h) = metrics(window);
-        let cols = (bounds.size.width / cell_w).floor().max(2.) as u16;
-        let rows = (bounds.size.height / line_h).floor().max(2.) as u16;
+        let (cols, rows) = grid_for(bounds.size, window);
         self.view.update(cx, |view, cx| {
             view.origin = bounds.origin;
             view.cell = (cell_w, line_h);

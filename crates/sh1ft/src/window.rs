@@ -7,13 +7,13 @@ use futures::StreamExt;
 use futures::channel::mpsc;
 use gpui::{
     App, Context, Entity, FocusHandle, Focusable, KeyBinding, Render, Subscription, Window,
-    actions, div, prelude::*, rgb,
+    actions, div, prelude::*, px, rgb,
 };
 use sh1ft_hc::{AttachRequest, Client, RunRequest, Stream, StreamEvent, SubscribeFilter};
 use sh1ft_term::{TermInput, TermIo, TerminalEvent, TerminalView};
 
 use crate::sidebar;
-use crate::workspace::{Effect, ViewState, Workspace};
+use crate::workspace::{Effect, LABEL, ViewState, Workspace};
 
 /// Lines of scrollback kept by a view, and asked back from the core on attach.
 const SCROLLBACK: usize = 10_000;
@@ -67,6 +67,8 @@ pub struct WindowSettings {
     pub home: PathBuf,
     /// `ui.json`; None keeps nothing.
     pub ui_path: Option<PathBuf>,
+    /// Open a shell when the core's first snapshot holds no terminal (the app's first launch).
+    pub first_shell: bool,
 }
 
 pub struct WorkspaceWindow {
@@ -79,6 +81,8 @@ pub struct WorkspaceWindow {
     focus: FocusHandle,
     /// Each view's `Closed` watch, dropped with the view.
     watches: HashMap<String, Subscription>,
+    /// The core's first snapshot was handled (it decides on the first shell).
+    snapshot_seen: bool,
 }
 
 impl WorkspaceWindow {
@@ -112,11 +116,16 @@ impl WorkspaceWindow {
             pending: None,
             focus,
             watches: HashMap::new(),
+            snapshot_seen: false,
         }
     }
 
     pub fn workspace(&self) -> &Workspace {
         &self.workspace
+    }
+
+    pub fn has_view(&self, address: &str) -> bool {
+        self.views.contains_key(address)
     }
 
     pub fn selected_view(&self) -> Option<&Entity<TerminalView>> {
@@ -133,8 +142,6 @@ impl WorkspaceWindow {
         for effect in self.workspace.apply(event) {
             match effect {
                 Effect::Remove(address) => {
-                    self.views.remove(&address);
-                    self.watches.remove(&address);
                     let client = self.client.clone();
                     cx.background_spawn(async move {
                         let _ = client.rm(&address).await;
@@ -144,6 +151,18 @@ impl WorkspaceWindow {
                 Effect::Attach(address) => self.attach(&address, window, cx),
                 // The view keeps its last screen until the new stream repaints it.
                 Effect::Detach(_) => {}
+            }
+        }
+        // A tab gone for any reason (finished, removed, stale) takes its view along.
+        let tabs = &self.workspace.tabs;
+        self.views
+            .retain(|address, _| tabs.iter().any(|t| &t.address == address));
+        self.watches
+            .retain(|address, _| tabs.iter().any(|t| &t.address == address));
+        if matches!(event, sh1ft_hc::CoreEvent::Snapshot(_)) && !self.snapshot_seen {
+            self.snapshot_seen = true;
+            if self.settings.first_shell && self.workspace.tabs.is_empty() {
+                self.run_shell(window, cx);
             }
         }
         if let Some(pending) = self.pending.clone()
@@ -201,10 +220,14 @@ impl WorkspaceWindow {
     fn attach(&mut self, address: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.workspace.set_view(address, ViewState::Attached);
         let client = self.client.clone();
+        // The size the view will get, so the program is not squeezed to a default and back.
+        let mut center = window.viewport_size();
+        center.width -= px(sidebar::WIDTH);
+        let (cols, rows) = sh1ft_term::grid_for(center, window);
         let request = AttachRequest {
             terminal: address.to_owned(),
-            cols: 80,
-            rows: 24,
+            cols,
+            rows,
             history: SCROLLBACK as u32,
         };
         let address = address.to_owned();
@@ -219,6 +242,10 @@ impl WorkspaceWindow {
     }
 
     fn show(&mut self, address: &str, stream: Stream, window: &mut Window, cx: &mut Context<Self>) {
+        // The tab went away while the attach ran: dropping the stream closes it.
+        if !self.workspace.tabs.iter().any(|t| t.address == address) {
+            return;
+        }
         let io = term_io(stream, cx);
         let view = cx.new(|cx| TerminalView::new(io, SCROLLBACK, cx));
         let watched = address.to_owned();
@@ -250,6 +277,11 @@ impl WorkspaceWindow {
     }
 
     fn new_terminal(&mut self, _: &NewTerminal, window: &mut Window, cx: &mut Context<Self>) {
+        self.run_shell(window, cx);
+    }
+
+    /// Starts a login shell in the selected tab's folder (else home), selected once it exists.
+    fn run_shell(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let cwd = self
             .workspace
             .selected
@@ -261,6 +293,7 @@ impl WorkspaceWindow {
             argv: vec![self.settings.shell.clone(), "-l".into()],
             cwd: Some(cwd),
             env: BTreeMap::from([("SH1FT_TERMINAL".into(), "1".into())]),
+            labels: BTreeMap::from([(LABEL.into(), "1".into())]),
             keep: true,
             ..RunRequest::default()
         };

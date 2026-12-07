@@ -32,6 +32,19 @@ pub struct Tab {
     /// new attach stream.
     pub pid: Option<u32>,
     pub view: ViewState,
+    /// Started by sh1ft (it carries `LABEL`): removed from the core once finished.
+    pub owned: bool,
+}
+
+/// The shell's current folder when the core knows it, else the one it started in.
+fn current_cwd(
+    info_cwd: Option<&PathBuf>,
+    foreground: Option<&sh1ft_hc::Foreground>,
+) -> Option<PathBuf> {
+    foreground
+        .filter(|f| !f.cwd.is_empty())
+        .map(|f| PathBuf::from(&f.cwd))
+        .or_else(|| info_cwd.cloned())
 }
 
 impl Tab {
@@ -45,12 +58,14 @@ impl Tab {
             program: None,
             pid: None,
             view: ViewState::None,
+            owned: false,
         }
     }
 
     fn update(&mut self, info: &TerminalInfo) {
         self.title = info.title.clone();
-        self.cwd = info.cwd.clone();
+        self.cwd = current_cwd(info.cwd.as_ref(), info.foreground.as_ref());
+        self.owned = info.labels.contains_key(LABEL);
         self.status = info.status.clone();
         self.program = info.foreground.as_ref().map(|f| f.name.clone());
         self.pid = info.pid;
@@ -58,10 +73,14 @@ impl Tab {
     }
 }
 
+/// The label sh1ft puts on the terminals it starts; only those are `terminal.rm`ed when they
+/// finish.
+pub const LABEL: &str = "sh1ft";
+
 /// What the window must do after an event.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Effect {
-    /// The terminal finished: `terminal.rm` it and drop its view.
+    /// A terminal sh1ft started finished: `terminal.rm` it.
     Remove(String),
     Attach(String),
     Detach(String),
@@ -134,12 +153,18 @@ impl Workspace {
             } => {
                 if let Some(tab) = self.tab_mut(terminal) {
                     tab.program = foreground.as_ref().map(|f| f.name.clone());
+                    tab.cwd = current_cwd(tab.cwd.as_ref(), foreground.as_ref());
                 }
                 Vec::new()
             }
             CoreEvent::Finished { terminal, .. } => {
+                let owned = self.tab_mut(terminal).is_some_and(|t| t.owned);
                 self.remove(terminal);
-                vec![Effect::Remove(terminal.clone())]
+                if owned {
+                    vec![Effect::Remove(terminal.clone())]
+                } else {
+                    Vec::new()
+                }
             }
             CoreEvent::Removed { terminal } => {
                 self.remove(terminal);
@@ -239,7 +264,9 @@ impl Workspace {
         }
         for info in infos {
             if info.state == "finished" {
-                effects.push(Effect::Remove(info.address.clone()));
+                if info.labels.contains_key(LABEL) {
+                    effects.push(Effect::Remove(info.address.clone()));
+                }
                 continue;
             }
             let seen = self.tab_mut(&info.address).map(|t| t.pid);
@@ -326,13 +353,72 @@ mod tests {
 
     use super::*;
 
+    /// A terminal sh1ft started (it carries sh1ft's label).
     fn info(address: &str, state: &str) -> TerminalInfo {
+        TerminalInfo {
+            labels: [(LABEL.to_owned(), "1".to_owned())].into(),
+            ..foreign(address, state)
+        }
+    }
+
+    /// A terminal started by someone else on sh1ft's core (`hc run` in a sh1ft shell).
+    fn foreign(address: &str, state: &str) -> TerminalInfo {
         TerminalInfo {
             address: address.into(),
             state: state.into(),
             pid: Some(100),
             ..TerminalInfo::default()
         }
+    }
+
+    fn foreground(name: &str, cwd: &str) -> sh1ft_hc::Foreground {
+        sh1ft_hc::Foreground {
+            pid: 200,
+            name: name.into(),
+            argv: vec![name.into()],
+            cwd: cwd.into(),
+        }
+    }
+
+    /// A finished terminal sh1ft did not start stays in the core for its owner to read.
+    #[test]
+    fn foreign_finished_terminals_are_not_removed() {
+        let mut ws = Workspace::default();
+        let effects = ws.apply(&CoreEvent::Snapshot(vec![
+            info("t1", "live"),
+            foreign("t2", "finished"),
+            foreign("t3", "live"),
+        ]));
+        assert!(effects.is_empty(), "{effects:?}");
+        assert_eq!(
+            order(&ws),
+            ["t1", "t3"],
+            "a foreign live terminal still gets a tab"
+        );
+        let effects = ws.apply(&CoreEvent::Finished {
+            terminal: "t3".into(),
+            exit_code: Some(0),
+        });
+        assert!(effects.is_empty(), "{effects:?}");
+        assert_eq!(order(&ws), ["t1"]);
+    }
+
+    /// cmd-t opens where the shell is now, not where it started.
+    #[test]
+    fn cwd_follows_the_foreground() {
+        let mut ws = Workspace::default();
+        let mut started = info("t1", "live");
+        started.cwd = Some("/start".into());
+        ws.apply(&CoreEvent::Snapshot(vec![started.clone()]));
+        assert_eq!(ws.tabs[0].cwd.as_deref(), Some(Path::new("/start")));
+        ws.apply(&CoreEvent::Foreground {
+            terminal: "t1".into(),
+            foreground: Some(foreground("zsh", "/work/project")),
+        });
+        assert_eq!(ws.tabs[0].cwd.as_deref(), Some(Path::new("/work/project")));
+        started.foreground = Some(foreground("zsh", "/work/other"));
+        ws.apply(&CoreEvent::Snapshot(vec![started]));
+        assert_eq!(ws.tabs[0].cwd.as_deref(), Some(Path::new("/work/other")));
     }
 
     fn live(addresses: &[&str]) -> CoreEvent {

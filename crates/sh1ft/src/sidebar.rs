@@ -5,7 +5,7 @@ use gpui::{Context, Hsla, IntoElement, ParentElement, Styled, div, prelude::*, p
 use crate::window::WorkspaceWindow;
 use crate::workspace::{Workspace, display_title};
 
-const WIDTH: f32 = 220.;
+pub(crate) const WIDTH: f32 = 220.;
 
 /// The dot of a status: color, and whether it is hollow (no status reported).
 pub(crate) fn status_dot(state: Option<&str>) -> (Hsla, bool) {

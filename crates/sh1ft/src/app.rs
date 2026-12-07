@@ -50,6 +50,7 @@ impl Root {
                             shell,
                             home,
                             ui_path: Some(ui_path),
+                            first_shell: true,
                         };
                         State::Ready(cx.new(|cx| {
                             WorkspaceWindow::new(client, workspace, settings, window, cx)

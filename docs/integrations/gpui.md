@@ -82,6 +82,15 @@ half cell.
   stay there, and the user's own profile (which may start their Herdr) is never read. Input goes
   through `hc send` (a bracketed paste plus Enter: in vim it inserts text) and `hc keys`
   (`esc`, `shift+z`...); screenshots with `screencapture -l <window id>` of the app's window only.
+- `terminal.attach` sizes the terminal before its first paint (`apply_size` in herdr-core's
+  `Core::attach`), so the window asks for the size the view will get (`sh1ft_term::grid_for` on
+  the window minus the sidebar), not a default: a running agent would otherwise get SIGWINCH to
+  80x24 and back on every relaunch (test `reattach_keeps_the_terminal_size`).
+- The first snapshot with no terminal opens a shell (first launch). The terminals sh1ft starts
+  carry the label `sh1ft=1`; only those are `terminal.rm`ed once finished, so a `hc run` started
+  from a sh1ft shell stays readable by its owner. Any tab that goes away drops its view.
+- A new terminal starts in the selected tab's current folder (`foreground.cwd`), else the folder
+  it started in.
 - A window manager may resize the window at launch; zsh redraws its prompt on resize and may
   overwrite the lines just above it, as in any terminal.
 
