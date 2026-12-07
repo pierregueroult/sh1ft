@@ -4856,6 +4856,13 @@ version = "0.0.0"
 [[package]]
 name = "sh1ft-hc"
 version = "0.0.0"
+dependencies = [
+ "futures",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+]
 
 [[package]]
 name = "sh1ft-term"
