@@ -1,0 +1,43 @@
+# Architecture overview
+
+Status: proof of concept. Facts below were checked against the vendored sources and the
+headless spike ([spikes/01-headless-attach.md](../spikes/01-headless-attach.md)).
+
+## Processes
+
+```
+sh1ft.app (one .dmg, nothing else to install)
+├── sh1ft            GPUI client: windows, input, rendering
+│   └── libghostty-vt   one Terminal per attached stream (static library, same thread as its owner)
+└── herdr-core       bundled server binary, started by the client
+        │  Unix socket, framed JSON-RPC + raw terminal streams
+        ▼
+    herdr-core core  owns PTYs, sessions, agent status, its own libghostty-vt screen state
+    └── holder       holds the PTYs (meant to outlive core restarts, not exercised yet)
+```
+
+- **herdr-core is the single owner of PTYs.** The client never spawns shells itself.
+- **The client is disposable.** Closing or crashing sh1ft leaves every terminal running; the
+  next attach gets a full repaint from the core ([protocol](../integrations/herdr-core/protocol.md#reattach)).
+- **Two terminal emulators, one per process.** The core keeps the authoritative screen with its
+  own ghostty build; the client keeps a view-side `Terminal` fed by the stream. They are built
+  from different ghostty commits ([decision 0002](decisions/0002-client-speaks-the-core-protocol.md)).
+
+## Layers
+
+| Layer | Crate / binary | Owns |
+| --- | --- | --- |
+| Runtime | `herdr-core` (separate process) | PTYs, lifecycle, status (OSC 7501), persistence |
+| Terminal | `libghostty-vt` | VT parsing, screen, scrollback, key encoding |
+| UI | `gpui` | windows, layout, text rendering, input events |
+| Context engine | not started | indexing and cross-session context |
+
+The layers stay decoupled: the runtime is reached only through its socket protocol, the terminal
+layer only sees bytes in and screen state out, and the UI only talks to the terminal layer.
+
+## Decisions
+
+- [0001 - Vendor dependencies as read-only reference](decisions/0001-vendor-dependencies.md)
+- [0002 - The client speaks the herdr-core protocol itself](decisions/0002-client-speaks-the-core-protocol.md)
+- [0003 - One .dmg, nothing else to install](decisions/0003-single-dmg-distribution.md)
+- [0004 - macOS first](decisions/0004-macos-first.md)

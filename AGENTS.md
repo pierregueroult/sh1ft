@@ -58,15 +58,29 @@ check its sha256 against the `cksum` of the line whose `vers` is that version in
 then replace `repos/gpui` with the extracted folder. Move to a real subtree once the standalone
 repository is published.
 
+## Documentation
+
+Discoveries and decisions live in @docs/. Read the relevant page before touching that area, and
+update it in the same change when a fact changes.
+
+- `docs/architecture/overview.md` - processes, layers, how they talk
+- `docs/architecture/decisions/` - numbered decisions (vendoring, protocol, single .dmg, macOS first)
+- `docs/integrations/herdr-core/protocol.md` - wire format, methods, reattach, keyboard
+- `docs/integrations/herdr-core/lifecycle.md` - binary, paths, isolation, launchd, updates
+- `docs/integrations/libghostty-vt.md` - API, thread safety, Zig 0.15 constraint
+- `docs/integrations/gpui.md` - which GPUI and why
+- `docs/build/toolchain.md` - Rust, the two Zig versions, build commands
+- `docs/spikes/` - one page per spike: question, setup, results, lessons
+- `docs/risks.md` - brief risks and their current status
+
 ## Known constraints
 
-- Build needs Zig. herdr-core pins Zig 0.16.0 (`repos/herdr-core/CONTRIBUTING.md`)
-- libghostty-vt-sys builds ghostty from source; point `GHOSTTY_SOURCE_DIR` at `repos/ghostty`
-  so the compiled code is the vendored code
-- herdr-core builds its own ghostty (submodule `vendor/ghostty` at `1e5cdb86`), which differs from
-  the commit libghostty-vt-sys pins. They live in separate processes, but screen state produced by
-  one is not guaranteed to match the other
+- Build needs two Zig versions on the build machine, never on the end user's
+  (`docs/build/toolchain.md`)
+- The end user installs only the `.dmg` (`docs/architecture/decisions/0003-single-dmg-distribution.md`)
+- The client never links the `herdr-core` crate (`docs/architecture/decisions/0002-client-speaks-the-core-protocol.md`)
 - `repos/herdr-core/vendor/ghostty` is an empty gitlink left by the subtree: ignore it
+- Spikes under `spikes/` are throwaway: never build product code on them
 
 ## Conventions
 
