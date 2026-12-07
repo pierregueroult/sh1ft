@@ -24,8 +24,12 @@ Release build: 6.8 MB.
 The socket path, holder suffix included, must fit the platform limit (`sun_path` minus one: 103 bytes on macOS), or the
 core refuses to start with a "socket path too long" error.
 
-**For sh1ft:** set all four (`HC_SESSION`, `HC_SOCKET`, `XDG_STATE_HOME`, `XDG_CONFIG_HOME`) to
-sh1ft-owned locations, so the bundled core never meets a user's own Herdr install or its settings.
+**For sh1ft:** the session name and socket (`HC_SESSION`, `HC_SOCKET`) are sh1ft's own, so the
+bundled core never answers on a user's own Herdr socket. `XDG_STATE_HOME` and `XDG_CONFIG_HOME`
+are **not** set yet: the state lives in `~/.local/state/herdr-core/sh1ft` (apart from other
+sessions by its name) and a user's `~/.config/herdr-core/config.toml`, if any, is read by
+sh1ft's core too. Setting them on the core may pass them on to every shell it starts, where nvim
+and others read `XDG_CONFIG_HOME`: to check before setting them.
 
 ## Starting and stopping
 

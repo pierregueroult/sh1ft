@@ -22,7 +22,17 @@ PATH="$(brew --prefix zig@0.15)/bin:$PATH" cargo build
 # herdr-core binary at the pinned commit (tag v0.1.23), into target/herdr-core/bin/herdr-core.
 # Finds Zig 0.16 through Homebrew itself; returns at once when the binary is already there.
 cargo xtask core
+
+# target/sh1ft.app: release client (Zig 0.15 found through Homebrew) plus the core as a helper
+# app, both Info.plist checked with plutil. Layout in decision 0003.
+cargo xtask bundle
+
+# target/sh1ft.dmg (UDZO) holding sh1ft.app; runs bundle first.
+cargo xtask dmg
 ```
+
+`hdiutil create` and `attach` print a deprecation warning in favor of `diskutil image`; they still
+work on macOS 27.
 
 `cargo xtask core` runs `cargo install --git https://github.com/herdrdev/herdr-core --rev
 d21484342a1431b018f41e753b328ad049983649 --locked` (the commit of `v0.1.23`, pinned by rev so a

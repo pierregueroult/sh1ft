@@ -1,6 +1,8 @@
-//! Build tasks for sh1ft. Usage: `cargo xtask <core>`.
+//! Build tasks for sh1ft. Usage: `cargo xtask <core|bundle|dmg>`.
 
+mod bundle;
 mod core;
+mod dmg;
 mod zig;
 
 use std::path::PathBuf;
@@ -18,7 +20,9 @@ fn main() -> ExitCode {
     let task = std::env::args().nth(1);
     let result = match task.as_deref() {
         Some("core") => core::run(&root).map(|bin| println!("{}", bin.display())),
-        _ => Err("usage: cargo xtask core".to_owned()),
+        Some("bundle") => bundle::run(&root).map(|app| println!("{}", app.display())),
+        Some("dmg") => dmg::run(&root).map(|dmg| println!("{}", dmg.display())),
+        _ => Err("usage: cargo xtask core|bundle|dmg".to_owned()),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,

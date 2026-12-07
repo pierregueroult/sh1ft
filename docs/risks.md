@@ -10,9 +10,9 @@ The risks listed in the project brief, with what is known so far. Updated after 
 | Terminal state after reconnection | **Resolved** | The core repaints on attach ([spike 01](spikes/01-headless-attach.md)) |
 | Accurate TUI rendering | **Partly resolved** | Colors, styles, alternate screen (vim) render right in GPUI ([spike 02](spikes/02-gpui-terminal.md)). Wide characters off by a spacer cell; keyboard modes, IME, mouse untested |
 | GPUI and libghostty API stability | Open | Both pre-1.0. GPUI standalone repo not published yet ([gpui](integrations/gpui.md)). Build needs the Metal toolchain or `runtime_shaders` |
-| Agent lifecycle detection | **Partly resolved** | Claude Code reports OSC 7501 natively and `events.subscribe` streams it ([agents](integrations/agents.md)). Codex to confirm, Mistral Vibe needs a hook; hooks cannot use `/dev/tty` |
+| Agent lifecycle detection | **Partly resolved** | Claude Code reports OSC 7501 natively and `events.subscribe` streams it ([agents](integrations/agents.md)). Codex and Mistral Vibe report it natively from known releases, not run here; the settings page tells which installed versions do |
 | Semantic context from terminal output | Open | `terminal.read` gives text; native agent history adapters may still be needed |
 | Secret filtering | Open | Nothing done |
 | Prompt injection through terminal output | Open | Terminal output must be treated as untrusted data by the context engine |
 | Shell environment of new terminals | Open | A login shell runs the user's profile, which may start other tools (it started the user's own Herdr in spike 02) |
-| Single .dmg distribution | Open | Bundled core, signing and notarization untried ([0003](architecture/decisions/0003-single-dmg-distribution.md)) |
+| Single .dmg distribution | **Partly resolved** | `cargo xtask dmg` ships the client and its core as a helper app; signing and notarization not done, and the core still shares herdr-core's config folder ([0003](architecture/decisions/0003-single-dmg-distribution.md)) |
