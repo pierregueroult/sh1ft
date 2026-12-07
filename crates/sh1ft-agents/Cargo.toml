@@ -3,6 +3,9 @@ name = "sh1ft-agents"
 version = "0.0.0"
 edition.workspace = true
 publish.workspace = true
-description = "Agent detection and status hooks"
+description = "Agent detection and status support"
 
 [dependencies]
+
+[dev-dependencies]
+tempfile = "3"

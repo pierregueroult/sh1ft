@@ -9,23 +9,38 @@ program's output counts.
 
 ## Agents
 
-| Agent | Native OSC 7501 | Hooks | Checked |
+All three report status natively from a known release; sh1ft only checks the installed version
+(`crates/sh1ft-agents`, `native_since` in the registry).
+
+| Agent | Native since | `--version` prints | Checked |
 | --- | --- | --- | --- |
-| Claude Code | **Yes**: 2.1.337 reports `working` then `done`, `app=claude-code` | `settings.json` hooks | 2026-12-07, in an isolated core |
-| Codex | Reportedly since `rust-v0.163.0` | `~/.codex/hooks.json` or `[hooks]` in `config.toml` | Secondary source only, to confirm |
-| Mistral Vibe | Not known | `~/.vibe/hooks.toml` | Docs only, not installed here |
+| Claude Code | `2.1.295` | `2.1.337 (Claude Code)` | 2.1.337 observed in an isolated core: `working` then `done`, `app=claude-code` |
+| Codex | `rust-v0.163.0` (`0.163.0`) | `codex-cli 0.165.0` | Release notes and PR; not installed here |
+| Mistral Vibe | `v3.0.0` | not documented | Release notes only; not installed here, `app=` value unknown |
 
-Sources: Claude Code observed directly; Codex from
-https://dev.to/roidayan/osc-7501-your-coding-agent-can-now-tell-your-terminal-it-needs-you-29a;
-hooks from https://developers.openai.com/codex/hooks and https://docs.mistral.ai/vibe/code/cli/hooks.
+Sources:
 
-## Hooks cannot write to /dev/tty
+- Claude Code: https://github.com/anthropics/claude-code/releases/tag/v2.1.295 ("Added Program
+  Status Protocol (OSC 7501) support").
+- Codex: https://github.com/openai/codex/releases/tag/rust-v0.163.0 ("Report terminal program
+  status with OSC 7501") and https://github.com/openai/codex/pull/52725 (`app=codex`; `idle`,
+  `working`, `blocked`; status cleared on suspend and exit). The `codex-cli` prefix comes from the
+  clap `version` of `codex-rs/cli`.
+- Mistral Vibe: https://github.com/mistralai/mistral-vibe/releases/tag/v3.0.0 (activity,
+  approvals, questions, completion and failure "through the OSC 7501 Program Status Protocol").
+- Tracker: https://areweosc7501yet.com/
 
-A test hook registered for Claude Code (`UserPromptSubmit`, `Stop`, loaded with
-`claude --settings <file>` so the user's config stayed untouched) ran on each event but could not
-open `/dev/tty`: hooks run without a controlling terminal. A hook that reports status must write
-to the agent process's own tty device (for example from `ps -o tty= -p $PPID`), which still has to
-be proven per agent.
+The release pages show no year; 2026 follows from the Codex PR merge date (October 9, 2026).
+
+## Hooks can reach the agent's tty
+
+Not used, since every agent is native, but proven in case an agent ever needs it. A hook cannot
+open `/dev/tty` (hooks run without a controlling terminal), but its parent can still name the
+agent's terminal: `ps -o tty= -p $PPID` gave the pty device, and writing
+`ESC ] 7501 ; state=working:app=hooktest ESC \` to `/dev/<tty>` reached the core as a status
+event, beside Claude Code's own `app=claude-code` (2026-12-07, Claude Code 2.1.337,
+`UserPromptSubmit` and `Stop` hooks loaded with `claude --settings <file>`, isolated core). The
+hook walked up to 10 parents, skipping `??`; the first parent already had the tty.
 
 ## How Herdr does it
 

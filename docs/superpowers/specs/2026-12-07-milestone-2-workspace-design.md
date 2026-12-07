@@ -20,7 +20,8 @@ and a clean protocol client to build on.
    correct wide characters, scrollback, mouse selection and copy.
 5. Quit and reopen the app: every terminal is still there, screens and scrollback intact.
 6. An Integrations settings page, as in Herdr: compatible agents (Claude Code, Codex, Mistral
-   Vibe), whether each is installed, whether sh1ft's status hook is set up, install/remove.
+   Vibe), whether each is installed, and whether its version reports status (all three do
+   natively from a known release, so no hook is installed; see sh1ft-agents below).
 7. One `.app` and one `.dmg` at the end, however many crates the workspace has.
 
 ## Non-goals
@@ -30,8 +31,8 @@ notifications, other settings, themes, Linux, code signing and notarization, aut
 
 ## Anti-goals
 
-- Anything the user must install or configure besides the `.dmg` (agent hooks are offered, never
-  required, and only written after the user clicks install).
+- Anything the user must install or configure besides the `.dmg` (sh1ft writes nothing into an
+  agent's config).
 - Touching the user's own Herdr: its socket, state, config, terminals or hook scripts.
 - Changing the environment the user's tools see in sh1ft shells (config dirs, `TERM_PROGRAM`...).
 - Building product code on the spikes, or linking the `herdr-core` crate
@@ -69,7 +70,7 @@ page) over leaving status empty or guessing from the screen.
 crates/
   sh1ft-hc/       herdr-core client: connection, frames, JSON-RPC, streams, events. No UI, no ghostty.
   sh1ft-term/     one terminal: libghostty-vt Terminal, key/mouse/paste encoding, GPUI element.
-  sh1ft-agents/   agent integrations: detection, hook install/remove/status. No UI.
+  sh1ft-agents/   agent integrations: detection and status support. No UI.
   sh1ft/          the app binary: windows, tab list, settings page, core lifecycle, wiring.
 xtask/            build the .app and .dmg (cargo xtask bundle | dmg). Not shipped.
 spikes/           unchanged, throwaway
@@ -163,38 +164,38 @@ Facts from `repos/herdr-core/schema/README.md`, `schema/hc.openrpc.json`, `src/w
 What decides the design ([agents](../../integrations/agents.md)):
 
 - herdr-core shows only what a program reports through OSC 7501; it never guesses.
-- **Claude Code reports natively** (checked with 2.1.337: `working`, then `done`, `app=claude-code`).
-  Codex reportedly does since `rust-v0.163.0` (secondary source, to confirm). Mistral Vibe does
-  not, but has hooks (`~/.vibe/hooks.toml`).
-- **A hook cannot write to `/dev/tty`**: Claude Code ran a test hook, which found no controlling
-  terminal. A hook that must report has to write to the agent process's own tty device instead
-  (resolved from its parent pid), to be proven per agent before it ships.
+- **All three report natively**, from their release notes: Claude Code since 2.1.295 (observed
+  with 2.1.337: `working`, then `done`, `app=claude-code`), Codex since `rust-v0.163.0`, Mistral
+  Vibe since 3.0.0.
+- A hook could still report through the agent's tty device (proven with Claude Code), should a
+  future agent need one.
+
+Amended during implementation (2026-12-07): the hook fallback below was written while Codex was
+unconfirmed and Vibe thought not to report. Both report natively in current releases, so the
+fallback has no agent to serve and is not built; an older version shows "update to X".
 
 So, per compatible agent, `sh1ft-agents` knows:
 
 - **Detection**: binary on the login `PATH`, version (`--version`), config dir.
 - **Native support**: the first version that emits OSC 7501, if any. A native agent needs nothing
   installed; an older version shows "update to X for status".
-- **Hook fallback** (agents without native support, Mistral Vibe today): a managed script written
+- ~~**Hook fallback**~~ (not built, see the amendment above) (agents without native support): a managed script written
   under the agent's config dir (`~/.vibe/sh1ft/sh1ft-agent-state.sh`), headed `# managed by sh1ft`
   with an integration id and version, registered beside existing entries in the agent's hook
   config after a backup. It exits at once unless `SH1FT_TERMINAL=1`, maps the agent's events to
   states (prompt -> `working`, permission -> `blocked:permission`, turn end -> `done`) and writes
   `ESC ] 7501 ; state=<word>[:kind=<k>]:app=<agent> ESC \` to the agent's tty. Remove deletes only
   sh1ft's entries and script. Both idempotent; unrelated config untouched.
-- **States shown**: not installed / native (version) / needs update / hook not set up / hook
-  installed (version) / hook outdated. Read from disk each time the page opens.
+- **States shown**: not installed / native (version) / needs update (version, minimum). Read
+  each time the page opens.
 
-The registry starts with Claude Code (native), Codex (native if confirmed, else hook through its
-`hooks.json` / `config.toml` hooks), Mistral Vibe (hook). Hook event names and file formats come
-from each agent's current official docs (first plan task).
+The registry holds Claude Code, Codex and Mistral Vibe, each with its first native release.
 
 ### Settings page
 
 - `cmd-,` opens a Settings window with one section for now: Integrations.
 - One row per compatible agent: name, installed or not (with version), status support (native,
-  needs update, hook), one button when a hook applies (Install, Update, Remove) and a line saying
-  which file it changes.
+  or needs update with the minimum version).
 - Agents that are not installed are listed, greyed, with their install hint link.
 
 ### Packaging (`xtask`)
@@ -213,9 +214,7 @@ Checked by the owner on the built `.dmg`, on their machine:
 2. The user's own Herdr keeps working, its hooks untouched, and does not see sh1ft's terminals.
 3. Settings > Integrations lists Claude Code (installed, native), Codex and Mistral Vibe (not
    installed, with what each would need). Claude Code in a sh1ft tab shows working, then done or
-   blocked, with nothing installed. Herdr's own Claude Code hook is untouched. The Vibe hook
-   install/remove path is covered by automated tests on fixture configs, since Vibe is not
-   installed on the owner's machine.
+   blocked, with nothing installed. Herdr's own Claude Code hook is untouched.
 4. vim, htop, less, git log with colors, `日本語` text, nvim and git still find their config, a long
    scrollback, select and copy.
 5. Quit sh1ft while an agent works; reopen: same tabs, same screens and scrollback, the agent kept
@@ -223,8 +222,8 @@ Checked by the owner on the built `.dmg`, on their machine:
 6. `herdr-core` is never a separate install, Dock icon or login item.
 
 Automated: protocol client tests against a real isolated core (start, run, attach, resize,
-reattach, events, restart adoption), key encoding tests, row-cache tests, hook install/remove
-tests on fixture config files. Test input goes through the core API, never synthesized OS
+reattach, events, restart adoption), key encoding tests, row-cache tests, agent version tests on
+fake binaries. Test input goes through the core API, never synthesized OS
 keystrokes.
 
 ## Left to the builder
