@@ -7,6 +7,9 @@ use libghostty_vt::render::{CellIterator, RenderState, RowIterator};
 use libghostty_vt::terminal::{Options, ScrollViewport};
 use libghostty_vt::{Error, Terminal};
 
+/// Prefix of the reply libghostty-vt writes for a title report (`ESC ] l`).
+const TITLE_REPORT: &[u8] = b"\x1b]l";
+
 /// Not `Send`: libghostty-vt objects stay on the thread that made them (the UI thread).
 pub struct TerminalModel {
     pub(crate) terminal: Terminal<'static, 'static>,
@@ -25,7 +28,13 @@ impl TerminalModel {
         })?;
         let replies = Rc::new(RefCell::new(Vec::new()));
         let sink = Rc::clone(&replies);
-        terminal.on_pty_write(move |_, data| sink.borrow_mut().extend_from_slice(data))?;
+        terminal.on_pty_write(move |_, data| {
+            // The title report (CSI 21 t) echoes text any program can set back into the shell
+            // as input: never send it, as Ghostty does by default (`title-report = false`).
+            if !data.starts_with(TITLE_REPORT) {
+                sink.borrow_mut().extend_from_slice(data);
+            }
+        })?;
         Ok(TerminalModel {
             terminal,
             render: RenderState::new()?,

@@ -30,12 +30,26 @@ pub struct CellRun {
     /// Cells covered.
     pub width: u16,
     pub text: String,
+    /// Byte offset in `text` where each cell starts: a cell may hold several code points.
+    pub(crate) starts: Vec<usize>,
     pub fg: Rgb,
     /// None: the terminal's default background.
     pub bg: Option<Rgb>,
     pub bold: bool,
     pub italic: bool,
     pub underline: bool,
+}
+
+impl CellRun {
+    /// Each cell's column and text; a wide character is one cell at the run's column.
+    pub fn cells(&self) -> impl Iterator<Item = (u16, &str)> {
+        let ends = self.starts.iter().skip(1).copied().chain([self.text.len()]);
+        self.starts
+            .iter()
+            .zip(ends)
+            .enumerate()
+            .map(|(i, (&start, end))| (self.col + i as u16, &self.text[start..end]))
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -192,6 +206,7 @@ fn build_row(cells: &mut CellIteration<'_, '_>, default_fg: Rgb, default_bg: Rgb
             .filter(|run| open && width == 1 && run.col + run.width == here);
         match last {
             Some(run) if same_look(run, &look) => {
+                run.starts.push(run.text.len());
                 run.text.push_str(&text);
                 run.width += 1;
             }
@@ -199,6 +214,7 @@ fn build_row(cells: &mut CellIteration<'_, '_>, default_fg: Rgb, default_bg: Rgb
                 col: here,
                 width,
                 text: text.clone(),
+                starts: vec![0],
                 fg: look.fg,
                 bg: look.bg,
                 bold: look.bold,

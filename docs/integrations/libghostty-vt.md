@@ -27,6 +27,11 @@ through `GHOSTTY_SOURCE_DIR` (set in `.cargo/config.toml`).
 - **Static link.** `libghostty-vt-sys` links `libghostty-vt.a`: nothing to ship beside the app.
 - **Zig 0.15.x only.** ghostty `a887df42` calls `requireZig("0.15.2")`; Zig 0.16 fails with
   "does not meet the required build version" ([toolchain](../build/toolchain.md)).
+- **The embedder filters replies.** `on_pty_write` hands over every reply, the title report
+  included: CSI 21 t answers `ESC ] l <title> ESC \`, so a program that sets a title and asks for
+  it back types that text into the shell. The Ghostty app drops it unless `title-report = true`
+  (`repos/ghostty/src/config/Config.zig`); `sh1ft-term` always drops it (test
+  `title_report_is_never_sent_back`).
 
 ## Reference
 

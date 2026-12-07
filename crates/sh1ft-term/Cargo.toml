@@ -6,4 +6,9 @@ publish.workspace = true
 description = "Terminal model and GPUI terminal view on libghostty-vt"
 
 [dependencies]
+futures = "0.3"
+gpui = "=0.2.2"
 libghostty-vt = "=0.2.2"
+
+[dev-dependencies]
+gpui = { version = "=0.2.2", features = ["test-support"] }

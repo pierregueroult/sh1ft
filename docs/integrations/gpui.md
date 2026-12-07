@@ -42,4 +42,28 @@ Spike shortcuts, not to copy into the product:
 - **Full redraw.** Every frame rebuilds every row. The product should redraw only the rows
   `RenderState` marks dirty.
 
-Not covered yet: IME, selection, mouse, scrollback, a custom element for exact cell grid layout.
+## Terminal view in the product (`sh1ft-term`)
+
+- `TerminalView` awaits an async channel of output chunks: no timer. It drains what is ready up
+  to 256 KiB (the core's credit window), feeds libghostty-vt, sends one `Consumed` for the batch,
+  notifies once, then yields before the next batch. A flood never holds the UI thread for more
+  than one window (tests `drained_batch_notifies_once`, `flood_is_cut_into_budgeted_batches`).
+- `RowCache` rebuilds only the rows libghostty-vt marks dirty, then clears row and global dirty
+  flags itself (`render.zig` never clears the global flag on its own).
+- `TerminalElement` is a custom `Element`: prepaint fits the grid to its bounds and sends a resize
+  only when cols or rows change; paint draws background quads, then each run of cells shaped with
+  `shape_line` at its own column. When a run's shaped width is not its cells' width (a glyph from
+  a fallback font, such as the `⏺` agent TUIs print, has its own advance), the run is painted one
+  cell at a time instead, so the text stays on the grid the cursor and selection use (test
+  `a_fallback_advance_leaves_the_grid`). Shaping every frame is cheap because GPUI's line layout
+  cache reuses the previous frame's layouts.
+- A cell may hold several code points (a combining accent): `CellRun::cells()` gives each cell's
+  text, and selection copies cells, never `char`s (test `selection_counts_cells_not_chars`).
+- GPUI on macOS reports Enter, Tab and Space with `key_char` `"\n"`, `"\t"`, `" "` even under
+  modifiers (`platform/mac/events.rs`); the key encoder must not treat them as text, or Shift and
+  Option are dropped under kitty keys.
+- `#[gpui::test]` with the `test-support` feature drives a view without a window (about 12 s for
+  the flood test in a debug build).
+
+Not covered yet: IME, mouse reporting to programs, focus reports, wide-character selection by
+half cell.

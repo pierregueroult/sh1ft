@@ -121,3 +121,36 @@ fn inverse_of_default_colors_swaps_them() {
     assert_eq!(run.fg, cache.background);
     assert_eq!(run.bg, Some(cache.foreground));
 }
+
+/// A program must not be able to type into the shell by setting a title and asking for it back
+/// (CSI 21 t), the class of CVE-2024-56803.
+#[test]
+fn title_report_is_never_sent_back() {
+    let mut m = model();
+    m.feed(b"\x1b]2;evil\x07\x1b[21t");
+    let replies = m.take_replies();
+    assert!(!replies.windows(4).any(|w| w == b"evil"), "{replies:?}");
+}
+
+#[test]
+fn other_replies_still_go_back() {
+    let mut m = model();
+    m.feed(b"\x1b]2;evil\x07\x1b[21t\x1b[6n");
+    assert!(
+        m.take_replies().ends_with(b"R"),
+        "the cursor position report still answers"
+    );
+}
+
+#[test]
+fn run_cells_split_by_cell() {
+    let mut m = model();
+    m.feed("cafe\u{301} ok".as_bytes());
+    let mut cache = RowCache::default();
+    cache.update(&mut m);
+    let run = &cache.rows()[0].cells[0];
+    let cells: Vec<(u16, &str)> = run.cells().collect();
+    assert_eq!(cells[3], (3, "e\u{301}"));
+    assert_eq!(cells[5], (5, "o"));
+    assert_eq!(cells.len(), usize::from(run.width));
+}
