@@ -60,6 +60,8 @@ pub struct TerminalInfo {
     pub rows: u16,
     pub status: Option<Status>,
     pub turn: u64,
+    /// The program's pid; none while a kept terminal waits for its new shell.
+    pub pid: Option<u32>,
     pub exit_code: Option<i32>,
     pub reason: Option<String>,
     pub foreground: Option<Foreground>,

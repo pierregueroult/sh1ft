@@ -8,14 +8,18 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use futures::channel::oneshot;
+use futures::channel::{mpsc, oneshot};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
+use crate::events::{self, EventParser, SubscribeReply};
 use crate::types::{AttachReply, ListReply};
-use crate::wire::{self, DATA, Frame};
-use crate::{AttachRequest, HcError, Hello, RunRequest, ServerStatus, Stream, TerminalInfo};
+use crate::wire::{self, CREDIT, DATA, Frame};
+use crate::{
+    AttachRequest, CoreEvent, EventStream, HcError, Hello, RunRequest, ServerStatus, Stream,
+    SubscribeFilter, TerminalInfo,
+};
 
 type Reply = Result<Value, HcError>;
 /// Takes the frames of one channel; returns false once it wants no more.
@@ -152,6 +156,28 @@ impl Client {
         let automatic =
             reply.automatic_input && self.hello().features.iter().any(|f| f == "automatic_input");
         Ok(Stream::open(self, reply.channel, automatic))
+    }
+
+    /// Follows terminal events: a `Snapshot` first, then every change.
+    pub async fn subscribe(&self, filter: SubscribeFilter) -> Result<EventStream, HcError> {
+        let reply: SubscribeReply = self.call("events.subscribe", filter).await?;
+        let channel = reply
+            .channel
+            .ok_or_else(|| HcError::Protocol("events.subscribe: no channel".into()))?;
+        let (tx, events) = mpsc::unbounded();
+        let _ = tx.unbounded_send(CoreEvent::Snapshot(reply.terminals));
+        // The sink lives in the routing table: it must not keep the connection alive.
+        let weak = Arc::downgrade(&self.inner);
+        let credit = move |amount: &[u8]| {
+            if let Some(inner) = weak.upgrade() {
+                let _ = Client { inner }.send(channel, CREDIT, amount);
+            }
+        };
+        self.register(
+            channel,
+            events::sink(EventParser::new(reply.seq), tx, credit),
+        );
+        Ok(EventStream { events })
     }
 
     /// Hands the frames of `channel` to `sink`, starting with any that came early.

@@ -47,7 +47,8 @@ count them as a person typing. Not done in the spike yet.
 | `terminal.run` | start a program: `argv` or `line`, `name`, `cwd`, `env`, `labels`, `size`... Returns the terminal (`address` like `t1`, `cols`, `rows`, `identity`...) |
 | `terminal.attach` | open a stream: `terminal`, `cols`, `rows`, `display`, `history`, `observe`, `resumed`. Result has `channel` |
 | `terminal.kill` | end a terminal's program |
-| `events.subscribe` | snapshot then ordered `event` notifications (created, lost, restarted, finished, status, turn, title, size...), `heartbeat` every 15 s, `missed` + fresh snapshot when behind. Not used yet: it feeds agent status in the UI |
+| `events.subscribe` | snapshot then ordered `event` notifications (created, lost, restarted, finished, status, turn, title, size...), `heartbeat` every 15 s, `missed` + fresh snapshot when behind. Feeds the tab list and agent status (`sh1ft-hc` `subscribe`) |
+| `terminal.list`, `terminal.rm` | list (`{terminals: [...]}`, `all` adds finished ones); remove a finished terminal |
 | `terminal.read` | screen plus history as text. Not used yet: input for the context engine |
 
 New terminals run with a default headless size of 200x120 until a viewer attaches and sets its own.
@@ -67,3 +68,20 @@ active again. Loss of a terminal ends its stream even when it is kept; reattach 
 Keys go as DATA on the stream channel, already encoded by the client (libghostty-vt's key
 encoder follows the program's keyboard modes). `terminal.keys` and `terminal.send` exist for
 agents and scripts: they wait for quiet before typing, so they are not for interactive input.
+
+## Events channel
+
+In framed mode `events.subscribe` replies `{seq, terminals, channel}`: the snapshot comes in the
+reply, the events on their own stream channel as JSON lines, which may be split across frames.
+That channel has credit like an attach stream; `sh1ft-hc` credits the bytes it has parsed.
+After `missed` (fresh `terminals` and a new `seq`), events whose `seq` is not above it are stale.
+
+- Doc events (`type: "doc"`) carry no `terminal`; unknown types may appear. Both are kept as
+  `Other`, never a protocol error.
+- `foreground` is read about twice a second: right after a run it is still absent. The record's
+  `pid` is set at spawn.
+- A kept terminal whose shell dies by signal sends `lost` then `restarted`, never `finished`; its
+  attach stream closes and a new attach works after `restarted` (test
+  `kept_terminal_survives_signal`).
+- Stream channel numbers come from a per-connection counter that only goes up
+  (`Conn::new_channel` in `wire.rs`): a closed channel's number is never reused.
