@@ -2,9 +2,11 @@
 
 mod client;
 mod error;
+mod stream;
 mod types;
 pub mod wire;
 
 pub use client::Client;
 pub use error::HcError;
-pub use types::{Hello, ServerStatus};
+pub use stream::{Stream, StreamEvent};
+pub use types::{AttachRequest, Foreground, Hello, RunRequest, ServerStatus, Status, TerminalInfo};

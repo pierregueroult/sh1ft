@@ -23,3 +23,77 @@ pub struct ServerStatus {
     #[serde(default)]
     pub finished: usize,
 }
+
+/// Parameters of `terminal.run`. Labels go out as an object.
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct RunRequest {
+    pub argv: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<std::path::PathBuf>,
+    pub env: std::collections::BTreeMap<String, String>,
+    pub labels: std::collections::BTreeMap<String, String>,
+    pub keep: bool,
+}
+
+/// Parameters of `terminal.attach`.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct AttachRequest {
+    pub terminal: String,
+    pub cols: u16,
+    pub rows: u16,
+    pub history: u32,
+}
+
+/// A terminal record, as `terminal.list`, `terminal.run` and events give it.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct TerminalInfo {
+    pub address: String,
+    pub name: Option<String>,
+    pub labels: std::collections::BTreeMap<String, String>,
+    pub state: String,
+    pub title: String,
+    pub cwd: Option<std::path::PathBuf>,
+    pub cols: u16,
+    pub rows: u16,
+    pub status: Option<Status>,
+    pub turn: u64,
+    pub exit_code: Option<i32>,
+    pub reason: Option<String>,
+    pub foreground: Option<Foreground>,
+}
+
+/// An OSC 7501 program status report.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Status {
+    pub state: String,
+    pub kind: Option<String>,
+    pub app: String,
+    pub title: String,
+    pub msg: String,
+}
+
+/// The terminal's foreground process.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Foreground {
+    pub pid: i32,
+    pub name: String,
+    pub argv: Vec<String>,
+    pub cwd: String,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct ListReply {
+    pub terminals: Vec<TerminalInfo>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct AttachReply {
+    pub channel: u32,
+    #[serde(default)]
+    pub automatic_input: bool,
+}

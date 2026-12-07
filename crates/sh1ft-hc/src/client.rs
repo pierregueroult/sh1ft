@@ -1,22 +1,25 @@
 //! One framed connection to herdr-core. A reader thread routes channel-0 replies to their
 //! pending calls and every other channel to the receiver registered for it.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use futures::channel::{mpsc, oneshot};
+use futures::channel::oneshot;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
+use crate::types::{AttachReply, ListReply};
 use crate::wire::{self, DATA, Frame};
-use crate::{HcError, Hello, ServerStatus};
+use crate::{AttachRequest, HcError, Hello, RunRequest, ServerStatus, Stream, TerminalInfo};
 
 type Reply = Result<Value, HcError>;
+/// Takes the frames of one channel; returns false once it wants no more.
+type Sink = Box<dyn FnMut(Frame) -> bool + Send>;
 
 #[derive(Clone)]
 pub struct Client {
@@ -36,7 +39,12 @@ struct Inner {
 struct Routes {
     closed: bool,
     pending: HashMap<u64, oneshot::Sender<Reply>>,
-    channels: HashMap<u32, mpsc::UnboundedSender<Frame>>,
+    channels: HashMap<u32, Sink>,
+    /// Frames that reached a channel before its owner registered it (the attach reply and the
+    /// first paint can be read back to back).
+    early: HashMap<u32, Vec<Frame>>,
+    /// Channels given up: their late frames (the core's answering CLOSE) are dropped.
+    retired: HashSet<u32>,
 }
 
 impl Client {
@@ -45,7 +53,7 @@ impl Client {
         Client::from_stream(UnixStream::connect(socket)?)
     }
 
-    fn from_stream(stream: UnixStream) -> Result<Client, HcError> {
+    pub(crate) fn from_stream(stream: UnixStream) -> Result<Client, HcError> {
         let mut reader = BufReader::new(stream.try_clone()?);
         let mut writer = stream;
         let hello =
@@ -117,6 +125,58 @@ impl Client {
         self.call("server.status", json!({})).await
     }
 
+    pub async fn run(&self, req: RunRequest) -> Result<TerminalInfo, HcError> {
+        self.call("terminal.run", req).await
+    }
+
+    pub async fn list(&self, all: bool) -> Result<Vec<TerminalInfo>, HcError> {
+        let reply: ListReply = self.call("terminal.list", json!({"all": all})).await?;
+        Ok(reply.terminals)
+    }
+
+    pub async fn kill(&self, terminal: &str) -> Result<(), HcError> {
+        self.call::<_, Value>("terminal.kill", json!({"terminal": terminal}))
+            .await
+            .map(drop)
+    }
+
+    pub async fn rm(&self, terminal: &str) -> Result<(), HcError> {
+        self.call::<_, Value>("terminal.rm", json!({"terminal": terminal}))
+            .await
+            .map(drop)
+    }
+
+    /// Attaches to a live terminal. Output that arrives before the reply is kept, in order.
+    pub async fn attach(&self, req: AttachRequest) -> Result<Stream, HcError> {
+        let reply: AttachReply = self.call("terminal.attach", req).await?;
+        let automatic =
+            reply.automatic_input && self.hello().features.iter().any(|f| f == "automatic_input");
+        Ok(Stream::open(self, reply.channel, automatic))
+    }
+
+    /// Hands the frames of `channel` to `sink`, starting with any that came early.
+    pub(crate) fn register(&self, channel: u32, sink: impl FnMut(Frame) -> bool + Send + 'static) {
+        let mut sink: Sink = Box::new(sink);
+        let mut routes = self.inner.routes.lock().expect("routes lock");
+        if routes.closed {
+            return;
+        }
+        for frame in routes.early.remove(&channel).unwrap_or_default() {
+            if !sink(frame) {
+                routes.retired.insert(channel);
+                return;
+            }
+        }
+        routes.channels.insert(channel, sink);
+    }
+
+    pub(crate) fn unregister(&self, channel: u32) {
+        let mut routes = self.inner.routes.lock().expect("routes lock");
+        routes.channels.remove(&channel);
+        routes.early.remove(&channel);
+        routes.retired.insert(channel);
+    }
+
     /// Writes one frame.
     pub(crate) fn send(&self, channel: u32, kind: u8, payload: &[u8]) -> Result<(), HcError> {
         let frame = wire::encode(channel, kind, payload);
@@ -139,6 +199,7 @@ fn read_loop(routes: &Mutex<Routes>, mut reader: BufReader<UnixStream>) {
         let _ = tx.send(Err(HcError::Closed));
     }
     routes.channels.clear();
+    routes.early.clear();
 }
 
 fn route(routes: &Mutex<Routes>, frame: Frame) {
@@ -148,9 +209,15 @@ fn route(routes: &Mutex<Routes>, frame: Frame) {
         }
         return;
     }
-    let routes = routes.lock().expect("routes lock");
-    if let Some(tx) = routes.channels.get(&frame.channel) {
-        let _ = tx.unbounded_send(frame);
+    let mut routes = routes.lock().expect("routes lock");
+    let channel = frame.channel;
+    if let Some(sink) = routes.channels.get_mut(&channel) {
+        if !sink(frame) {
+            routes.channels.remove(&channel);
+            routes.retired.insert(channel);
+        }
+    } else if !routes.retired.contains(&channel) {
+        routes.early.entry(channel).or_default().push(frame);
     }
 }
 
@@ -181,12 +248,12 @@ impl Drop for Inner {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::io::Read;
 
     /// A fake core on one end of a socket pair: answers hello, then reports what it reads.
-    fn fake_core(core: UnixStream) -> std::thread::JoinHandle<usize> {
+    pub(crate) fn fake_core(core: UnixStream) -> std::thread::JoinHandle<Vec<u8>> {
         std::thread::spawn(move || {
             let mut reader = BufReader::new(core.try_clone().unwrap());
             let mut line = String::new();
@@ -194,7 +261,8 @@ mod tests {
             let reply = json!({"jsonrpc": "2.0", "id": 0, "result": {"generation": 1, "version": "0.1.23", "framed": true}});
             (&core).write_all(format!("{reply}\n").as_bytes()).unwrap();
             let mut rest = Vec::new();
-            reader.read_to_end(&mut rest).unwrap()
+            reader.read_to_end(&mut rest).unwrap();
+            rest
         })
     }
 
@@ -204,6 +272,9 @@ mod tests {
         let core = fake_core(theirs);
         let client = Client::from_stream(ours).unwrap();
         drop(client);
-        assert_eq!(core.join().unwrap(), 0, "the fake core reads end of stream");
+        assert!(
+            core.join().unwrap().is_empty(),
+            "the fake core reads end of stream"
+        );
     }
 }
