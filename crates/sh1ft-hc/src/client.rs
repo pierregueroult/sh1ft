@@ -49,6 +49,8 @@ struct Routes {
     early: HashMap<u32, Vec<Frame>>,
     /// Channels given up: their late frames (the core's answering CLOSE) are dropped.
     retired: HashSet<u32>,
+    /// Dropped when the connection ends, which wakes each [`Client::closed`].
+    on_close: Vec<oneshot::Sender<()>>,
 }
 
 impl Client {
@@ -127,6 +129,25 @@ impl Client {
 
     pub async fn server_status(&self) -> Result<ServerStatus, HcError> {
         self.call("server.status", json!({})).await
+    }
+
+    /// Asks the core to hand its programs to the next core and exit; await [`Client::closed`]
+    /// for the exit.
+    pub async fn server_restart(&self) -> Result<(), HcError> {
+        let _: Value = self.call("server.restart", json!({})).await?;
+        Ok(())
+    }
+
+    /// Resolves once the connection has ended (at once if it already has).
+    pub fn closed(&self) -> impl Future<Output = ()> + Send + 'static {
+        let (tx, rx) = oneshot::channel();
+        let mut routes = self.inner.routes.lock().expect("routes lock");
+        if !routes.closed {
+            routes.on_close.push(tx);
+        }
+        async move {
+            let _ = rx.await;
+        }
     }
 
     pub async fn run(&self, req: RunRequest) -> Result<TerminalInfo, HcError> {
@@ -226,6 +247,7 @@ fn read_loop(routes: &Mutex<Routes>, mut reader: BufReader<UnixStream>) {
     }
     routes.channels.clear();
     routes.early.clear();
+    routes.on_close.clear();
 }
 
 fn route(routes: &Mutex<Routes>, frame: Frame) {
@@ -290,6 +312,51 @@ pub(crate) mod tests {
             reader.read_to_end(&mut rest).unwrap();
             rest
         })
+    }
+
+    /// A core that answers hello, then hangs up.
+    fn hanging_up_core(core: UnixStream) -> std::thread::JoinHandle<()> {
+        std::thread::spawn(move || {
+            let mut reader = BufReader::new(core.try_clone().unwrap());
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let reply = json!({"jsonrpc": "2.0", "id": 0, "result": {"generation": 1, "version": "0.1.23", "framed": true}});
+            (&core).write_all(format!("{reply}\n").as_bytes()).unwrap();
+        })
+    }
+
+    /// Runs `future` on a thread; None if it has not finished within a second.
+    fn within_a_second<F: std::future::Future + Send + 'static>(future: F) -> Option<F::Output>
+    where
+        F::Output: Send + 'static,
+    {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(futures::executor::block_on(future));
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(1)).ok()
+    }
+
+    #[test]
+    fn closed_resolves_when_the_core_hangs_up() {
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        let core = hanging_up_core(theirs);
+        let client = Client::from_stream(ours).unwrap();
+        let waiting = client.closed();
+        core.join().unwrap();
+        assert!(within_a_second(waiting).is_some());
+        assert!(
+            within_a_second(client.closed()).is_some(),
+            "already closed resolves at once"
+        );
+    }
+
+    #[test]
+    fn closed_waits_while_the_core_is_there() {
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        let _core = fake_core(theirs);
+        let client = Client::from_stream(ours).unwrap();
+        assert!(within_a_second(client.closed()).is_none());
     }
 
     #[test]

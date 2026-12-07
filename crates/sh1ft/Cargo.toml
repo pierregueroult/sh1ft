@@ -6,3 +6,10 @@ publish.workspace = true
 description = "The sh1ft app"
 
 [dependencies]
+anyhow = "1"
+futures = "0.3"
+sh1ft-hc = { path = "../sh1ft-hc" }
+smol = "2"
+
+[dev-dependencies]
+tempfile = "3"

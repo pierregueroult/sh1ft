@@ -50,6 +50,7 @@ count them as a person typing. Not done in the spike yet.
 | `events.subscribe` | snapshot then ordered `event` notifications (created, lost, restarted, finished, status, turn, title, size...), `heartbeat` every 15 s, `missed` + fresh snapshot when behind. Feeds the tab list and agent status (`sh1ft-hc` `subscribe`) |
 | `terminal.list`, `terminal.rm` | list (`{terminals: [...]}`, `all` adds finished ones); remove a finished terminal |
 | `terminal.read` | screen plus history as text. Not used yet: input for the context engine |
+| `server.status`, `server.restart` | pid and version; hand programs to the next core and exit, the connection closes after the reply (`Client::closed` resolves). See [lifecycle](lifecycle.md) |
 
 New terminals run with a default headless size of 200x120 until a viewer attaches and sets its own.
 The reported terminal `identity` is `ghostty 1.3.2-dev`.

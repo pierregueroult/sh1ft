@@ -38,6 +38,36 @@ sh1ft-owned locations, so the bundled core never meets a user's own Herdr instal
 - `hc update` replaces the binary from upstream releases (`HERDR_RELEASES_URL`). The bundled core
   must never do that ([decision 0003](../../architecture/decisions/0003-single-dmg-distribution.md)).
 
+## Restart adoption (what sh1ft does on a version mismatch)
+
+- `server.restart` (RPC, params `{}`) saves the core's environment, hands its programs to the
+  holder and exits; the reply comes first, then the connection closes. Upstream `hc` waits for
+  that end of stream with a 30 s read timeout (`cli/server.rs`, `wait_closed`).
+- The **holder** then launches the next core from the old core's own executable path
+  (`platform::resume_executable`, `current_exe`), not from whichever binary asked for the restart.
+  Inside a replaced `.app` that path holds the new binary; elsewhere the old version comes back.
+  So sh1ft runs `server start` with the bundled binary afterwards (a no-op if the successor is
+  up), reconnects and compares versions again: still different is an error, never a loop.
+- Checked in `crates/sh1ft/tests/core.rs`: a terminal started before the restart is still live
+  in the next core, and a reattach repaints its screen. Without the RPC, the old core keeps
+  answering and the test fails.
+- `hc --version` prints `hc <version>`; `hello.version` is the bare version.
+
+## sh1ft's core
+
+- Session `sh1ft`, socket `~/Library/Application Support/sh1ft/run/hc.sock`. When that path plus
+  the holder suffix (`.holder.` + 8 + `.sock`) passes 103 bytes, the socket goes to
+  `<per-user temp>/sh1ft-<uid>/hc.sock`, the per-user temp folder from
+  `confstr(_CS_DARWIN_USER_TEMP_DIR)` (`/var/folders/.../T`), never the shared `/tmp`.
+- The socket folder is created with mode 0700 and refused unless it is a real folder owned by
+  the user with no group or world access (a symlink is refused).
+- The core is started with the user's login environment (`$SHELL -l -c '/usr/bin/env -0'`, 5 s
+  timeout, the app's own environment as fallback), so shells get the user's `PATH` even when
+  sh1ft is launched from the Finder.
+- A test that is killed (a hung mutation run) skips its `Drop` and leaves its isolated core
+  running under `/tmp/hc*`: stop it with that folder's `HC_SOCKET`, `HC_SESSION` (the name under
+  `state/herdr-core/`) and `XDG_STATE_HOME`, then `herdr-core server stop`.
+
 ## Not checked yet
 
 - The platform default state directory on macOS when `XDG_STATE_HOME` is unset (`platform::data_dirs`).
