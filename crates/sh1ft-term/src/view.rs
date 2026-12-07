@@ -127,6 +127,18 @@ impl TerminalView {
         self.closed
     }
 
+    /// The visible rows as text, trailing blanks trimmed.
+    pub fn screen_text(&self) -> String {
+        let rows = self.cache.rows().len();
+        let Some(last) = rows.checked_sub(1) else {
+            return String::new();
+        };
+        self.selected_text(Selection {
+            anchor: (0, 0),
+            head: (u16::MAX, last as u16),
+        })
+    }
+
     fn ingest(&mut self, batch: &[Vec<u8>], cx: &mut Context<Self>) {
         let mut total = 0;
         for chunk in batch {

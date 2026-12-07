@@ -164,3 +164,11 @@ fn selection_counts_cells_not_chars(cx: &mut TestAppContext) {
     assert_eq!(text((0, 0), (3, 0)), "cafe\u{301}");
     assert_eq!(text((5, 0), (6, 0)), "ok");
 }
+
+#[gpui::test]
+fn screen_text_shows_output(cx: &mut TestAppContext) {
+    let h = harness(cx, [b"first\r\nsecond line".to_vec()]);
+    cx.run_until_parked();
+    let text = h.view.read_with(cx, |v, _| v.screen_text());
+    assert!(text.starts_with("first\nsecond line"), "{text:?}");
+}

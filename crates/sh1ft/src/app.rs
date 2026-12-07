@@ -1,0 +1,85 @@
+//! The window's root: shown at once, it connects to the core in the background, then holds the
+//! workspace (or says why it could not).
+
+use std::path::PathBuf;
+
+use gpui::{Context, Entity, Window, div, prelude::*, rgb};
+
+use crate::core::{CorePaths, ensure_core, hc_binary, login_env};
+use crate::window::{WindowSettings, WorkspaceWindow};
+use crate::workspace::Workspace;
+
+enum State {
+    Connecting,
+    Failed(String),
+    Ready(Entity<WorkspaceWindow>),
+}
+
+pub struct Root {
+    state: State,
+}
+
+impl Root {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Root {
+        let connecting = cx.background_spawn(async {
+            let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into());
+            let env = login_env(PathBuf::from(&shell).as_path());
+            let paths = CorePaths::for_user()?;
+            let client = ensure_core(&hc_binary()?, &paths, &env).await?;
+            let shell = env.get("SHELL").cloned().unwrap_or(shell);
+            let home = env
+                .get("HOME")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| paths.root.clone());
+            anyhow::Ok((client, paths, shell, home))
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = connecting.await;
+            let _ = this.update_in(cx, |root, window, cx| {
+                root.state = match result {
+                    Ok((client, paths, shell, home)) => {
+                        let ui_path = paths.root.join("ui.json");
+                        let workspace = Workspace::load(&ui_path);
+                        let settings = WindowSettings {
+                            shell,
+                            home,
+                            ui_path: Some(ui_path),
+                        };
+                        State::Ready(cx.new(|cx| {
+                            WorkspaceWindow::new(client, workspace, settings, window, cx)
+                        }))
+                    }
+                    Err(error) => State::Failed(format!("{error:#}")),
+                };
+                cx.notify();
+            });
+        })
+        .detach();
+        Root {
+            state: State::Connecting,
+        }
+    }
+}
+
+impl Render for Root {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let message = |text: String| {
+            div()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .p_8()
+                .bg(rgb(0x1e2127))
+                .text_color(rgb(0x8a8f98))
+                .child(text)
+        };
+        match &self.state {
+            State::Connecting => message("Starting the terminal core…".into()).into_any_element(),
+            State::Failed(error) => {
+                message(format!("The terminal core could not start: {error}")).into_any_element()
+            }
+            State::Ready(workspace) => workspace.clone().into_any_element(),
+        }
+    }
+}

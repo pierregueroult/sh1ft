@@ -8,10 +8,13 @@ description = "The sh1ft app"
 [dependencies]
 anyhow = "1"
 futures = "0.3"
+gpui = "=0.2.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sh1ft-hc = { path = "../sh1ft-hc" }
+sh1ft-term = { path = "../sh1ft-term" }
 smol = "2"
 
 [dev-dependencies]
+gpui = { version = "=0.2.2", features = ["test-support"] }
 tempfile = "3"

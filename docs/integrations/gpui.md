@@ -67,3 +67,20 @@ Spike shortcuts, not to copy into the product:
 
 Not covered yet: IME, mouse reporting to programs, focus reports, wide-character selection by
 half cell.
+
+## Workspace window (`crates/sh1ft`)
+
+- The window opens at once on a "starting the terminal core" screen; `login_env` and
+  `ensure_core` block, so they run on `background_spawn`, and the workspace replaces the screen
+  when the core answers (or the error is shown).
+- Tab actions are plain `actions!` (`SelectTab1`..`SelectTab9`): an action carrying a number
+  needs serde and schemars derives, for nine keys that is not worth it.
+- A `#[gpui::test]` that talks to a real core needs `cx.executor().allow_parking()`, then a loop
+  of `run_until_parked` and short sleeps until the condition holds: the core's replies arrive on
+  other threads (test `new_terminal_appears_selected_and_attached`).
+- End-to-end runs set `HOME` to a temporary folder: the core, `ui.json` and the shells' profiles
+  stay there, and the user's own profile (which may start their Herdr) is never read. Input goes
+  through `hc send` (a bracketed paste plus Enter: in vim it inserts text) and `hc keys`
+  (`esc`, `shift+z`...); screenshots with `screencapture -l <window id>` of the app's window only.
+- A window manager may resize the window at launch; zsh redraws its prompt on resize and may
+  overwrite the lines just above it, as in any terminal.
