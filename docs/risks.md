@@ -14,5 +14,5 @@ The risks listed in the project brief, with what is known so far. Updated after 
 | Semantic context from terminal output | Open | `terminal.read` gives text; native agent history adapters may still be needed |
 | Secret filtering | Open | Nothing done |
 | Prompt injection through terminal output | Open | Terminal output must be treated as untrusted data by the context engine |
-| Shell environment of new terminals | Open | A login shell runs the user's profile, which may start other tools (it started the user's own Herdr in spike 02) |
+| Shell environment of new terminals | **Accepted** | A login shell runs the user's profile, which may start other tools. Shells say `TERM_PROGRAM=ghostty`, so a profile that starts tmux in Ghostty starts it in sh1ft too; such a profile tests `SH1FT_TERMINAL` ([lifecycle](integrations/herdr-core/lifecycle.md#sh1fts-core)) |
 | Single .dmg distribution | **Partly resolved** | `cargo xtask dmg` ships the client and its core as a helper app; signing and notarization not done, and the core still shares herdr-core's config folder ([0003](architecture/decisions/0003-single-dmg-distribution.md)) |

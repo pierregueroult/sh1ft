@@ -68,6 +68,14 @@ and others read `XDG_CONFIG_HOME`: to check before setting them.
 - The core is started with the user's login environment (`$SHELL -l -c '/usr/bin/env -0'`, 5 s
   timeout, the app's own environment as fallback), so shells get the user's `PATH` even when
   sh1ft is launched from the Finder.
+- Every shell the core starts gets `TERM_PROGRAM=ghostty` and `TERM_PROGRAM_VERSION` set to
+  its libghostty-vt version (`child_env` in `api/run.rs`), whatever the client asks for unless it
+  overrides them. sh1ft keeps that identity on purpose: tools turn on their Ghostty features
+  (kitty keyboard, graphics) from it, and asking every library to learn `sh1ft` is not an
+  option. The cost: a profile that keys on Ghostty also runs inside sh1ft, such as
+  `[[ "$TERM_PROGRAM" == "ghostty" ]] && exec tmux new-session`. Such a profile tells sh1ft apart
+  with `SH1FT_TERMINAL=1`, which sh1ft sets on every shell it opens:
+  `[[ -z "$SH1FT_TERMINAL" ]]`.
 - A test that is killed (a hung mutation run) skips its `Drop` and leaves its isolated core
   running under `/tmp/hc*`: stop it with that folder's `HC_SOCKET`, `HC_SESSION` (the name under
   `state/herdr-core/`) and `XDG_STATE_HOME`, then `herdr-core server stop`.
