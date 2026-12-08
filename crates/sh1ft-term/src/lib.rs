@@ -17,7 +17,8 @@ pub use mouse::{Mods, MouseAction, MouseBtn, MouseInput};
 pub use rows::{CellRun, CursorInfo, CursorShape, Rgb, RowCache, RowLine, RowUpdate};
 pub use select::{Granularity, Selection, TextPoint, UrlAction, UrlMatch, url_at};
 pub use view::{
-    BATCH_BUDGET, Copy, Paste, TermInput, TermIo, TerminalEvent, TerminalView, ViewOptions,
+    BATCH_BUDGET, Copy, Paste, PasteOutcome, TermInput, TermIo, TerminalEvent, TerminalView,
+    ViewOptions,
 };
 
 #[cfg(test)]

@@ -524,3 +524,97 @@ fn printable_prefix_twice_types_it(cx: &mut TestAppContext) {
         screen(w, cx, &address).lines().any(|l| l.contains('`'))
     });
 }
+
+/// A multi-line paste into `cat` (no bracketed paste) waits for enter; escape drops it.
+#[gpui::test]
+fn risky_paste_waits_for_confirmation(cx: &mut TestAppContext) {
+    let (iso, window, cx) = open(cx);
+    let address = cat_pane(&iso, cx, &window, "");
+    let paste = |cx: &mut VisualTestContext, text: &str| {
+        cx.update(|_, cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string(text.into())));
+        cx.dispatch_action(sh1ft_term::Paste);
+    };
+    paste(cx, "dropped-1\ndropped-2");
+    wait_until(cx, &window, "the paste asks first", |w, _| {
+        w.paste_pending()
+    });
+    cx.simulate_keystrokes("escape");
+    assert!(!window.read_with(cx, |w, _| w.paste_pending()));
+    paste(cx, "kept-1\nkept-2");
+    wait_until(cx, &window, "the paste asks again", |w, _| {
+        w.paste_pending()
+    });
+    cx.simulate_keystrokes("enter");
+    wait_until(cx, &window, "both lines reach cat", |w, cx| {
+        let text = screen(w, cx, &address);
+        text.contains("kept-1") && text.contains("kept-2")
+    });
+    let text = window.read_with(cx, |w, cx| screen(w, cx, &address));
+    assert!(!text.contains("dropped"), "{text}");
+    assert!(!window.read_with(cx, |w, _| w.paste_pending()));
+}
+
+fn paste_into_focused(cx: &mut VisualTestContext, text: &str) {
+    cx.update(|_, cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string(text.into())));
+    cx.dispatch_action(sh1ft_term::Paste);
+}
+
+/// The dialog is modal: a click over a pane behind it neither moves the focus nor reaches it.
+#[gpui::test]
+fn paste_dialog_blocks_clicks_to_the_panes_behind(cx: &mut TestAppContext) {
+    let (_iso, window, cx) = open(cx);
+    let (_left, right) = tab_split_right(cx, &window);
+    paste_into_focused(cx, "one\ntwo");
+    wait_until(cx, &window, "the paste asks first", |w, _| {
+        w.paste_pending()
+    });
+    // The left pane's top-left corner, past the sidebar and the header.
+    cx.simulate_click(
+        gpui::point(gpui::px(260.), gpui::px(80.)),
+        gpui::Modifiers::default(),
+    );
+    cx.run_until_parked();
+    let focused = window.read_with(cx, |w, _| {
+        w.workspace().focused_address().map(str::to_owned)
+    });
+    assert_eq!(focused, Some(right));
+    assert!(window.read_with(cx, |w, _| w.paste_pending()));
+}
+
+/// Leaving the tab drops the held paste and the keyboard follows the new tab.
+#[gpui::test]
+fn switching_tabs_drops_the_held_paste(cx: &mut TestAppContext) {
+    let (iso, window, cx) = open(cx);
+    let address = cat_pane(&iso, cx, &window, "");
+    cx.dispatch_action(NewTab);
+    wait_until(cx, &window, "a second tab", |w, _| {
+        w.workspace().tabs.len() == 2 && w.selected_view().is_some()
+    });
+    cx.dispatch_action(sh1ft::window::PrevTab);
+    wait_until(cx, &window, "back on cat", |w, _| {
+        w.workspace().focused_address() == Some(address.as_str())
+    });
+    paste_into_focused(cx, "gone-1\ngone-2");
+    wait_until(cx, &window, "the paste asks first", |w, _| {
+        w.paste_pending()
+    });
+    cx.dispatch_action(sh1ft::window::NextTab);
+    cx.run_until_parked();
+    assert!(!window.read_with(cx, |w, _| w.paste_pending()));
+    let focused = cx.update(|window_cx, cx| {
+        window
+            .read(cx)
+            .selected_view()
+            .map(|v| v.read(cx).focus_handle().is_focused(window_cx))
+    });
+    assert_eq!(
+        focused,
+        Some(true),
+        "the new tab's terminal has the keyboard"
+    );
+    cx.simulate_keystrokes("enter");
+    cx.dispatch_action(sh1ft::window::PrevTab);
+    cx.run_until_parked();
+    let text = window.read_with(cx, |w, cx| screen(w, cx, &address));
+    assert!(!text.contains("gone"), "{text}");
+}

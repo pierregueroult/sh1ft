@@ -5,7 +5,7 @@ use std::rc::Rc;
 
 use libghostty_vt::render::{CellIterator, RenderState, RowIterator};
 use libghostty_vt::style::{Palette, RgbColor};
-use libghostty_vt::terminal::{CursorStyle, Options, ScrollViewport};
+use libghostty_vt::terminal::{ClipboardWriteError, CursorStyle, Mode, Options, ScrollViewport};
 use libghostty_vt::{Error, Terminal};
 
 use crate::mouse::MouseState;
@@ -14,6 +14,9 @@ use crate::{Appearance, CursorShape, Rgb};
 /// Prefix of the reply libghostty-vt writes for a title report (`ESC ] l`).
 const TITLE_REPORT: &[u8] = b"\x1b]l";
 
+/// The most decoded text a program may put on the clipboard at once.
+const CLIPBOARD_MAX: usize = 1 << 20;
+
 /// Not `Send`: libghostty-vt objects stay on the thread that made them (the UI thread).
 pub struct TerminalModel {
     pub(crate) terminal: Terminal<'static, 'static>,
@@ -21,6 +24,7 @@ pub struct TerminalModel {
     pub(crate) rows: RowIterator<'static>,
     pub(crate) cells: CellIterator<'static>,
     replies: Rc<RefCell<Vec<u8>>>,
+    clipboard: Rc<RefCell<Vec<String>>>,
     pub(crate) mouse: MouseState,
     /// Cell size in pixels from the last resize, for the mouse encoder.
     pub(crate) cell: (u32, u32),
@@ -42,12 +46,35 @@ impl TerminalModel {
                 sink.borrow_mut().extend_from_slice(data);
             }
         })?;
+        let clipboard = Rc::new(RefCell::new(Vec::new()));
+        let writes = Rc::clone(&clipboard);
+        terminal.on_clipboard_write(move |_, write| {
+            // Reads (`?`) never get here: libghostty-vt drops them. Only the last write can
+            // reach the clipboard, so a flood of them holds one.
+            // An empty write clears the clipboard. Text that is not UTF-8 reaches here empty:
+            // refuse it rather than clear.
+            let mut contents = write.contents().peekable();
+            let text = if contents.peek().is_none() {
+                String::new()
+            } else {
+                match contents.find(|c| c.mime.starts_with("text/")) {
+                    Some(c) if c.data.is_empty() => return Err(ClipboardWriteError::InvalidData),
+                    Some(c) if c.data.len() <= CLIPBOARD_MAX => c.data.to_owned(),
+                    _ => return Err(ClipboardWriteError::Denied),
+                }
+            };
+            let mut writes = writes.borrow_mut();
+            writes.clear();
+            writes.push(text);
+            Ok(())
+        })?;
         Ok(TerminalModel {
             terminal,
             render: RenderState::new()?,
             rows: RowIterator::new()?,
             cells: CellIterator::new()?,
             replies,
+            clipboard,
             mouse: MouseState::new()?,
             cell: (1, 1),
         })
@@ -82,6 +109,16 @@ impl TerminalModel {
     /// Feeds program output.
     pub fn feed(&mut self, bytes: &[u8]) {
         self.terminal.vt_write(bytes);
+    }
+
+    /// Text programs wrote to the clipboard (OSC 52), taken once.
+    pub fn take_clipboard_writes(&mut self) -> Vec<String> {
+        std::mem::take(&mut *self.clipboard.borrow_mut())
+    }
+
+    /// The program asked for bracketed paste (`?2004`).
+    pub fn bracketed_paste(&self) -> bool {
+        self.terminal.mode(Mode::BRACKETED_PASTE).unwrap_or(false)
     }
 
     /// Bytes the terminal wants written back to the program (query answers), taken once.

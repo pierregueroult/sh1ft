@@ -7,7 +7,7 @@ use std::time::Instant;
 use futures::StreamExt;
 use futures::channel::mpsc;
 use gpui::{
-    App, Bounds, Context, Entity, FocusHandle, Focusable, KeyDownEvent, MouseButton,
+    App, Bounds, Context, Div, Entity, FocusHandle, Focusable, KeyDownEvent, MouseButton,
     MouseMoveEvent, Pixels, Point, Render, Size, Subscription, Window, actions, div, point,
     prelude::*, px, size,
 };
@@ -102,6 +102,8 @@ pub struct WorkspaceWindow {
     dragging: Option<DividerDrag>,
     /// The prefix machine; None in the default keyboard mode.
     prefix: Option<Prefix>,
+    /// A paste held for the user's answer, and the terminal it goes to.
+    confirm: Option<(Entity<TerminalView>, String)>,
 }
 
 /// A pane never gets smaller than this many columns and rows.
@@ -176,6 +178,7 @@ impl WorkspaceWindow {
             pulsing: None,
             center,
             dragging: None,
+            confirm: None,
             prefix: cx
                 .try_global::<ConfigState>()
                 .and_then(|state| Prefix::for_config(&state.config)),
@@ -225,6 +228,37 @@ impl WorkspaceWindow {
     }
 
     /// The chip the focused pane shows while the prefix waits for its key.
+    /// A paste waits for the user's answer.
+    pub fn paste_pending(&self) -> bool {
+        self.confirm.is_some()
+    }
+
+    /// Sends or drops the held paste, then gives the focus back to its terminal.
+    fn answer_paste(&mut self, accept: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((view, text)) = self.confirm.take() else {
+            return;
+        };
+        // Only into the terminal it was meant for, still the one in front.
+        if accept && self.selected_view() == Some(&view) {
+            view.update(cx, |view, cx| view.paste_confirmed(&text, cx));
+        }
+        match self.selected_view() {
+            Some(view) => view.read(cx).focus_handle().focus(window),
+            None => self.focus.focus(window),
+        }
+        cx.notify();
+    }
+
+    /// While a paste waits, enter sends it, escape drops it and other keys do nothing.
+    fn confirm_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        cx.stop_propagation();
+        match event.keystroke.key.as_str() {
+            "enter" => self.answer_paste(true, window, cx),
+            "escape" => self.answer_paste(false, window, cx),
+            _ => {}
+        }
+    }
+
     pub(crate) fn prefix_chip(&self) -> Option<String> {
         let prefix = self.prefix.as_ref().filter(|p| p.is_pending())?;
         let t = prefix.trigger();
@@ -237,6 +271,10 @@ impl WorkspaceWindow {
     /// The prefix machine sees every key the keymap did not bind, before the focused pane: GPUI
     /// runs a bound key's action first.
     fn prefix_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.confirm.is_some() {
+            self.confirm_key(event, window, cx);
+            return;
+        }
         let Some(prefix) = self.prefix.as_mut() else {
             return;
         };
@@ -444,7 +482,12 @@ impl WorkspaceWindow {
         let io = term_io(stream, cx);
         let view = cx.new(|cx| TerminalView::new(io, SCROLLBACK, view_options(cx), cx));
         let watched = address.to_owned();
-        let subscription = cx.subscribe(&view, move |w, view, event, _| {
+        let subscription = cx.subscribe(&view, move |w, view, event, cx| {
+            if let TerminalEvent::ConfirmPaste(text) = event {
+                w.confirm = Some((view, text.clone()));
+                cx.notify();
+                return;
+            }
             // The stream ended while the terminal lives on (its program was lost): wait for the
             // core's `restarted`, whose Attach replaces this view.
             if *event == TerminalEvent::Closed
@@ -655,6 +698,12 @@ impl Render for WorkspaceWindow {
             .map(|pane| crate::workspace::display_title(pane, None))
             .unwrap_or_default();
         self.center = center_of(window);
+        // A held paste belongs to the terminal in front: another tab or a closed pane drops it.
+        if let Some((view, _)) = &self.confirm
+            && self.selected_view() != Some(view)
+        {
+            self.confirm = None;
+        }
         let area = self.center_area();
         let body = match self.workspace.selected_tab() {
             Some(tab) => panes::body(self, tab, area, &c, cx),
@@ -757,11 +806,17 @@ impl Render for WorkspaceWindow {
                 w.select_with(window, cx, Workspace::select_prev)
             }))
             .size_full()
+            .relative()
             .flex()
             .flex_row()
             .text_color(c.text)
             .child(sidebar::sidebar(&self.workspace, pulse, cx))
             .child(center)
+            .children(
+                self.confirm
+                    .as_ref()
+                    .map(|(_, text)| paste_dialog(text, &c, cx)),
+            )
     }
 }
 
@@ -773,5 +828,90 @@ fn view_options(cx: &App) -> ViewOptions {
     ViewOptions {
         copy_on_select: config.copy_on_select != sh1ft_config::CopyOnSelect::Off,
         clipboard_write: config.clipboard_write,
+        paste_protection: config.paste_protection,
     }
+}
+
+/// Lines of a held paste shown in its dialog.
+const PREVIEW_LINES: usize = 5;
+
+/// The question over a risky paste: what it holds, Paste or Cancel.
+fn paste_dialog(text: &str, c: &theme::Chrome, cx: &mut Context<WorkspaceWindow>) -> Div {
+    let lines = text.lines().count().max(1);
+    let mut preview: Vec<String> = text
+        .lines()
+        .take(PREVIEW_LINES)
+        .map(str::to_owned)
+        .collect();
+    if lines > PREVIEW_LINES {
+        preview.push(format!("… {} more", lines - PREVIEW_LINES));
+    }
+    let button = |id: &'static str, label: &'static str, primary: bool| {
+        div()
+            .id(id)
+            .px(px(10.))
+            .py(px(4.))
+            .rounded(px(theme::CHIP_RADIUS))
+            .text_size(px(theme::TEXT_BODY))
+            .when(primary, |b| b.bg(c.accent).text_color(c.glass.opacity(1.)))
+            .when(!primary, |b| b.bg(c.hover).text_color(c.text))
+            .cursor_pointer()
+            .child(label)
+    };
+    let backdrop = gpui::hsla(0., 0., 0., 0.25);
+    div()
+        .absolute()
+        .inset_0()
+        // Modal: no click reaches the panes behind.
+        .occlude()
+        .bg(backdrop)
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(
+            theme::overlay(c)
+                .w(px(440.))
+                .p(px(16.))
+                .flex()
+                .flex_col()
+                .gap(px(12.))
+                .child(
+                    div()
+                        .text_size(px(theme::TEXT_BODY))
+                        .text_color(c.text)
+                        .child(format!("Paste {lines} lines?")),
+                )
+                .child(
+                    div()
+                        .text_size(px(theme::TEXT_XS))
+                        .text_color(c.muted)
+                        .child("The program did not ask for bracketed paste: each line runs as if typed."),
+                )
+                .child(
+                    div()
+                        .p(px(8.))
+                        .rounded(px(theme::CHIP_RADIUS))
+                        .bg(c.surface)
+                        .text_size(px(theme::TEXT_XS))
+                        .text_color(c.muted)
+                        .flex()
+                        .flex_col()
+                        .children(preview.into_iter().map(|line| {
+                            div().overflow_hidden().whitespace_nowrap().text_ellipsis().child(line)
+                        })),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .justify_end()
+                        .gap(px(8.))
+                        .child(button("paste-cancel", "Cancel  ⎋", false).on_click(
+                            cx.listener(|w, _, window, cx| w.answer_paste(false, window, cx)),
+                        ))
+                        .child(button("paste-accept", "Paste  ⏎", true).on_click(
+                            cx.listener(|w, _, window, cx| w.answer_paste(true, window, cx)),
+                        )),
+                ),
+        )
 }

@@ -1,6 +1,6 @@
 //! Model and row-cache behavior, through the public API.
 
-use crate::{RowCache, TerminalModel};
+use crate::{KeyInput, RowCache, TerminalModel};
 
 fn model() -> TerminalModel {
     TerminalModel::new(20, 5, 100).unwrap()
@@ -153,4 +153,78 @@ fn run_cells_split_by_cell() {
     assert_eq!(cells[3], (3, "e\u{301}"));
     assert_eq!(cells[5], (5, "o"));
     assert_eq!(cells.len(), usize::from(run.width));
+}
+
+#[test]
+fn osc52_write_reaches_the_clipboard() {
+    let mut m = model();
+    m.feed(b"\x1b]52;c;aGVsbG8=\x07");
+    assert_eq!(m.take_clipboard_writes(), ["hello"]);
+    assert!(m.take_clipboard_writes().is_empty(), "taken once");
+}
+
+#[test]
+fn osc52_read_is_refused() {
+    let mut m = model();
+    m.feed(b"\x1b]52;c;?\x07");
+    assert!(m.take_replies().is_empty());
+    assert!(m.take_clipboard_writes().is_empty());
+}
+
+#[test]
+fn osc52_over_a_mebibyte_is_dropped() {
+    // "YWFh" is "aaa": the first decodes to 1 MiB + 2 bytes, the second to 1 MiB - 1.
+    let mut m = model();
+    let big = "YWFh".repeat(349_526);
+    m.feed(format!("\x1b]52;c;{big}\x07").as_bytes());
+    assert!(m.take_clipboard_writes().is_empty());
+    let fits = "YWFh".repeat(349_525);
+    m.feed(format!("\x1b]52;c;{fits}\x07").as_bytes());
+    assert_eq!(m.take_clipboard_writes().len(), 1);
+}
+
+fn option(key: &str, key_char: &str) -> KeyInput {
+    KeyInput {
+        key: key.into(),
+        key_char: Some(key_char.into()),
+        alt: true,
+        ..KeyInput::default()
+    }
+}
+
+#[test]
+fn option_space_sends_esc_space() {
+    let mut m = model();
+    // macOS composes a no-break space for option+space.
+    assert_eq!(
+        m.encode_key(&option("space", "\u{a0}")).as_deref(),
+        Some(&b"\x1b "[..])
+    );
+    // A composed character stays: option+5 types `[` on a French layout.
+    assert_eq!(m.encode_key(&option("5", "[")).as_deref(), Some(&b"["[..]));
+}
+
+#[test]
+fn option_space_under_kitty_sets_alt() {
+    let mut m = model();
+    m.feed(b"\x1b[>1u");
+    assert_eq!(
+        m.encode_key(&option("space", "\u{a0}")).as_deref(),
+        Some(&b"\x1b[32;3u"[..])
+    );
+}
+
+#[test]
+fn osc52_empty_write_clears_the_clipboard() {
+    let mut m = model();
+    m.feed(b"\x1b]52;c;\x07");
+    assert_eq!(m.take_clipboard_writes(), [""]);
+}
+
+#[test]
+fn osc52_invalid_text_is_refused() {
+    let mut m = model();
+    // `/w==` decodes to 0xFF: not UTF-8.
+    m.feed(b"\x1b]52;c;/w==\x07");
+    assert!(m.take_clipboard_writes().is_empty());
 }

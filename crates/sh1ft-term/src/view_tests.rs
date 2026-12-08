@@ -7,7 +7,9 @@ use futures::channel::mpsc;
 use gpui::{AppContext as _, TestAppContext};
 
 use crate::view::{CellSpan, Pointer};
-use crate::{Mods, MouseBtn, TermInput, TermIo, TerminalView, ViewOptions};
+use crate::{
+    Mods, MouseBtn, PasteOutcome, TermInput, TermIo, TerminalEvent, TerminalView, ViewOptions,
+};
 
 struct Harness {
     output: mpsc::UnboundedSender<Vec<u8>>,
@@ -484,4 +486,78 @@ fn a_selection_does_not_cross_to_the_other_screen(cx: &mut TestAppContext) {
     h.output.unbounded_send(b"\x1b[?1049l".to_vec()).unwrap();
     cx.run_until_parked();
     assert_eq!(selected(&h, cx), None);
+}
+
+#[gpui::test]
+fn osc52_write_reaches_the_clipboard_when_allowed(cx: &mut TestAppContext) {
+    let options = ViewOptions {
+        clipboard_write: true,
+        ..ViewOptions::default()
+    };
+    let _h = harness_with(cx, [b"\x1b]52;c;aGVsbG8=\x07".to_vec()], options);
+    cx.run_until_parked();
+    let clip = cx.read_from_clipboard().and_then(|c| c.text());
+    assert_eq!(clip.as_deref(), Some("hello"));
+}
+
+#[gpui::test]
+fn osc52_denied_by_config(cx: &mut TestAppContext) {
+    let _h = harness(cx, [b"\x1b]52;c;aGVsbG8=\x07".to_vec()]);
+    cx.run_until_parked();
+    assert_eq!(cx.read_from_clipboard(), None);
+}
+
+fn guarded() -> ViewOptions {
+    ViewOptions {
+        paste_protection: true,
+        ..ViewOptions::default()
+    }
+}
+
+#[gpui::test]
+fn multiline_paste_needs_confirmation_without_bracketed_paste(cx: &mut TestAppContext) {
+    let h = harness_with(cx, Vec::<Vec<u8>>::new(), guarded());
+    cx.run_until_parked();
+    let asked = Rc::new(RefCell::new(Vec::new()));
+    let sink = Rc::clone(&asked);
+    cx.update(|cx| {
+        cx.subscribe(&h.view, move |_, event, _| {
+            if let TerminalEvent::ConfirmPaste(text) = event {
+                sink.borrow_mut().push(text.clone());
+            }
+        })
+        .detach()
+    });
+    let outcome = h.view.update(cx, |v, cx| v.paste_text("rm -rf x\nls", cx));
+    assert_eq!(outcome, PasteOutcome::NeedsConfirm("rm -rf x\nls".into()));
+    assert!(
+        typed(&h.inputs.borrow()).is_empty(),
+        "nothing sent before the answer"
+    );
+    assert_eq!(*asked.borrow(), ["rm -rf x\nls"]);
+    h.view
+        .update(cx, |v, cx| v.paste_confirmed("rm -rf x\nls", cx));
+    assert_eq!(typed(&h.inputs.borrow()), b"rm -rf x\rls");
+    // One line goes at once.
+    h.inputs.borrow_mut().clear();
+    let outcome = h.view.update(cx, |v, cx| v.paste_text("ls", cx));
+    assert_eq!(outcome, PasteOutcome::Sent);
+    assert_eq!(typed(&h.inputs.borrow()), b"ls");
+}
+
+#[gpui::test]
+fn bracketed_paste_needs_no_confirmation(cx: &mut TestAppContext) {
+    let h = harness_with(cx, [b"\x1b[?2004h".to_vec()], guarded());
+    cx.run_until_parked();
+    let outcome = h.view.update(cx, |v, cx| v.paste_text("a\nb", cx));
+    assert_eq!(outcome, PasteOutcome::Sent);
+    assert_eq!(typed(&h.inputs.borrow()), b"\x1b[200~a\nb\x1b[201~");
+}
+
+#[gpui::test]
+fn without_protection_a_multiline_paste_goes_at_once(cx: &mut TestAppContext) {
+    let h = harness(cx, Vec::<Vec<u8>>::new());
+    cx.run_until_parked();
+    let outcome = h.view.update(cx, |v, cx| v.paste_text("a\nb", cx));
+    assert_eq!(outcome, PasteOutcome::Sent);
 }

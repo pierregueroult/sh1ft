@@ -2,7 +2,6 @@
 
 use libghostty_vt::key::{Action, Encoder, Event, Key, Mods};
 use libghostty_vt::paste;
-use libghostty_vt::terminal::Mode;
 
 use crate::TerminalModel;
 
@@ -24,8 +23,18 @@ impl TerminalModel {
         if input.cmd {
             return None;
         }
-        // Option composes characters on macOS. Only when it typed the bare key itself does it
-        // act as Meta: libghostty-vt sends nothing for that with option-as-alt off.
+        // Option composes characters on macOS, and keeps them (option+5 types `[` on a French
+        // layout). Option+space composes a no-break space: take it as alt+space instead.
+        let option_space = input.alt && input.key == "space";
+        let kitty = self
+            .terminal
+            .kitty_keyboard_flags()
+            .is_ok_and(|flags| !flags.is_empty());
+        if option_space && !input.ctrl && !kitty {
+            return Some(b"\x1b ".to_vec());
+        }
+        // Only when Option typed the bare key itself does it act as Meta: libghostty-vt sends
+        // nothing for that with option-as-alt off.
         if input.alt && !input.ctrl && input.key_char.as_deref() == Some(input.key.as_str()) {
             let mut bytes = vec![0x1b];
             bytes.extend_from_slice(input.key.as_bytes());
@@ -40,7 +49,7 @@ impl TerminalModel {
         let text = input
             .key_char
             .as_deref()
-            .filter(|t| !input.ctrl && !t.chars().any(char::is_control));
+            .filter(|t| !input.ctrl && !option_space && !t.chars().any(char::is_control));
         // A composed character already used Option up.
         mods.set(Mods::ALT, input.alt && text.is_none());
         let mut consumed = Mods::empty();
@@ -54,7 +63,12 @@ impl TerminalModel {
             .set_mods(mods)
             .set_consumed_mods(consumed)
             .set_utf8(text);
-        if let Some(c) = single_char(&input.key) {
+        let unshifted = if input.key == "space" {
+            Some(' ')
+        } else {
+            single_char(&input.key)
+        };
+        if let Some(c) = unshifted {
             event.set_unshifted_codepoint(c);
         }
         let mut encoder = Encoder::new().ok()?;
@@ -66,7 +80,7 @@ impl TerminalModel {
 
     /// Pasted text: control bytes neutralized, bracketed when the program asked for it.
     pub fn encode_paste(&self, text: &str) -> Vec<u8> {
-        let bracketed = self.terminal.mode(Mode::BRACKETED_PASTE).unwrap_or(false);
+        let bracketed = self.bracketed_paste();
         let mut data = text.as_bytes().to_vec();
         let mut out = vec![0; data.len() + 16];
         match paste::encode(&mut data, bracketed, &mut out) {

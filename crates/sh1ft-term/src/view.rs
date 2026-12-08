@@ -51,6 +51,8 @@ pub struct TermIo {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TerminalEvent {
     TitleChanged(String),
+    /// A paste waits for the user's answer.
+    ConfirmPaste(String),
     /// The output ended: the program or the connection is gone.
     Closed,
 }
@@ -62,6 +64,16 @@ pub struct ViewOptions {
     pub copy_on_select: bool,
     /// Programs may write the clipboard (OSC 52).
     pub clipboard_write: bool,
+    /// A paste of several lines into a program without bracketed paste asks first.
+    pub paste_protection: bool,
+}
+
+/// What a paste did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PasteOutcome {
+    Sent,
+    /// Held until the user confirms it (`paste_confirmed`).
+    NeedsConfirm(String),
 }
 
 /// The pointer over the grid: its cell, its position in pixels from the grid's origin, and the
@@ -219,6 +231,12 @@ impl TerminalView {
                 (self.input)(TermInput::Automatic(replies));
             }
         }
+        let writes = self.model.take_clipboard_writes();
+        if self.options.clipboard_write
+            && let Some(text) = writes.into_iter().last()
+        {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+        }
         (self.input)(TermInput::Consumed(total));
         let title = self.model.title();
         if title.is_some() && title != self.title {
@@ -337,12 +355,29 @@ impl TerminalView {
         cx.notify();
     }
 
+    /// Pastes text, or holds it for confirmation: several lines into a program that did not ask
+    /// for bracketed paste run as typed commands.
+    pub fn paste_text(&mut self, text: &str, cx: &mut Context<Self>) -> PasteOutcome {
+        let risky = text.contains(['\n', '\r']) && !self.model.bracketed_paste();
+        if self.options.paste_protection && risky {
+            cx.emit(TerminalEvent::ConfirmPaste(text.to_owned()));
+            return PasteOutcome::NeedsConfirm(text.to_owned());
+        }
+        self.paste_confirmed(text, cx);
+        PasteOutcome::Sent
+    }
+
+    /// Sends a paste as is.
+    pub fn paste_confirmed(&mut self, text: &str, cx: &mut Context<Self>) {
+        let bytes = self.model.encode_paste(text);
+        if !bytes.is_empty() {
+            self.type_bytes(bytes, cx);
+        }
+    }
+
     fn paste(&mut self, cx: &mut Context<Self>) {
         if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-            let bytes = self.model.encode_paste(&text);
-            if !bytes.is_empty() {
-                self.type_bytes(bytes, cx);
-            }
+            self.paste_text(&text, cx);
         }
     }
 
