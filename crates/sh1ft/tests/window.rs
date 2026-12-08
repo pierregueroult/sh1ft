@@ -644,3 +644,55 @@ fn copy_mode_and_search_reach_the_focused_pane(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("escape");
     assert!(view.read_with(cx, |v, _| v.search_query().is_none()));
 }
+
+/// The palette finds an action by a few letters and runs it on enter.
+#[gpui::test]
+fn palette_runs_split_right(cx: &mut TestAppContext) {
+    let (_iso, window, cx) = open(cx);
+    cx.dispatch_action(NewTab);
+    wait_until(cx, &window, "a first pane", |w, _| {
+        w.selected_view().is_some()
+    });
+    cx.dispatch_action(sh1ft::window::Palette);
+    assert!(window.read_with(cx, |w, _| w.palette_open()));
+    cx.simulate_keystrokes("s p l i t space r");
+    assert_eq!(
+        window.read_with(cx, |w, _| w.palette_query().map(str::to_owned)),
+        Some("split r".into())
+    );
+    cx.simulate_keystrokes("enter");
+    assert!(!window.read_with(cx, |w, _| w.palette_open()));
+    wait_until(cx, &window, "two panes", |w, _| leaves(w).len() == 2);
+}
+
+#[gpui::test]
+fn palette_escape_closes_without_typing_into_the_pane(cx: &mut TestAppContext) {
+    let (iso, window, cx) = open(cx);
+    let address = cat_pane(&iso, cx, &window, "");
+    cx.dispatch_action(sh1ft::window::Palette);
+    cx.simulate_keystrokes("z z z escape");
+    assert!(!window.read_with(cx, |w, _| w.palette_open()));
+    cx.simulate_keystrokes("o k enter");
+    wait_until(cx, &window, "ok reaches cat", |w, cx| {
+        screen(w, cx, &address).contains("ok")
+    });
+    assert!(!window.read_with(cx, |w, cx| screen(w, cx, &address).contains("zzz")));
+}
+
+/// While the palette is open, bound keys do nothing behind it: no paste, no closed pane.
+#[gpui::test]
+fn palette_blocks_bound_keys_behind_it(cx: &mut TestAppContext) {
+    let (iso, window, cx) = open(cx);
+    let address = cat_pane(&iso, cx, &window, "");
+    cx.update(|_, cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string("leaked".into())));
+    cx.dispatch_action(sh1ft::window::Palette);
+    cx.simulate_keystrokes("cmd-v cmd-w");
+    cx.run_until_parked();
+    assert!(window.read_with(cx, |w, _| w.palette_open()));
+    assert_eq!(window.read_with(cx, |w, _| leaves(w)), std::slice::from_ref(&address));
+    cx.simulate_keystrokes("escape o k enter");
+    wait_until(cx, &window, "ok reaches cat", |w, cx| {
+        screen(w, cx, &address).contains("ok")
+    });
+    assert!(!window.read_with(cx, |w, cx| screen(w, cx, &address).contains("leaked")));
+}

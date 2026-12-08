@@ -233,6 +233,98 @@ pub fn install(cx: &mut App, config: &Config) {
     cx.bind_keys(bindings);
 }
 
+/// A key as macOS menus show it: `cmd-shift-d` is `⇧⌘D`.
+pub fn key_label(keystroke: &str) -> String {
+    let Ok(k) = Keystroke::parse(keystroke) else {
+        return keystroke.to_owned();
+    };
+    let m = k.modifiers;
+    let mut out = String::new();
+    for (on, sign) in [
+        (m.control, "⌃"),
+        (m.alt, "⌥"),
+        (m.shift, "⇧"),
+        (m.platform, "⌘"),
+    ] {
+        if on {
+            out.push_str(sign);
+        }
+    }
+    out.push_str(&key_sign(&k.key));
+    out
+}
+
+fn key_sign(key: &str) -> String {
+    match key {
+        "enter" => "↩".into(),
+        "tab" => "⇥".into(),
+        "space" => "Space".into(),
+        "escape" => "⎋".into(),
+        "backspace" => "⌫".into(),
+        "left" => "←".into(),
+        "right" => "→".into(),
+        "up" => "↑".into(),
+        "down" => "↓".into(),
+        k if k.chars().count() == 1 => k.to_uppercase(),
+        k => k.to_owned(),
+    }
+}
+
+/// The prefix as the pane's chip and the palette show it: `^A` for a ctrl key.
+pub fn prefix_label(t: &Trigger) -> String {
+    match (t.ctrl, t.alt, t.cmd, t.shift) {
+        (true, false, false, false) => format!("^{}", t.key.to_uppercase()),
+        _ => key_label(&t.to_gpui()),
+    }
+}
+
+/// The keys that run each command in the keyboard mode in force, to show them.
+pub struct KeymapView {
+    keys: Vec<(String, Command)>,
+    /// The prefix's label and the keys after it; None in the default mode.
+    prefix: Option<(String, Vec<(String, Command)>)>,
+}
+
+impl KeymapView {
+    pub fn from_config(config: &Config) -> KeymapView {
+        let prefix = Prefix::for_config(config).map(|p| {
+            let mut keys: Vec<(String, Command)> = p
+                .binds
+                .iter()
+                .map(|(key, (command, _))| (key.clone(), command.clone()))
+                .collect();
+            // Shortest first, then by name: one stable pick when two keys run a command.
+            keys.sort_by(|a, b| (a.0.len(), &a.0).cmp(&(b.0.len(), &b.0)));
+            (prefix_label(&p.trigger), keys)
+        });
+        KeymapView {
+            keys: bindings_for(config),
+            prefix,
+        }
+    }
+
+    /// `^A -  ⌘D`: the prefix key first in the prefix mode, then the cmd key.
+    pub fn binding(&self, command: &Command) -> Option<String> {
+        let prefix = self.prefix.as_ref().and_then(|(label, keys)| {
+            keys.iter().find(|(_, c)| c == command).map(|(key, _)| {
+                let key = if key.chars().count() == 1 {
+                    key.clone()
+                } else {
+                    key_label(key)
+                };
+                format!("{label} {key}")
+            })
+        });
+        let cmd = self
+            .keys
+            .iter()
+            .find(|(_, c)| c == command)
+            .map(|(key, _)| key_label(key));
+        let both: Vec<String> = prefix.into_iter().chain(cmd).collect();
+        (!both.is_empty()).then(|| both.join("  "))
+    }
+}
+
 /// Where the prefix machine is.
 #[derive(Debug, Clone, PartialEq)]
 pub enum PrefixState {

@@ -1,0 +1,420 @@
+//! The command palette: every action with its key, the open tabs, the config file and its
+//! problems, filtered by a fuzzy query.
+
+use std::io;
+use std::path::Path;
+
+use gpui::{Context, Div, div, prelude::*, px};
+use sh1ft_config::{BindAction, Problem};
+
+use crate::fuzzy;
+use crate::keymap::{Command, KeymapView, command};
+use crate::theme::{self, Chrome};
+use crate::window::WorkspaceWindow;
+use crate::workspace::{Workspace, display_title};
+
+/// One line of the palette.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Entry {
+    Action {
+        name: &'static str,
+        label: String,
+        binding: Option<String>,
+        run: Command,
+    },
+    Tab {
+        id: u64,
+        title: String,
+        folder: Option<String>,
+    },
+    OpenConfig,
+    /// The config's problems, when there are some.
+    Problems(usize),
+}
+
+impl Entry {
+    /// What the query is matched against.
+    pub fn text(&self) -> String {
+        match self {
+            Entry::Action { label, .. } => label.clone(),
+            Entry::Tab { title, folder, .. } => match folder {
+                Some(folder) => format!("{title} {folder}"),
+                None => title.clone(),
+            },
+            Entry::OpenConfig => "Open Config File".into(),
+            Entry::Problems(n) => format!("Show Config Problems ({n})"),
+        }
+    }
+}
+
+/// The actions the palette offers, by binding name, with their label.
+const ACTIONS: [(&str, &str); 23] = [
+    ("new_tab", "New Tab"),
+    ("split_right", "Split Right"),
+    ("split_down", "Split Down"),
+    ("close_pane", "Close Pane"),
+    ("close_tab", "Close Tab"),
+    ("zoom", "Zoom Pane"),
+    ("focus_left", "Focus Pane Left"),
+    ("focus_right", "Focus Pane Right"),
+    ("focus_up", "Focus Pane Up"),
+    ("focus_down", "Focus Pane Down"),
+    ("resize_left", "Resize Pane Left"),
+    ("resize_right", "Resize Pane Right"),
+    ("resize_up", "Resize Pane Up"),
+    ("resize_down", "Resize Pane Down"),
+    ("next_tab", "Next Tab"),
+    ("prev_tab", "Previous Tab"),
+    ("search", "Find"),
+    ("copy_mode", "Copy Mode"),
+    ("copy", "Copy"),
+    ("paste", "Paste"),
+    ("reload_config", "Reload Config"),
+    ("settings", "Settings"),
+    ("quit", "Quit sh1ft"),
+];
+
+/// Everything the palette lists: actions, then tabs, then the config.
+pub fn entries(workspace: &Workspace, keymap: &KeymapView, problems: usize) -> Vec<Entry> {
+    let actions = ACTIONS.iter().filter_map(|&(name, label)| {
+        let run = command(&BindAction::Action(name.into(), None))?;
+        Some(Entry::Action {
+            name,
+            label: label.into(),
+            binding: keymap.binding(&run),
+            run,
+        })
+    });
+    let tabs = workspace.tabs.iter().filter_map(|tab| {
+        let pane = workspace.pane(&tab.focused)?;
+        Some(Entry::Tab {
+            id: tab.id,
+            title: display_title(pane, None),
+            folder: pane
+                .cwd
+                .as_ref()
+                .and_then(|cwd| cwd.file_name())
+                .map(|name| name.to_string_lossy().into_owned()),
+        })
+    });
+    let problems = (problems > 0).then_some(Entry::Problems(problems));
+    actions
+        .chain(tabs)
+        .chain(std::iter::once(Entry::OpenConfig))
+        .chain(problems)
+        .collect()
+}
+
+pub struct Palette {
+    pub query: String,
+    pub selected: usize,
+    pub entries: Vec<Entry>,
+}
+
+impl Palette {
+    pub fn new(entries: Vec<Entry>) -> Palette {
+        Palette {
+            query: String::new(),
+            selected: 0,
+            entries,
+        }
+    }
+
+    /// The entries the query matches, best first.
+    pub fn shown(&self) -> Vec<&Entry> {
+        let texts: Vec<(String, &Entry)> = self.entries.iter().map(|e| (e.text(), e)).collect();
+        fuzzy::rank(&self.query, &texts, |(text, _)| text.as_str())
+            .into_iter()
+            .map(|(_, e)| *e)
+            .collect()
+    }
+
+    pub fn chosen(&self) -> Option<&Entry> {
+        self.shown().get(self.selected).copied()
+    }
+
+    pub fn type_text(&mut self, text: &str) {
+        self.query.push_str(text);
+        self.selected = 0;
+    }
+
+    pub fn backspace(&mut self) {
+        self.query.pop();
+        self.selected = 0;
+    }
+
+    /// Moves the selection, wrapping at both ends.
+    pub fn move_by(&mut self, delta: isize) {
+        let n = self.shown().len();
+        if n == 0 {
+            return;
+        }
+        let n = n as isize;
+        self.selected = (self.selected as isize + delta).rem_euclid(n) as usize;
+    }
+}
+
+/// What the palette overlay shows.
+pub enum Shown {
+    Commands(Palette),
+    Problems(Vec<Problem>),
+}
+
+/// The first lines of a config file sh1ft creates.
+const CONFIG_HEADER: &str = "# sh1ft config, read after Ghostty's own files, in Ghostty's syntax.\n\
+# Every Ghostty option sh1ft knows works here: https://ghostty.org/docs/config/reference\n\
+# sh1ft's own keys: keymap = prefix, prefix = ctrl+a, prefix-bind = <key>=<action>.\n";
+
+/// Creates the config file with its header when it does not exist; leaves one that does.
+pub fn ensure_config_file(path: &Path) -> io::Result<()> {
+    if path.exists() {
+        return Ok(());
+    }
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .and_then(|mut f| io::Write::write_all(&mut f, CONFIG_HEADER.as_bytes()))
+}
+
+/// A `file://` URL for a path, every byte but the unreserved ones and `/` escaped.
+pub fn file_url(path: &Path) -> String {
+    let mut url = String::from("file://");
+    for b in path.to_string_lossy().bytes() {
+        if b.is_ascii_alphanumeric() || b"/-_.~".contains(&b) {
+            url.push(char::from(b));
+        } else {
+            url.push_str(&format!("%{b:02X}"));
+        }
+    }
+    url
+}
+
+/// Rows shown at once; the list scrolls with the selection.
+const ROWS: usize = 10;
+
+fn row(c: &Chrome, selected: bool) -> Div {
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(8.))
+        .px(px(10.))
+        .py(px(5.))
+        .rounded(px(theme::CHIP_RADIUS))
+        .text_size(px(theme::TEXT_BODY))
+        .when(selected, |d| d.bg(c.hover))
+}
+
+fn entry_row(entry: &Entry, selected: bool, c: &Chrome) -> Div {
+    let (label, detail) = match entry {
+        Entry::Action { label, binding, .. } => (label.clone(), binding.clone()),
+        Entry::Tab { title, folder, .. } => (title.clone(), folder.clone()),
+        other => (other.text(), None),
+    };
+    row(c, selected)
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis()
+                .text_color(c.text)
+                .child(label),
+        )
+        .children(detail.map(|d| {
+            div()
+                .flex_none()
+                .text_size(px(theme::TEXT_XS))
+                .text_color(c.muted)
+                .child(d)
+        }))
+}
+
+fn commands(p: &Palette, c: &Chrome) -> Div {
+    let shown = p.shown();
+    let start = p.selected.saturating_sub(ROWS - 1);
+    let input = if p.query.is_empty() {
+        div()
+            .text_color(c.muted)
+            .child("Run a command or go to a tab…")
+    } else {
+        div().text_color(c.text).child(format!("{}▏", p.query))
+    };
+    div()
+        .flex()
+        .flex_col()
+        .child(
+            div()
+                .px(px(14.))
+                .py(px(10.))
+                .border_b_1()
+                .border_color(c.hairline)
+                .text_size(px(theme::TEXT_BODY))
+                .child(input),
+        )
+        .child(
+            div()
+                .p(px(6.))
+                .flex()
+                .flex_col()
+                .when(shown.is_empty(), |d| {
+                    d.child(row(c, false).text_color(c.muted).child("No match"))
+                })
+                .children(
+                    shown
+                        .iter()
+                        .enumerate()
+                        .skip(start)
+                        .take(ROWS)
+                        .map(|(i, e)| entry_row(e, i == p.selected, c)),
+                ),
+        )
+}
+
+fn problems(list: &[Problem], c: &Chrome) -> Div {
+    div()
+        .p(px(10.))
+        .flex()
+        .flex_col()
+        .gap(px(6.))
+        .child(
+            div()
+                .text_size(px(theme::TEXT_BODY))
+                .text_color(c.text)
+                .child("Config problems"),
+        )
+        .children(list.iter().map(|p| {
+            let place = match (&p.file, p.line) {
+                (Some(file), Some(line)) => format!("{}:{line}", file.display()),
+                (Some(file), None) => file.display().to_string(),
+                _ => String::new(),
+            };
+            div()
+                .flex()
+                .flex_col()
+                .text_size(px(theme::TEXT_XS))
+                .when(!place.is_empty(), |d| {
+                    d.child(div().text_color(c.muted).child(place))
+                })
+                .child(div().text_color(c.text).child(p.message.clone()))
+        }))
+}
+
+/// The palette over the window: a click outside closes it.
+pub(crate) fn overlay(shown: &Shown, c: &Chrome, cx: &mut Context<WorkspaceWindow>) -> Div {
+    let body = match shown {
+        Shown::Commands(p) => commands(p, c),
+        Shown::Problems(list) => problems(list, c),
+    };
+    div()
+        .absolute()
+        .inset_0()
+        .occlude()
+        .flex()
+        .flex_col()
+        .items_center()
+        .pt(px(72.))
+        .on_mouse_down(
+            gpui::MouseButton::Left,
+            cx.listener(|w, _, window, cx| w.close_palette(window, cx)),
+        )
+        .child(
+            theme::overlay(c)
+                .id("palette")
+                .w(px(560.))
+                .max_h(px(420.))
+                .overflow_y_scroll()
+                // A click inside stays inside.
+                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(body),
+        )
+}
+
+#[cfg(test)]
+mod tests {
+    use sh1ft_config::{Config, KeymapMode};
+
+    use super::*;
+
+    fn binding_of(entries: &[Entry], wanted: &str) -> Option<String> {
+        entries.iter().find_map(|e| match e {
+            Entry::Action { name, binding, .. } if *name == wanted => binding.clone(),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn entries_show_the_active_mode_binding() {
+        let mut config = Config {
+            keymap: KeymapMode::Prefix,
+            ..Config::default()
+        };
+        let list = entries(&Workspace::default(), &KeymapView::from_config(&config), 0);
+        let split = binding_of(&list, "split_right").unwrap();
+        assert!(split.contains("^A -"), "{split}");
+        assert!(split.contains("⌘D"), "{split}");
+        config.keymap = KeymapMode::Default;
+        let list = entries(&Workspace::default(), &KeymapView::from_config(&config), 0);
+        assert_eq!(binding_of(&list, "split_right").as_deref(), Some("⌘D"));
+        assert_eq!(binding_of(&list, "split_down").as_deref(), Some("⇧⌘D"));
+    }
+
+    #[test]
+    fn config_entries_and_problems_only_when_there_are_some() {
+        let keymap = KeymapView::from_config(&Config::default());
+        let list = entries(&Workspace::default(), &keymap, 0);
+        assert!(list.contains(&Entry::OpenConfig));
+        assert!(!list.iter().any(|e| matches!(e, Entry::Problems(_))));
+        let list = entries(&Workspace::default(), &keymap, 2);
+        assert!(list.contains(&Entry::Problems(2)));
+    }
+
+    #[test]
+    fn the_config_file_is_created_once_with_its_header() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sh1ft/config");
+        ensure_config_file(&path).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(text.lines().count(), 3);
+        assert!(text.lines().all(|l| l.starts_with('#')));
+        std::fs::write(&path, "font-size = 14\n").unwrap();
+        ensure_config_file(&path).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "font-size = 14\n");
+    }
+
+    #[test]
+    fn file_urls_escape_spaces() {
+        assert_eq!(
+            file_url(Path::new("/Users/a b/.config/sh1ft/config")),
+            "file:///Users/a%20b/.config/sh1ft/config"
+        );
+    }
+
+    #[test]
+    fn typing_filters_and_moving_wraps() {
+        let keymap = KeymapView::from_config(&Config::default());
+        let mut p = Palette::new(entries(&Workspace::default(), &keymap, 0));
+        p.type_text("split r");
+        assert!(matches!(
+            p.chosen(),
+            Some(Entry::Action {
+                name: "split_right",
+                ..
+            })
+        ));
+        p.move_by(-1);
+        assert_eq!(
+            p.selected,
+            p.shown().len() - 1,
+            "up from the first wraps to the last"
+        );
+        p.backspace();
+        assert_eq!(p.query, "split ");
+        assert_eq!(p.selected, 0, "a new query starts at the top");
+    }
+}

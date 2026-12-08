@@ -15,8 +15,9 @@ use sh1ft_hc::{AttachRequest, Client, RunRequest, Stream, StreamEvent, Subscribe
 use sh1ft_term::{TermInput, TermIo, TerminalEvent, TerminalView, ViewOptions};
 
 use crate::appearance::ConfigState;
-use crate::keymap::{Command, Prefix, PrefixOutcome};
+use crate::keymap::{Command, KeymapView, Prefix, PrefixOutcome};
 use crate::layout::{Dir, Direction, Rect};
+use crate::palette::{self, Entry, Palette as PaletteState, Shown};
 use crate::panes::{self, DividerDrag};
 use crate::sidebar;
 use crate::theme;
@@ -104,6 +105,8 @@ pub struct WorkspaceWindow {
     prefix: Option<Prefix>,
     /// A paste held for the user's answer, and the terminal it goes to.
     confirm: Option<(Entity<TerminalView>, String)>,
+    /// The command palette or the config problems, while open.
+    palette: Option<Shown>,
 }
 
 /// A pane never gets smaller than this many columns and rows.
@@ -162,6 +165,19 @@ impl WorkspaceWindow {
             cx.notify();
         })
         .detach();
+        // GPUI runs a bound key's action before any key listener: while the palette is open,
+        // this stops every key before the keymap. The window's capture listener, the first on
+        // the path, still gets the key and hands it to the palette.
+        let this = cx.entity().downgrade();
+        let handle = window.window_handle();
+        cx.intercept_keystrokes(move |_, window, cx| {
+            let open = window.window_handle() == handle
+                && this.upgrade().is_some_and(|w| w.read(cx).palette_open());
+            if open {
+                cx.stop_propagation();
+            }
+        })
+        .detach();
         let focus = cx.focus_handle();
         focus.focus(window);
         let center = center_of(window);
@@ -179,6 +195,7 @@ impl WorkspaceWindow {
             center,
             dragging: None,
             confirm: None,
+            palette: None,
             prefix: cx
                 .try_global::<ConfigState>()
                 .and_then(|state| Prefix::for_config(&state.config)),
@@ -261,11 +278,124 @@ impl WorkspaceWindow {
 
     pub(crate) fn prefix_chip(&self) -> Option<String> {
         let prefix = self.prefix.as_ref().filter(|p| p.is_pending())?;
-        let t = prefix.trigger();
-        Some(match (t.ctrl, t.alt, t.cmd) {
-            (true, false, false) => format!("^{}", t.key.to_uppercase()),
-            _ => t.to_gpui(),
-        })
+        Some(crate::keymap::prefix_label(prefix.trigger()))
+    }
+
+    pub fn palette_open(&self) -> bool {
+        self.palette.is_some()
+    }
+
+    /// The palette's query, None unless the command list is open.
+    pub fn palette_query(&self) -> Option<&str> {
+        match &self.palette {
+            Some(Shown::Commands(p)) => Some(&p.query),
+            _ => None,
+        }
+    }
+
+    fn open_palette(&mut self, cx: &mut Context<Self>) {
+        let defaults = sh1ft_config::Config::default();
+        let state = cx.try_global::<ConfigState>();
+        let config = state.map_or(&defaults, |s| &s.config);
+        let problems = state.map_or(0, |s| s.problems.len());
+        let keymap = KeymapView::from_config(config);
+        let entries = palette::entries(&self.workspace, &keymap, problems);
+        self.palette = Some(Shown::Commands(PaletteState::new(entries)));
+        cx.notify();
+    }
+
+    pub(crate) fn close_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.palette.take().is_some() {
+            self.refocus(window, cx);
+            cx.notify();
+        }
+    }
+
+    /// The focus back on the terminal in front, or the window without one.
+    fn refocus(&self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.selected_view() {
+            Some(view) => view.read(cx).focus_handle().focus(window),
+            None => self.focus.focus(window),
+        }
+    }
+
+    /// While the palette is open every key is its own: none reaches the pane.
+    fn palette_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        cx.stop_propagation();
+        let key = &event.keystroke;
+        let m = key.modifiers;
+        let Some(Shown::Commands(p)) = self.palette.as_mut() else {
+            if key.key == "escape" || key.key == "enter" {
+                self.close_palette(window, cx);
+            }
+            return;
+        };
+        match key.key.as_str() {
+            "escape" => return self.close_palette(window, cx),
+            "enter" => {
+                let chosen = p.chosen().cloned();
+                self.palette = None;
+                self.refocus(window, cx);
+                if let Some(entry) = chosen {
+                    self.run_entry(entry, window, cx);
+                }
+                cx.notify();
+                return;
+            }
+            "up" => p.move_by(-1),
+            "down" => p.move_by(1),
+            "p" if m.control => p.move_by(-1),
+            "n" if m.control => p.move_by(1),
+            "backspace" => p.backspace(),
+            "space" if !(m.control || m.alt || m.platform) => p.type_text(" "),
+            _ if !(m.control || m.platform) => {
+                let typed = key
+                    .key_char
+                    .clone()
+                    .filter(|c| !c.chars().any(char::is_control))
+                    .or_else(|| {
+                        (key.key.chars().count() == 1).then(|| {
+                            if m.shift {
+                                key.key.to_uppercase()
+                            } else {
+                                key.key.clone()
+                            }
+                        })
+                    });
+                if let Some(text) = typed {
+                    p.type_text(&text);
+                }
+            }
+            _ => {}
+        }
+        cx.notify();
+    }
+
+    fn run_entry(&mut self, entry: Entry, window: &mut Window, cx: &mut Context<Self>) {
+        match entry {
+            Entry::Action {
+                run: Command::Action(action),
+                ..
+            } => window.dispatch_action(action, cx),
+            Entry::Action {
+                run: Command::Text(text),
+                ..
+            } => self.send_text(&text, cx),
+            Entry::Tab { id, .. } => {
+                let index = self.workspace.tabs.iter().position(|t| t.id == id);
+                if let Some(i) = index {
+                    self.select_index(i, window, cx);
+                }
+            }
+            Entry::OpenConfig => open_config(cx),
+            Entry::Problems(_) => {
+                let list = cx
+                    .try_global::<ConfigState>()
+                    .map(|s| s.problems.clone())
+                    .unwrap_or_default();
+                self.palette = Some(Shown::Problems(list));
+            }
+        }
     }
 
     /// The prefix machine sees every key the keymap did not bind, before the focused pane: GPUI
@@ -273,6 +403,10 @@ impl WorkspaceWindow {
     fn prefix_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if self.confirm.is_some() {
             self.confirm_key(event, window, cx);
+            return;
+        }
+        if self.palette.is_some() {
+            self.palette_key(event, window, cx);
             return;
         }
         let Some(prefix) = self.prefix.as_mut() else {
@@ -805,6 +939,8 @@ impl Render for WorkspaceWindow {
             .on_action(
                 cx.listener(|w, goto: &GotoTab, window, cx| w.select_index(goto.0, window, cx)),
             )
+            .on_action(cx.listener(|w, _: &Palette, _, cx| w.open_palette(cx)))
+            .on_action(cx.listener(|_, _: &OpenConfig, _, cx| open_config(cx)))
             .on_mouse_move(cx.listener(|w, e: &MouseMoveEvent, window, cx| {
                 w.drag_to(e.position, e.dragging(), window, cx)
             }))
@@ -822,11 +958,29 @@ impl Render for WorkspaceWindow {
             .text_color(c.text)
             .child(sidebar::sidebar(&self.workspace, pulse, cx))
             .child(center)
+            .children(self.palette.as_ref().map(|p| palette::overlay(p, &c, cx)))
             .children(
                 self.confirm
                     .as_ref()
                     .map(|(_, text)| paste_dialog(text, &c, cx)),
             )
+    }
+}
+
+/// Opens sh1ft's config file in the default editor, created first when missing.
+fn open_config(cx: &mut App) {
+    let path = cx.try_global::<ConfigState>().map_or_else(
+        || {
+            let home = std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .unwrap_or_default();
+            let xdg = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from);
+            sh1ft_config::Sources::for_home(&home, xdg.as_deref()).sh1ft
+        },
+        |s| s.sources.sh1ft.clone(),
+    );
+    if palette::ensure_config_file(&path).is_ok() {
+        cx.open_url(&palette::file_url(&path));
     }
 }
 
