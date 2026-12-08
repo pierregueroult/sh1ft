@@ -4955,6 +4955,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "sh1ft-config"
+version = "0.0.0"
+dependencies = [
+ "tempfile",
+]
+
+[[package]]
 name = "sh1ft-hc"
 version = "0.0.0"
 dependencies = [

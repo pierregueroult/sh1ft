@@ -1,0 +1,11 @@
+[package]
+name = "sh1ft-config"
+version = "0.0.0"
+edition.workspace = true
+publish.workspace = true
+description = "Reads the Ghostty config and sh1ft's own file on top"
+
+[dependencies]
+
+[dev-dependencies]
+tempfile = "3"
