@@ -228,3 +228,15 @@ fn osc52_invalid_text_is_refused() {
     m.feed(b"\x1b]52;c;/w==\x07");
     assert!(m.take_clipboard_writes().is_empty());
 }
+
+/// The scrollback is a count of lines: libghostty-vt limits it in bytes.
+#[test]
+fn scrollback_keeps_the_lines_asked_for() {
+    let mut m = TerminalModel::new(120, 24, 5_000).unwrap();
+    for i in 0..6_000 {
+        m.feed(
+            format!("line {i} with some text to make it longer than a few cells\r\n").as_bytes(),
+        );
+    }
+    assert!(m.total_rows() >= 5_000, "kept {}", m.total_rows());
+}

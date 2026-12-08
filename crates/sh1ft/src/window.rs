@@ -792,6 +792,16 @@ impl Render for WorkspaceWindow {
             }))
             .capture_key_down(cx.listener(Self::prefix_key))
             .on_action(cx.listener(|w, text: &SendText, _, cx| w.send_text(&text.0, cx)))
+            .on_action(cx.listener(|w, _: &CopyMode, _, cx| {
+                if let Some(view) = w.selected_view().cloned() {
+                    view.update(cx, |view, cx| view.enter_copy_mode(cx));
+                }
+            }))
+            .on_action(cx.listener(|w, _: &Search, _, cx| {
+                if let Some(view) = w.selected_view().cloned() {
+                    view.update(cx, |view, cx| view.open_search(cx));
+                }
+            }))
             .on_action(
                 cx.listener(|w, goto: &GotoTab, window, cx| w.select_index(goto.0, window, cx)),
             )

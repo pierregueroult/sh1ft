@@ -618,3 +618,29 @@ fn switching_tabs_drops_the_held_paste(cx: &mut TestAppContext) {
     let text = window.read_with(cx, |w, cx| screen(w, cx, &address));
     assert!(!text.contains("gone"), "{text}");
 }
+
+/// `cmd-shift-c` and `cmd-f` (or the prefix's `[` and `/`) reach the focused terminal.
+#[gpui::test]
+fn copy_mode_and_search_reach_the_focused_pane(cx: &mut TestAppContext) {
+    let (iso, window, cx) = open(cx);
+    let address = cat_pane(&iso, cx, &window, "");
+    let view = window
+        .read_with(cx, |w, _| w.view(&address).cloned())
+        .unwrap();
+    cx.dispatch_action(sh1ft::window::CopyMode);
+    assert!(view.read_with(cx, |v, _| v.copy_cursor().is_some()));
+    cx.simulate_keystrokes("q");
+    assert!(view.read_with(cx, |v, _| v.copy_cursor().is_none()));
+    cx.dispatch_action(sh1ft::window::Search);
+    assert_eq!(
+        view.read_with(cx, |v, _| v.search_query().map(str::to_owned)),
+        Some(String::new())
+    );
+    cx.simulate_keystrokes("c a t");
+    assert_eq!(
+        view.read_with(cx, |v, _| v.search_query().map(str::to_owned)),
+        Some("cat".into())
+    );
+    cx.simulate_keystrokes("escape");
+    assert!(view.read_with(cx, |v, _| v.search_query().is_none()));
+}

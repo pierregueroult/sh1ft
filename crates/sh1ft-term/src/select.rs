@@ -3,7 +3,7 @@
 
 use libghostty_vt::screen::{Screen, TrackedGridRef};
 use libghostty_vt::selection::{FormatOptions, SelectLineOptions, SelectWordOptions};
-use libghostty_vt::terminal::{Point, PointCoordinate, PointSpace};
+use libghostty_vt::terminal::{Point, PointCoordinate, PointSpace, ScrollViewport};
 
 use crate::TerminalModel;
 
@@ -151,11 +151,51 @@ fn text_point(c: PointCoordinate) -> TextPoint {
 impl TerminalModel {
     /// The scrollback row shown at the top of the viewport.
     pub fn viewport_top(&self) -> i64 {
+        self.terminal
+            .scrollbar()
+            .map_or(0, |s| i64::try_from(s.offset).unwrap_or(i64::MAX))
+    }
+
+    /// Rows in the scrollback and screen together.
+    pub fn total_rows(&self) -> i64 {
+        self.terminal
+            .scrollbar()
+            .map_or(0, |s| i64::try_from(s.total).unwrap_or(i64::MAX))
+    }
+
+    /// Scrolls so `row` is the viewport's first row (clamped by the terminal).
+    pub fn scroll_to_row(&mut self, row: i64) {
+        let row = usize::try_from(row.max(0)).unwrap_or(0);
+        self.terminal.scroll_viewport(ScrollViewport::Row(row));
+    }
+
+    /// One row's text, trailing blanks trimmed; None past the end.
+    pub fn text_row(&self, row: i64) -> Option<String> {
+        if row < 0 || row >= self.total_rows() {
+            return None;
+        }
+        let last = self.size().0.saturating_sub(1);
         let t = &self.terminal;
-        t.grid_ref(Point::Viewport(PointCoordinate { x: 0, y: 0 }))
-            .ok()
-            .and_then(|r| t.point_from_grid_ref(&r, PointSpace::Screen).ok().flatten())
-            .map_or(0, |c| i64::from(c.y))
+        let start = t
+            .grid_ref(Point::Screen(coordinate(TextPoint { row, col: 0 })?))
+            .ok()?;
+        let end = t
+            .grid_ref(Point::Screen(coordinate(TextPoint { row, col: last })?))
+            .ok()?;
+        let sel = libghostty_vt::selection::Selection::new(start, end, false);
+        let options = FormatOptions::new().with_selection(&sel).with_trim(true);
+        let bytes = t.format_selection_alloc(None, options).ok()?;
+        Some(bytes.map_or_else(String::new, |b| String::from_utf8_lossy(&b).into_owned()))
+    }
+
+    /// A reference to `p` that follows its text.
+    pub(crate) fn track_point(&self, p: TextPoint) -> Option<TrackedGridRef> {
+        self.track(p)
+    }
+
+    /// Where a tracked reference is now, None once its text is gone.
+    pub(crate) fn point_of(r: &TrackedGridRef) -> Option<TextPoint> {
+        r.point(PointSpace::Screen).ok().flatten().map(text_point)
     }
 
     /// The text point of a viewport cell.
@@ -260,6 +300,16 @@ impl TerminalModel {
             head: text_point(end),
             granularity: sel.granularity,
         })
+    }
+}
+
+impl crate::search::TextRows for TerminalModel {
+    fn row(&self, r: i64) -> Option<String> {
+        self.text_row(r)
+    }
+
+    fn len(&self) -> i64 {
+        self.total_rows()
     }
 }
 

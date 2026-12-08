@@ -85,6 +85,9 @@ pub struct Frame {
     cursor: Option<CursorInfo>,
     selection: Option<CellSpan>,
     link: Option<(u16, u16, u16)>,
+    copy_cursor: Option<(u16, u16)>,
+    /// Search matches on screen: row, first and last column, the current one.
+    matches: Vec<(u16, u16, u16, bool)>,
     foreground: Rgb,
     background: Rgb,
     focused: bool,
@@ -158,6 +161,8 @@ impl Element for TerminalElement {
             cursor: view.cursor,
             selection: view.visible_selection(),
             link: view.link,
+            copy_cursor: view.copy_cursor_cell(),
+            matches: view.match_cells(),
             foreground: view.cache.foreground,
             background: view.cache.background,
             focused: view.focus.is_focused(window),
@@ -207,6 +212,15 @@ impl Element for TerminalElement {
         }
         if let Some(link) = frame.link {
             paint_link(link, frame, origin, window);
+        }
+        paint_matches(frame, origin, window);
+        if let Some((col, row)) = frame.copy_cursor {
+            let (cell_w, line_h) = frame.cell;
+            let x = origin.x + cell_w * f32::from(col);
+            let y = origin.y + line_h * f32::from(row);
+            let bounds = Bounds::new(point(x, y), size(cell_w, line_h));
+            let color = hsla(frame.appearance.cursor.unwrap_or(frame.foreground));
+            window.paint_quad(gpui::outline(bounds, color, gpui::BorderStyle::Solid));
         }
         let font_size = px(frame.appearance.font_size);
         for (row, line) in frame.rows.iter().enumerate() {
@@ -273,6 +287,19 @@ fn grid_origin(bounds: Bounds<Pixels>, a: &Appearance) -> gpui::Point<Pixels> {
 /// Whether a run shaped as one line still lands every glyph on its cell.
 fn fits_grid(shaped: Pixels, cell_w: Pixels, cells: u16) -> bool {
     (shaped - cell_w * f32::from(cells)).abs() < px(0.5)
+}
+
+/// Search matches: the selection color, lighter for all but the current one.
+fn paint_matches(frame: &Frame, origin: gpui::Point<Pixels>, window: &mut Window) {
+    let (cell_w, line_h) = frame.cell;
+    for &(row, start, end, current) in &frame.matches {
+        let mut color = hsla(frame.appearance.selection_bg);
+        color.a = if current { 1. } else { 0.4 };
+        let x = origin.x + cell_w * f32::from(start);
+        let y = origin.y + line_h * f32::from(row);
+        let width = cell_w * f32::from(end.saturating_sub(start) + 1);
+        window.paint_quad(fill(Bounds::new(point(x, y), size(width, line_h)), color));
+    }
 }
 
 /// The link under the pointer while cmd is held: underlined in the text color.

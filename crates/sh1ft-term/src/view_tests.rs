@@ -27,6 +27,15 @@ fn harness_with(
     chunks: impl IntoIterator<Item = Vec<u8>>,
     options: ViewOptions,
 ) -> Harness {
+    harness_full(cx, chunks, options, 100)
+}
+
+fn harness_full(
+    cx: &mut TestAppContext,
+    chunks: impl IntoIterator<Item = Vec<u8>>,
+    options: ViewOptions,
+    scrollback: usize,
+) -> Harness {
     let (tx, rx) = mpsc::unbounded();
     for chunk in chunks {
         tx.unbounded_send(chunk).unwrap();
@@ -37,7 +46,7 @@ fn harness_with(
         output: rx,
         input: Box::new(move |input| sink.borrow_mut().push(input)),
     };
-    let view = cx.new(|cx| TerminalView::new(io, 100, options, cx));
+    let view = cx.new(|cx| TerminalView::new(io, scrollback, options, cx));
     let notifies = Rc::new(RefCell::new(0));
     let count = Rc::clone(&notifies);
     cx.update(|cx| {
@@ -560,4 +569,222 @@ fn without_protection_a_multiline_paste_goes_at_once(cx: &mut TestAppContext) {
     cx.run_until_parked();
     let outcome = h.view.update(cx, |v, cx| v.paste_text("a\nb", cx));
     assert_eq!(outcome, PasteOutcome::Sent);
+}
+
+fn lines(range: std::ops::Range<usize>, name: &str) -> Vec<u8> {
+    range
+        .flat_map(|i| format!("{name} {i}\r\n").into_bytes())
+        .collect()
+}
+
+/// Review Focus 5: copy mode keeps its place while the program floods the screen.
+#[gpui::test]
+fn copy_mode_holds_the_view_while_output_floods(cx: &mut TestAppContext) {
+    let mut first = b"marker\r\n".to_vec();
+    first.extend(lines(0..5, "early"));
+    let h = harness_full(cx, [first], ViewOptions::default(), 10_000);
+    cx.run_until_parked();
+    h.view.update(cx, |v, cx| {
+        v.enter_copy_mode(cx);
+        v.copy_key("g", false, cx);
+        v.copy_key("g", false, cx);
+    });
+    let cursor_text = |cx: &mut TestAppContext| {
+        h.view.read_with(cx, |v, _| {
+            v.copy_cursor().and_then(|p| v.model.text_row(p.row))
+        })
+    };
+    assert_eq!(cursor_text(cx).as_deref(), Some("marker"));
+    h.output.unbounded_send(lines(0..2_000, "flood")).unwrap();
+    cx.run_until_parked();
+    assert_eq!(cursor_text(cx).as_deref(), Some("marker"));
+    let screen = h.view.read_with(cx, |v, _| v.screen_text());
+    assert!(screen.starts_with("marker"), "the view holds: {screen}");
+    assert_eq!(h.view.read_with(cx, |v, _| v.copy_new_lines()), Some(2_000));
+    h.view.update(cx, |v, cx| v.copy_key("q", false, cx));
+    let screen = h.view.read_with(cx, |v, _| v.screen_text());
+    assert!(
+        screen.contains("flood 1999"),
+        "back at the bottom: {screen}"
+    );
+    assert_eq!(h.view.read_with(cx, |v, _| v.copy_cursor()), None);
+}
+
+#[gpui::test]
+fn copy_mode_yank_copies_and_leaves(cx: &mut TestAppContext) {
+    let h = harness(cx, [b"hello world".to_vec()]);
+    cx.run_until_parked();
+    h.view.update(cx, |v, cx| {
+        v.enter_copy_mode(cx);
+        for key in ["0", "w", "v", "e", "y"] {
+            v.copy_key(key, false, cx);
+        }
+    });
+    let clip = cx.read_from_clipboard().and_then(|c| c.text());
+    assert_eq!(clip.as_deref(), Some("world"));
+    assert_eq!(h.view.read_with(cx, |v, _| v.copy_cursor()), None);
+}
+
+#[gpui::test]
+fn search_highlights_and_moves_to_matches(cx: &mut TestAppContext) {
+    let mut out = lines(0..10, "line");
+    out.extend(b"a needle here\r\n");
+    out.extend(lines(10..50, "line"));
+    out.extend(b"needle again\r\n");
+    out.extend(lines(50..55, "line"));
+    let h = harness_full(cx, [out], ViewOptions::default(), 1_000);
+    cx.run_until_parked();
+    h.view.update(cx, |v, cx| {
+        v.open_search(cx);
+        v.search_input("needle", cx);
+    });
+    let current = |cx: &mut TestAppContext| {
+        h.view.read_with(cx, |v, _| {
+            v.current_match().and_then(|(p, _)| v.model.text_row(p.row))
+        })
+    };
+    assert_eq!(
+        current(cx).as_deref(),
+        Some("needle again"),
+        "the newest first"
+    );
+    let shown = h.view.read_with(cx, |v, _| v.visible_matches().len());
+    assert_eq!(shown, 1, "one match on screen, highlighted");
+    h.view.update(cx, |v, cx| v.search_key("enter", false, cx));
+    assert_eq!(
+        current(cx).as_deref(),
+        Some("a needle here"),
+        "enter goes to the older one"
+    );
+    let screen = h.view.read_with(cx, |v, _| v.screen_text());
+    assert!(screen.contains("a needle here"), "scrolled to it: {screen}");
+    h.view.update(cx, |v, cx| v.search_key("enter", true, cx));
+    assert_eq!(
+        current(cx).as_deref(),
+        Some("needle again"),
+        "shift-enter comes back"
+    );
+    h.view.update(cx, |v, cx| v.search_key("escape", false, cx));
+    assert_eq!(h.view.read_with(cx, |v, _| v.current_match()), None);
+    assert!(h.view.read_with(cx, |v, _| v.visible_matches().is_empty()));
+}
+
+/// Rows read for a search are kept until output changes them: new output is found.
+#[gpui::test]
+fn search_sees_output_that_arrives_after_it_opened(cx: &mut TestAppContext) {
+    let h = harness(cx, [b"early\r\n".to_vec()]);
+    cx.run_until_parked();
+    h.view.update(cx, |v, cx| {
+        v.open_search(cx);
+        v.search_input("late", cx);
+    });
+    assert_eq!(h.view.read_with(cx, |v, _| v.current_match()), None);
+    h.output
+        .unbounded_send(b"late arrival\r\n".to_vec())
+        .unwrap();
+    cx.run_until_parked();
+    h.view.update(cx, |v, cx| v.search_key("enter", false, cx));
+    assert!(h.view.read_with(cx, |v, _| v.current_match()).is_some());
+}
+
+/// A wide character takes two cells: copy mode moves, paints and copies by cell.
+#[gpui::test]
+fn copy_mode_counts_a_wide_character_as_two_cells(cx: &mut TestAppContext) {
+    let h = harness(cx, ["✅ done".as_bytes().to_vec()]);
+    cx.run_until_parked();
+    h.view.update(cx, |v, cx| {
+        v.enter_copy_mode(cx);
+        for key in ["0", "w"] {
+            v.copy_key(key, false, cx);
+        }
+    });
+    let cursor = h.view.read_with(cx, |v, _| v.copy_cursor()).unwrap();
+    assert_eq!(cursor.col, 3, "on the d, after the emoji's two cells");
+    h.view.update(cx, |v, cx| {
+        for key in ["v", "e"] {
+            v.copy_key(key, false, cx);
+        }
+    });
+    let span = h.view.read_with(cx, |v, _| v.visible_selection()).unwrap();
+    assert_eq!((span.anchor.0, span.head.0), (3, 6), "done is painted");
+    h.view.update(cx, |v, cx| v.copy_key("y", false, cx));
+    let clip = cx.read_from_clipboard().and_then(|c| c.text());
+    assert_eq!(clip.as_deref(), Some("done"));
+}
+
+#[gpui::test]
+fn search_highlights_a_match_after_wide_characters_in_its_cells(cx: &mut TestAppContext) {
+    let h = harness(cx, ["→ 日本語 error".as_bytes().to_vec()]);
+    cx.run_until_parked();
+    h.view.update(cx, |v, cx| {
+        v.open_search(cx);
+        v.search_input("error", cx);
+    });
+    let (start, end) = h.view.read_with(cx, |v, _| v.current_match()).unwrap();
+    assert_eq!((start.col, end.col), (9, 13));
+}
+
+/// A paste while the search field is open fills the field, never the program.
+#[gpui::test]
+fn a_paste_goes_into_the_open_search_field(cx: &mut TestAppContext) {
+    let h = harness(cx, [b"a needle".to_vec()]);
+    cx.run_until_parked();
+    h.view.update(cx, |v, cx| {
+        v.open_search(cx);
+        v.paste_text("needle\nrest", cx);
+    });
+    assert_eq!(
+        h.view
+            .read_with(cx, |v, _| v.search_query().map(str::to_owned)),
+        Some("needle".to_owned())
+    );
+    assert_eq!(typed(&h.inputs.borrow()), b"");
+}
+
+#[gpui::test]
+fn a_paste_in_copy_mode_reaches_nothing(cx: &mut TestAppContext) {
+    let h = harness(cx, [b"text".to_vec()]);
+    cx.run_until_parked();
+    h.view.update(cx, |v, cx| {
+        v.enter_copy_mode(cx);
+        v.paste_text("dd", cx);
+        v.paste_confirmed("dd", cx);
+    });
+    assert_eq!(typed(&h.inputs.borrow()), b"");
+    assert!(h.view.read_with(cx, |v, _| v.copy_cursor()).is_some());
+}
+
+/// The yank copies the text as written: a wide character once, a combining mark kept.
+#[gpui::test]
+fn copy_mode_yank_keeps_wide_characters_and_combining_marks(cx: &mut TestAppContext) {
+    let h = harness(cx, ["日本 cafe\u{301}".as_bytes().to_vec()]);
+    cx.run_until_parked();
+    h.view.update(cx, |v, cx| {
+        v.enter_copy_mode(cx);
+        for key in ["0", "V", "y"] {
+            v.copy_key(key, false, cx);
+        }
+    });
+    let clip = cx.read_from_clipboard().and_then(|c| c.text());
+    assert_eq!(clip.as_deref(), Some("日本 cafe\u{301}"));
+}
+
+#[gpui::test]
+fn search_finds_wide_text_once_over_its_cells(cx: &mut TestAppContext) {
+    let h = harness(cx, ["a 日本語 ✅".as_bytes().to_vec()]);
+    cx.run_until_parked();
+    h.view.update(cx, |v, cx| {
+        v.open_search(cx);
+        v.search_input("日本語", cx);
+    });
+    let m = h.view.read_with(cx, |v, _| v.current_match()).unwrap();
+    assert_eq!((m.0.col, m.1.col), (2, 7));
+    h.view.update(cx, |v, cx| {
+        v.search_key("escape", false, cx);
+        v.open_search(cx);
+        v.search_input("✅", cx);
+    });
+    let all = h.view.read_with(cx, |v, _| v.visible_matches());
+    assert_eq!(all.len(), 1, "one emoji, one match");
+    assert_eq!((all[0].0.col, all[0].1.col), (9, 10));
 }

@@ -12,10 +12,11 @@ use gpui::{
     ScrollWheelEvent, Window, actions, div, prelude::*, px,
 };
 
+use crate::copy_view::{CopyState, SearchField};
 use crate::element::{TerminalElement, metrics};
 use crate::mouse::{Mods, MouseAction, MouseBtn, MouseInput};
 use crate::select::{Anchored, Granularity, RowCells, UrlAction, UrlMatch, url_at};
-use crate::{CursorInfo, KeyInput, RowCache, TerminalModel};
+use crate::{CursorInfo, KeyInput, RowCache, TerminalModel, TextPoint};
 
 actions!(terminal, [Copy, Paste]);
 
@@ -117,6 +118,12 @@ pub struct TerminalView {
     /// The link under the pointer while cmd is held: viewport row, first and last column.
     pub(crate) link: Option<(u16, u16, u16)>,
     options: ViewOptions,
+    /// Copy mode, while it runs.
+    pub(crate) copy: Option<CopyState>,
+    /// The search field, while it shows.
+    pub(crate) search: Option<SearchField>,
+    /// Rows of text read for copy mode and search, until output or a resize changes them.
+    pub(crate) text_rows: std::cell::RefCell<Vec<Option<String>>>,
     pub(crate) focus: FocusHandle,
     /// Cell size and origin of the last paint, for mouse hit tests.
     pub(crate) cell: (Pixels, Pixels),
@@ -165,6 +172,9 @@ impl TerminalView {
             selecting: false,
             link: None,
             options,
+            copy: None,
+            search: None,
+            text_rows: Default::default(),
             focus: cx.focus_handle(),
             cell: (px(8.), px(17.)),
             origin: Point::default(),
@@ -221,6 +231,7 @@ impl TerminalView {
     }
 
     fn ingest(&mut self, batch: &[Vec<u8>], cx: &mut Context<Self>) {
+        let hold = self.copy_hold();
         let mut total = 0;
         for chunk in batch {
             self.model.feed(chunk);
@@ -238,6 +249,8 @@ impl TerminalView {
             cx.write_to_clipboard(ClipboardItem::new_string(text));
         }
         (self.input)(TermInput::Consumed(total));
+        self.text_rows.get_mut().clear();
+        self.copy_follow(hold, batch);
         let title = self.model.title();
         if title.is_some() && title != self.title {
             self.title.clone_from(&title);
@@ -284,6 +297,12 @@ impl TerminalView {
     pub(crate) fn refresh(&mut self) {
         let update = self.cache.update(&mut self.model);
         self.cursor = update.cursor;
+        self.refresh_matches();
+    }
+
+    pub(crate) fn clear_selection(&mut self) {
+        self.selection = None;
+        self.selecting = false;
     }
 
     /// Sets the grid from the space the element got; tells the program only on a change.
@@ -300,6 +319,7 @@ impl TerminalView {
         }
         if self.model.resize(cols, rows, cell_w, cell_h).is_ok() {
             self.sized = true;
+            self.text_rows.get_mut().clear();
             self.link = None;
             (self.input)(TermInput::Resize { cols, rows });
             self.refresh();
@@ -310,6 +330,10 @@ impl TerminalView {
     fn key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
         // cmd keys are the keymap's.
         if event.keystroke.modifiers.platform {
+            return;
+        }
+        if self.modal_key(&event.keystroke, cx) {
+            cx.stop_propagation();
             return;
         }
         if self.send_keystroke(&event.keystroke, cx) {
@@ -358,6 +382,9 @@ impl TerminalView {
     /// Pastes text, or holds it for confirmation: several lines into a program that did not ask
     /// for bracketed paste run as typed commands.
     pub fn paste_text(&mut self, text: &str, cx: &mut Context<Self>) -> PasteOutcome {
+        if self.modal_paste(text, cx) {
+            return PasteOutcome::Sent;
+        }
         let risky = text.contains(['\n', '\r']) && !self.model.bracketed_paste();
         if self.options.paste_protection && risky {
             cx.emit(TerminalEvent::ConfirmPaste(text.to_owned()));
@@ -369,6 +396,9 @@ impl TerminalView {
 
     /// Sends a paste as is.
     pub fn paste_confirmed(&mut self, text: &str, cx: &mut Context<Self>) {
+        if self.modal_paste(text, cx) {
+            return;
+        }
         let bytes = self.model.encode_paste(text);
         if !bytes.is_empty() {
             self.type_bytes(bytes, cx);
@@ -397,7 +427,15 @@ impl TerminalView {
 
     /// The selection clipped to the viewport, for painting.
     pub(crate) fn visible_selection(&self) -> Option<CellSpan> {
+        if self.copy.is_some() {
+            return self.copy_span();
+        }
         let (start, end) = self.model.resolve(self.selection.as_ref()?)?.ordered();
+        self.clip_span(start, end)
+    }
+
+    /// A span of text clipped to the viewport.
+    pub(crate) fn clip_span(&self, start: TextPoint, end: TextPoint) -> Option<CellSpan> {
         let top = self.model.viewport_top();
         let rows = i64::from(self.model.size().1);
         if end.row < top || start.row >= top + rows {
@@ -689,6 +727,68 @@ fn mouse_button(button: MouseButton) -> Option<MouseBtn> {
     }
 }
 
+impl TerminalView {
+    /// The copy-mode chip and the search field, in the pane's top right.
+    fn overlay(&self, cx: &mut Context<Self>) -> Option<gpui::Div> {
+        if self.copy.is_none() && self.search.is_none() {
+            return None;
+        }
+        let a = crate::element::appearance(cx);
+        let rgb = |c: crate::Rgb, alpha: f32| {
+            let mut h = crate::element::hsla(c);
+            h.a = alpha;
+            h
+        };
+        let panel = || {
+            div()
+                .px(px(8.))
+                .py(px(3.))
+                .rounded(px(8.))
+                .bg(rgb(a.background, 0.94))
+                .border_1()
+                .border_color(rgb(a.foreground, 0.12))
+                .text_size(px(11.))
+                .text_color(rgb(a.foreground, 0.9))
+        };
+        let mut row = div()
+            .absolute()
+            .top(px(8.))
+            .right(px(8.))
+            .flex()
+            .flex_row()
+            .gap(px(6.));
+        if let Some(field) = &self.search {
+            let label = if field.query.is_empty() {
+                "Search".to_owned()
+            } else {
+                field.query.clone()
+            };
+            let mut text = rgb(a.foreground, 0.9);
+            if field.query.is_empty() {
+                text.a = 0.45;
+            }
+            row = row.child(
+                panel()
+                    .min_w(px(160.))
+                    .flex()
+                    .flex_row()
+                    .gap(px(6.))
+                    .child(div().text_color(text).child(label))
+                    .child(div().w(px(1.)).h(px(12.)).bg(rgb(a.palette[4], 1.))),
+            );
+        }
+        if let Some(lines) = self.copy_new_lines() {
+            let label = match lines {
+                0 => "COPY".to_owned(),
+                1 => "COPY · 1 new line".to_owned(),
+                n => format!("COPY · {n} new lines"),
+            };
+            row = row.child(panel().text_color(rgb(a.palette[4], 1.)).child(label));
+        }
+        Some(row)
+    }
+}
+
 /// Everything ready in `output`, up to [`BATCH_BUDGET`]; true when the output has ended.
 fn take_batch(
     first: Vec<u8>,
@@ -753,6 +853,8 @@ impl Render for TerminalView {
             .on_mouse_up_out(MouseButton::Middle, cx.listener(Self::on_up_out))
             .on_mouse_up_out(MouseButton::Right, cx.listener(Self::on_up_out))
             .on_mouse_move(cx.listener(Self::on_move))
+            .relative()
             .child(TerminalElement::new(cx.entity()))
+            .children(self.overlay(cx))
     }
 }

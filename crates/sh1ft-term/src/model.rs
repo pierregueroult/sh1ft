@@ -14,6 +14,10 @@ use crate::{Appearance, CursorShape, Rgb};
 /// Prefix of the reply libghostty-vt writes for a title report (`ESC ] l`).
 const TITLE_REPORT: &[u8] = b"\x1b]l";
 
+/// libghostty-vt limits the scrollback in bytes, as Ghostty's `scrollback-limit`: room for a line
+/// of 256 cells at 8 bytes each, so wide terminals keep the lines asked for too.
+const SCROLLBACK_LINE_BYTES: usize = 2048;
+
 /// The most decoded text a program may put on the clipboard at once.
 const CLIPBOARD_MAX: usize = 1 << 20;
 
@@ -31,11 +35,12 @@ pub struct TerminalModel {
 }
 
 impl TerminalModel {
+    /// A terminal keeping `scrollback` lines of history.
     pub fn new(cols: u16, rows: u16, scrollback: usize) -> Result<TerminalModel, Error> {
         let mut terminal = Terminal::new(Options {
             cols,
             rows,
-            max_scrollback: scrollback,
+            max_scrollback: scrollback.saturating_mul(SCROLLBACK_LINE_BYTES),
         })?;
         let replies = Rc::new(RefCell::new(Vec::new()));
         let sink = Rc::clone(&replies);
