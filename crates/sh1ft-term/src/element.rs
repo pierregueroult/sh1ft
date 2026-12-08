@@ -6,7 +6,7 @@ use gpui::{
     point, px, relative, size,
 };
 
-use crate::view::{Selection, TerminalView};
+use crate::view::{CellSpan, TerminalView};
 use crate::{Appearance, CursorInfo, CursorShape, Rgb, RowLine};
 
 pub(crate) fn hsla(c: Rgb) -> Hsla {
@@ -83,7 +83,8 @@ impl TerminalElement {
 pub struct Frame {
     rows: Vec<RowLine>,
     cursor: Option<CursorInfo>,
-    selection: Option<Selection>,
+    selection: Option<CellSpan>,
+    link: Option<(u16, u16, u16)>,
     foreground: Rgb,
     background: Rgb,
     focused: bool,
@@ -155,7 +156,8 @@ impl Element for TerminalElement {
         Frame {
             rows: view.cache.rows().to_vec(),
             cursor: view.cursor,
-            selection: view.selection,
+            selection: view.visible_selection(),
+            link: view.link,
             foreground: view.cache.foreground,
             background: view.cache.background,
             focused: view.focus.is_focused(window),
@@ -200,8 +202,11 @@ impl Element for TerminalElement {
                 }
             }
         }
-        if let Some(selection) = frame.selection.filter(|s| s.anchor != s.head) {
+        if let Some(selection) = frame.selection {
             paint_selection(selection, frame, origin, window);
+        }
+        if let Some(link) = frame.link {
+            paint_link(link, frame, origin, window);
         }
         let font_size = px(frame.appearance.font_size);
         for (row, line) in frame.rows.iter().enumerate() {
@@ -270,8 +275,23 @@ fn fits_grid(shaped: Pixels, cell_w: Pixels, cells: u16) -> bool {
     (shaped - cell_w * f32::from(cells)).abs() < px(0.5)
 }
 
+/// The link under the pointer while cmd is held: underlined in the text color.
+fn paint_link(
+    (row, start, end): (u16, u16, u16),
+    frame: &Frame,
+    origin: gpui::Point<Pixels>,
+    window: &mut Window,
+) {
+    let (cell_w, line_h) = frame.cell;
+    let x = origin.x + cell_w * f32::from(start);
+    let y = origin.y + line_h * f32::from(row + 1) - px(1.);
+    let width = cell_w * f32::from(end.saturating_sub(start) + 1);
+    let color = hsla(frame.foreground);
+    window.paint_quad(fill(Bounds::new(point(x, y), size(width, px(1.))), color));
+}
+
 fn paint_selection(
-    selection: Selection,
+    selection: CellSpan,
     frame: &Frame,
     origin: gpui::Point<Pixels>,
     window: &mut Window,

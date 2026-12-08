@@ -8,11 +8,13 @@ use futures::StreamExt;
 use futures::channel::mpsc::{self, TryRecvError};
 use gpui::{
     App, ClipboardItem, Context, EventEmitter, FocusHandle, Focusable, KeyDownEvent, Keystroke,
-    MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Point, ScrollWheelEvent, Window, actions,
-    div, prelude::*, px,
+    Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point,
+    ScrollWheelEvent, Window, actions, div, prelude::*, px,
 };
 
 use crate::element::{TerminalElement, metrics};
+use crate::mouse::{Mods, MouseAction, MouseBtn, MouseInput};
+use crate::select::{Anchored, Granularity, RowCells, UrlAction, UrlMatch, url_at};
 use crate::{CursorInfo, KeyInput, RowCache, TerminalModel};
 
 actions!(terminal, [Copy, Paste]);
@@ -53,14 +55,34 @@ pub enum TerminalEvent {
     Closed,
 }
 
-/// A selection in viewport cells, `anchor` where the drag started.
+/// How the view treats the mouse and the clipboard, from the config.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ViewOptions {
+    /// A finished selection goes to the clipboard.
+    pub copy_on_select: bool,
+    /// Programs may write the clipboard (OSC 52).
+    pub clipboard_write: bool,
+}
+
+/// The pointer over the grid: its cell, its position in pixels from the grid's origin, and the
+/// keys held.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Pointer {
+    pub col: u16,
+    pub row: u16,
+    pub px: (f32, f32),
+    pub mods: Mods,
+    pub cmd: bool,
+}
+
+/// A span of viewport cells, `anchor` where it started.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Selection {
+pub(crate) struct CellSpan {
     pub anchor: (u16, u16),
     pub head: (u16, u16),
 }
 
-impl Selection {
+impl CellSpan {
     /// Start and end in reading order.
     pub fn ordered(self) -> ((u16, u16), (u16, u16)) {
         let key = |(col, row): (u16, u16)| (row, col);
@@ -76,7 +98,13 @@ pub struct TerminalView {
     pub(crate) model: TerminalModel,
     pub(crate) cache: RowCache,
     pub(crate) cursor: Option<CursorInfo>,
-    pub(crate) selection: Option<Selection>,
+    /// The selection, anchored to its text.
+    selection: Option<Anchored>,
+    /// A left drag is selecting.
+    selecting: bool,
+    /// The link under the pointer while cmd is held: viewport row, first and last column.
+    pub(crate) link: Option<(u16, u16, u16)>,
+    options: ViewOptions,
     pub(crate) focus: FocusHandle,
     /// Cell size and origin of the last paint, for mouse hit tests.
     pub(crate) cell: (Pixels, Pixels),
@@ -97,7 +125,12 @@ pub struct TerminalView {
 impl EventEmitter<TerminalEvent> for TerminalView {}
 
 impl TerminalView {
-    pub fn new(io: TermIo, scrollback: usize, cx: &mut Context<Self>) -> TerminalView {
+    pub fn new(
+        io: TermIo,
+        scrollback: usize,
+        options: ViewOptions,
+        cx: &mut Context<Self>,
+    ) -> TerminalView {
         let TermIo { mut output, input } = io;
         let model = TerminalModel::new(80, 24, scrollback).expect("libghostty-vt terminal");
         cx.spawn(async move |this, cx| {
@@ -117,6 +150,9 @@ impl TerminalView {
             cache: RowCache::default(),
             cursor: None,
             selection: None,
+            selecting: false,
+            link: None,
+            options,
             focus: cx.focus_handle(),
             cell: (px(8.), px(17.)),
             origin: Point::default(),
@@ -141,6 +177,10 @@ impl TerminalView {
         view
     }
 
+    pub fn set_options(&mut self, options: ViewOptions) {
+        self.options = options;
+    }
+
     pub fn set_dimmed(&mut self, dimmed: bool, cx: &mut Context<Self>) {
         if self.dimmed != dimmed {
             self.dimmed = dimmed;
@@ -162,7 +202,7 @@ impl TerminalView {
         let Some(last) = rows.checked_sub(1) else {
             return String::new();
         };
-        self.selected_text(Selection {
+        self.span_text(CellSpan {
             anchor: (0, 0),
             head: (u16::MAX, last as u16),
         })
@@ -242,7 +282,7 @@ impl TerminalView {
         }
         if self.model.resize(cols, rows, cell_w, cell_h).is_ok() {
             self.sized = true;
-            self.selection = None;
+            self.link = None;
             (self.input)(TermInput::Resize { cols, rows });
             self.refresh();
             cx.notify();
@@ -307,17 +347,42 @@ impl TerminalView {
     }
 
     fn copy(&mut self, cx: &mut Context<Self>) {
-        if let Some(text) = self
-            .selection
-            .map(|s| self.selected_text(s))
-            .filter(|t| !t.is_empty())
-        {
+        if let Some(text) = self.selected_text() {
             cx.write_to_clipboard(ClipboardItem::new_string(text));
         }
     }
 
-    /// The selected cells' text, rows joined by newlines, trailing blanks trimmed.
-    pub(crate) fn selected_text(&self, selection: Selection) -> String {
+    /// The selected text as copied, None without a selection (or once its text is gone).
+    pub fn selected_text(&self) -> Option<String> {
+        let sel = self.model.resolve(self.selection.as_ref()?)?;
+        self.model
+            .text_between(sel.anchor, sel.head)
+            .filter(|t| !t.is_empty())
+    }
+
+    /// The selection clipped to the viewport, for painting.
+    pub(crate) fn visible_selection(&self) -> Option<CellSpan> {
+        let (start, end) = self.model.resolve(self.selection.as_ref()?)?.ordered();
+        let top = self.model.viewport_top();
+        let rows = i64::from(self.model.size().1);
+        if end.row < top || start.row >= top + rows {
+            return None;
+        }
+        let anchor = if start.row < top {
+            (0, 0)
+        } else {
+            (start.col, (start.row - top) as u16)
+        };
+        let head = if end.row >= top + rows {
+            (u16::MAX, (rows - 1) as u16)
+        } else {
+            (end.col, (end.row - top) as u16)
+        };
+        Some(CellSpan { anchor, head })
+    }
+
+    /// Viewport cells' text, rows joined by newlines, trailing blanks trimmed.
+    pub(crate) fn span_text(&self, selection: CellSpan) -> String {
         let ((start_col, start_row), (end_col, end_row)) = selection.ordered();
         let mut lines = Vec::new();
         for row in start_row..=end_row {
@@ -351,46 +416,241 @@ impl TerminalView {
         lines.join("\n")
     }
 
-    fn scroll(&mut self, event: &ScrollWheelEvent, _window: &mut Window, cx: &mut Context<Self>) {
+    /// The program gets the mouse when it asks for it, unless shift is held.
+    fn reports(&self, p: Pointer) -> bool {
+        !p.mods.shift && self.model.mouse_tracking()
+    }
+
+    fn send_mouse(&mut self, action: MouseAction, button: Option<MouseBtn>, p: Pointer) {
+        // The model's cells are whole pixels and the drawn ones are not: place the pointer in
+        // the model's cell, at the same fraction of it, so the encoder finds the same cell.
+        let (cell_w, cell_h) = self.model.cell;
+        let at = |cell: u16, offset: f32, drawn: Pixels, size: u32| {
+            let fraction = (offset / f32::from(drawn).max(1.)).fract();
+            (f32::from(cell) + fraction) * size.max(1) as f32
+        };
+        let input = MouseInput {
+            action,
+            button,
+            col: p.col,
+            row: p.row,
+            px: (
+                at(p.col, p.px.0, self.cell.0, cell_w),
+                at(p.row, p.px.1, self.cell.1, cell_h),
+            ),
+            mods: p.mods,
+        };
+        if let Some(bytes) = self.model.encode_mouse(input) {
+            (self.input)(TermInput::Data(bytes));
+        }
+    }
+
+    /// A button pressed over the grid; `clicks` counts a double or triple click.
+    pub(crate) fn press(
+        &mut self,
+        p: Pointer,
+        button: MouseBtn,
+        clicks: usize,
+        cx: &mut Context<Self>,
+    ) {
+        if self.reports(p) {
+            self.selection = None;
+            self.send_mouse(MouseAction::Press, Some(button), p);
+            cx.notify();
+            return;
+        }
+        if button != MouseBtn::Left {
+            return;
+        }
+        if p.cmd
+            && let Some(link) = self.url_under(p)
+        {
+            match link.action {
+                UrlAction::Open(url) => cx.open_url(&url),
+                UrlAction::Reveal(path) => cx.reveal_path(&path),
+            }
+            return;
+        }
+        let granularity = match clicks {
+            0 | 1 => Granularity::Cell,
+            2 => Granularity::Word,
+            _ => Granularity::Line,
+        };
+        let at = self.model.text_point(p.col, p.row);
+        self.selection = self.model.anchor_at(at, granularity);
+        self.selecting = self.selection.is_some();
+        cx.notify();
+    }
+
+    pub(crate) fn release(&mut self, p: Pointer, button: MouseBtn, cx: &mut Context<Self>) {
+        if self.selecting && button == MouseBtn::Left {
+            self.finish_selection(cx);
+        } else if self.model.mouse_pressed().is_some() || self.reports(p) {
+            self.send_mouse(MouseAction::Release, Some(button), p);
+        }
+    }
+
+    /// A button released outside the pane: the program gets it only if it saw the press.
+    pub(crate) fn release_outside(&mut self, p: Pointer, button: MouseBtn, cx: &mut Context<Self>) {
+        if self.selecting && button == MouseBtn::Left {
+            self.finish_selection(cx);
+        } else if self.model.mouse_pressed() == Some(button) {
+            self.send_mouse(MouseAction::Release, Some(button), p);
+        }
+    }
+
+    /// The pointer moved, `pressed` the button held.
+    pub(crate) fn motion(&mut self, p: Pointer, pressed: Option<MouseBtn>, cx: &mut Context<Self>) {
+        if self.selecting {
+            if pressed == Some(MouseBtn::Left) {
+                let at = self.model.text_point(p.col, p.row);
+                if let Some(mut sel) = self.selection.take() {
+                    self.model.extend(&mut sel, at);
+                    self.selection = Some(sel);
+                }
+                cx.notify();
+            } else {
+                // The release happened where the view did not see it.
+                self.finish_selection(cx);
+            }
+            return;
+        }
+        if self.reports(p) {
+            self.send_mouse(MouseAction::Motion, None, p);
+        }
+        let link = p
+            .cmd
+            .then(|| self.url_under(p))
+            .flatten()
+            .map(|m| (p.row, m.start, m.end));
+        if link != self.link {
+            self.link = link;
+            cx.notify();
+        }
+    }
+
+    fn finish_selection(&mut self, cx: &mut Context<Self>) {
+        self.selecting = false;
+        if self.options.copy_on_select {
+            self.copy(cx);
+        }
+        cx.notify();
+    }
+
+    /// The wheel moved `lines` (negative is up): the program's when it tracks the mouse, arrow
+    /// keys on the alternate screen, else the history.
+    pub(crate) fn wheel(&mut self, lines: isize, p: Pointer, cx: &mut Context<Self>) {
+        if lines == 0 {
+            return;
+        }
+        if self.reports(p) {
+            let button = if lines < 0 {
+                MouseBtn::WheelUp
+            } else {
+                MouseBtn::WheelDown
+            };
+            for _ in 0..lines.unsigned_abs() {
+                self.send_mouse(MouseAction::Press, Some(button), p);
+            }
+            return;
+        }
+        if let Some(keys) = self.model.alt_scroll_keys(lines) {
+            (self.input)(TermInput::Data(keys));
+            return;
+        }
+        self.model.scroll(lines);
+        self.refresh();
+        cx.notify();
+    }
+
+    /// The link under the pointer, from the row as drawn.
+    fn url_under(&self, p: Pointer) -> Option<UrlMatch> {
+        let line = self.cache.rows().get(usize::from(p.row))?;
+        let cols = usize::from(self.model.size().0);
+        let mut cells: Vec<String> = vec![" ".to_owned(); cols];
+        for run in &line.cells {
+            for (at, cell) in run.cells() {
+                let at = usize::from(at);
+                if let Some(slot) = cells.get_mut(at) {
+                    cell.clone_into(slot);
+                }
+                if run.width == 2
+                    && let Some(slot) = cells.get_mut(at + 1)
+                {
+                    slot.clear();
+                }
+            }
+        }
+        url_at(&cells as &RowCells, p.col)
+    }
+
+    fn pointer(&self, position: Point<Pixels>, modifiers: Modifiers) -> Pointer {
+        let (cols, rows) = self.model.size();
+        let x = f32::from(position.x - self.origin.x).max(0.);
+        let y = f32::from(position.y - self.origin.y).max(0.);
+        let col = (x / f32::from(self.cell.0)).floor() as u16;
+        let row = (y / f32::from(self.cell.1)).floor() as u16;
+        Pointer {
+            col: col.min(cols.saturating_sub(1)),
+            row: row.min(rows.saturating_sub(1)),
+            px: (x, y),
+            mods: Mods {
+                shift: modifiers.shift,
+                alt: modifiers.alt,
+                ctrl: modifiers.control,
+            },
+            cmd: modifiers.platform,
+        }
+    }
+
+    fn on_scroll(
+        &mut self,
+        event: &ScrollWheelEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let line_height = self.cell.1;
         let dy = event.delta.pixel_delta(line_height).y / line_height + self.scroll_rest;
         let rows = dy.trunc();
         self.scroll_rest = dy - rows;
-        if rows != 0. {
-            self.model.scroll(-(rows as isize));
-            self.refresh();
-            cx.notify();
-        }
+        let p = self.pointer(event.position, event.modifiers);
+        self.wheel(-(rows as isize), p, cx);
     }
 
-    fn cell_at(&self, position: Point<Pixels>) -> (u16, u16) {
-        let (cols, rows) = self.model.size();
-        let x = ((position.x - self.origin.x) / self.cell.0).floor().max(0.) as u16;
-        let y = ((position.y - self.origin.y) / self.cell.1).floor().max(0.) as u16;
-        (x.min(cols.saturating_sub(1)), y.min(rows.saturating_sub(1)))
-    }
-
-    fn mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+    fn on_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus);
-        let at = self.cell_at(event.position);
-        self.selection = Some(Selection {
-            anchor: at,
-            head: at,
-        });
-        cx.notify();
+        if let Some(button) = mouse_button(event.button) {
+            let p = self.pointer(event.position, event.modifiers);
+            self.press(p, button, event.click_count, cx);
+        }
     }
 
-    fn mouse_move(&mut self, event: &MouseMoveEvent, _window: &mut Window, cx: &mut Context<Self>) {
-        if event.pressed_button != Some(MouseButton::Left) {
-            return;
+    fn on_up(&mut self, event: &MouseUpEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(button) = mouse_button(event.button) {
+            let p = self.pointer(event.position, event.modifiers);
+            self.release(p, button, cx);
         }
-        let at = self.cell_at(event.position);
-        if let Some(selection) = self.selection.as_mut()
-            && selection.head != at
-        {
-            selection.head = at;
-            cx.notify();
+    }
+
+    fn on_up_out(&mut self, event: &MouseUpEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(button) = mouse_button(event.button) {
+            let p = self.pointer(event.position, event.modifiers);
+            self.release_outside(p, button, cx);
         }
+    }
+
+    fn on_move(&mut self, event: &MouseMoveEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        let p = self.pointer(event.position, event.modifiers);
+        self.motion(p, event.pressed_button.and_then(mouse_button), cx);
+    }
+}
+
+fn mouse_button(button: MouseButton) -> Option<MouseBtn> {
+    match button {
+        MouseButton::Left => Some(MouseBtn::Left),
+        MouseButton::Middle => Some(MouseBtn::Middle),
+        MouseButton::Right => Some(MouseBtn::Right),
+        MouseButton::Navigate(_) => None,
     }
 }
 
@@ -449,9 +709,15 @@ impl Render for TerminalView {
             .on_key_down(cx.listener(Self::key_down))
             .on_action(cx.listener(|view, _: &Copy, _, cx| view.copy(cx)))
             .on_action(cx.listener(|view, _: &Paste, _, cx| view.paste(cx)))
-            .on_scroll_wheel(cx.listener(Self::scroll))
-            .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
-            .on_mouse_move(cx.listener(Self::mouse_move))
+            .on_scroll_wheel(cx.listener(Self::on_scroll))
+            .on_any_mouse_down(cx.listener(Self::on_down))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::on_up))
+            .on_mouse_up(MouseButton::Middle, cx.listener(Self::on_up))
+            .on_mouse_up(MouseButton::Right, cx.listener(Self::on_up))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_up_out))
+            .on_mouse_up_out(MouseButton::Middle, cx.listener(Self::on_up_out))
+            .on_mouse_up_out(MouseButton::Right, cx.listener(Self::on_up_out))
+            .on_mouse_move(cx.listener(Self::on_move))
             .child(TerminalElement::new(cx.entity()))
     }
 }

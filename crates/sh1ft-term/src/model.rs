@@ -8,6 +8,7 @@ use libghostty_vt::style::{Palette, RgbColor};
 use libghostty_vt::terminal::{CursorStyle, Options, ScrollViewport};
 use libghostty_vt::{Error, Terminal};
 
+use crate::mouse::MouseState;
 use crate::{Appearance, CursorShape, Rgb};
 
 /// Prefix of the reply libghostty-vt writes for a title report (`ESC ] l`).
@@ -20,6 +21,9 @@ pub struct TerminalModel {
     pub(crate) rows: RowIterator<'static>,
     pub(crate) cells: CellIterator<'static>,
     replies: Rc<RefCell<Vec<u8>>>,
+    pub(crate) mouse: MouseState,
+    /// Cell size in pixels from the last resize, for the mouse encoder.
+    pub(crate) cell: (u32, u32),
 }
 
 impl TerminalModel {
@@ -44,6 +48,8 @@ impl TerminalModel {
             rows: RowIterator::new()?,
             cells: CellIterator::new()?,
             replies,
+            mouse: MouseState::new()?,
+            cell: (1, 1),
         })
     }
 
@@ -84,7 +90,9 @@ impl TerminalModel {
     }
 
     pub fn resize(&mut self, cols: u16, rows: u16, cell_w: u32, cell_h: u32) -> Result<(), Error> {
-        self.terminal.resize(cols, rows, cell_w, cell_h)
+        self.terminal.resize(cols, rows, cell_w, cell_h)?;
+        self.cell = (cell_w, cell_h);
+        Ok(())
     }
 
     /// Scrolls the view into history (negative is up).

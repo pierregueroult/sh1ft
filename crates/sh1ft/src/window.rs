@@ -12,7 +12,7 @@ use gpui::{
     prelude::*, px, size,
 };
 use sh1ft_hc::{AttachRequest, Client, RunRequest, Stream, StreamEvent, SubscribeFilter};
-use sh1ft_term::{TermInput, TermIo, TerminalEvent, TerminalView};
+use sh1ft_term::{TermInput, TermIo, TerminalEvent, TerminalView, ViewOptions};
 
 use crate::appearance::ConfigState;
 use crate::keymap::{Command, Prefix, PrefixOutcome};
@@ -149,10 +149,14 @@ impl WorkspaceWindow {
             }
         })
         .detach();
-        // A reload can switch the keyboard mode or the prefix.
+        // A reload can switch the keyboard mode, the prefix or the mouse options.
         cx.observe_global::<ConfigState>(|w, cx| {
             let config = cx.global::<ConfigState>().config.clone();
             w.set_keymap(&config);
+            let options = view_options(cx);
+            for view in w.views.values() {
+                view.update(cx, |view, _| view.set_options(options));
+            }
             cx.notify();
         })
         .detach();
@@ -438,7 +442,7 @@ impl WorkspaceWindow {
             return;
         }
         let io = term_io(stream, cx);
-        let view = cx.new(|cx| TerminalView::new(io, SCROLLBACK, cx));
+        let view = cx.new(|cx| TerminalView::new(io, SCROLLBACK, view_options(cx), cx));
         let watched = address.to_owned();
         let subscription = cx.subscribe(&view, move |w, view, event, _| {
             // The stream ended while the terminal lives on (its program was lost): wait for the
@@ -758,5 +762,16 @@ impl Render for WorkspaceWindow {
             .text_color(c.text)
             .child(sidebar::sidebar(&self.workspace, pulse, cx))
             .child(center)
+    }
+}
+
+/// The terminal options from the config, the defaults without one.
+fn view_options(cx: &App) -> ViewOptions {
+    let config = cx.try_global::<ConfigState>().map(|state| &state.config);
+    let defaults = sh1ft_config::Config::default();
+    let config = config.unwrap_or(&defaults);
+    ViewOptions {
+        copy_on_select: config.copy_on_select != sh1ft_config::CopyOnSelect::Off,
+        clipboard_write: config.clipboard_write,
     }
 }

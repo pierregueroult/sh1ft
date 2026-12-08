@@ -4,15 +4,21 @@ mod appearance;
 mod element;
 mod keys;
 mod model;
+mod mouse;
 mod rows;
+mod select;
 mod view;
 
 pub use appearance::{Appearance, xterm_palette};
 pub use element::{TerminalElement, cell_size, grid_for, grid_in};
 pub use keys::KeyInput;
 pub use model::TerminalModel;
+pub use mouse::{Mods, MouseAction, MouseBtn, MouseInput};
 pub use rows::{CellRun, CursorInfo, CursorShape, Rgb, RowCache, RowLine, RowUpdate};
-pub use view::{BATCH_BUDGET, Copy, Paste, TermInput, TermIo, TerminalEvent, TerminalView};
+pub use select::{Granularity, Selection, TextPoint, UrlAction, UrlMatch, url_at};
+pub use view::{
+    BATCH_BUDGET, Copy, Paste, TermInput, TermIo, TerminalEvent, TerminalView, ViewOptions,
+};
 
 #[cfg(test)]
 mod tests;

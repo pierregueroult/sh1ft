@@ -6,7 +6,8 @@ use std::rc::Rc;
 use futures::channel::mpsc;
 use gpui::{AppContext as _, TestAppContext};
 
-use crate::{TermInput, TermIo, TerminalView};
+use crate::view::{CellSpan, Pointer};
+use crate::{Mods, MouseBtn, TermInput, TermIo, TerminalView, ViewOptions};
 
 struct Harness {
     output: mpsc::UnboundedSender<Vec<u8>>,
@@ -16,6 +17,14 @@ struct Harness {
 }
 
 fn harness(cx: &mut TestAppContext, chunks: impl IntoIterator<Item = Vec<u8>>) -> Harness {
+    harness_with(cx, chunks, ViewOptions::default())
+}
+
+fn harness_with(
+    cx: &mut TestAppContext,
+    chunks: impl IntoIterator<Item = Vec<u8>>,
+    options: ViewOptions,
+) -> Harness {
     let (tx, rx) = mpsc::unbounded();
     for chunk in chunks {
         tx.unbounded_send(chunk).unwrap();
@@ -26,7 +35,7 @@ fn harness(cx: &mut TestAppContext, chunks: impl IntoIterator<Item = Vec<u8>>) -
         output: rx,
         input: Box::new(move |input| sink.borrow_mut().push(input)),
     };
-    let view = cx.new(|cx| TerminalView::new(io, 100, cx));
+    let view = cx.new(|cx| TerminalView::new(io, 100, options, cx));
     let notifies = Rc::new(RefCell::new(0));
     let count = Rc::clone(&notifies);
     cx.update(|cx| {
@@ -141,9 +150,8 @@ fn selection_copies_the_cells_text(cx: &mut TestAppContext) {
     let h = harness(cx, [b"hello world\r\n\xe6\x97\xa5x  y".to_vec()]);
     cx.run_until_parked();
     let text = |anchor, head| {
-        h.view.read_with(cx, |v, _| {
-            v.selected_text(crate::view::Selection { anchor, head })
-        })
+        h.view
+            .read_with(cx, |v, _| v.span_text(CellSpan { anchor, head }))
     };
     assert_eq!(text((0, 0), (4, 0)), "hello");
     assert_eq!(text((10, 0), (6, 0)), "world", "dragged backwards");
@@ -157,9 +165,8 @@ fn selection_counts_cells_not_chars(cx: &mut TestAppContext) {
     let h = harness(cx, ["cafe\u{301} ok".as_bytes().to_vec()]);
     cx.run_until_parked();
     let text = |anchor, head| {
-        h.view.read_with(cx, |v, _| {
-            v.selected_text(crate::view::Selection { anchor, head })
-        })
+        h.view
+            .read_with(cx, |v, _| v.span_text(CellSpan { anchor, head }))
     };
     assert_eq!(text((0, 0), (3, 0)), "cafe\u{301}");
     assert_eq!(text((5, 0), (6, 0)), "ok");
@@ -264,4 +271,217 @@ fn cursor_style_comes_from_appearance(cx: &mut TestAppContext) {
     cx.run_until_parked();
     let shape = h.view.read_with(cx, |v, _| v.cursor.map(|c| c.shape));
     assert_eq!(shape, Some(crate::CursorShape::Block));
+}
+
+/// The bytes typed or sent to the program, in order.
+fn typed(inputs: &[TermInput]) -> Vec<u8> {
+    inputs
+        .iter()
+        .filter_map(|i| match i {
+            TermInput::Data(bytes) => Some(bytes.as_slice()),
+            _ => None,
+        })
+        .flatten()
+        .copied()
+        .collect()
+}
+
+fn at(col: u16, row: u16) -> Pointer {
+    Pointer {
+        col,
+        row,
+        px: (f32::from(col) * 8. + 4., f32::from(row) * 16. + 8.),
+        mods: Mods::default(),
+        cmd: false,
+    }
+}
+
+fn shifted(mut p: Pointer) -> Pointer {
+    p.mods.shift = true;
+    p
+}
+
+/// A left drag from `from` to `to`, released there.
+fn drag(h: &Harness, cx: &mut TestAppContext, from: Pointer, to: Pointer) {
+    h.view.update(cx, |v, cx| {
+        v.press(from, MouseBtn::Left, 1, cx);
+        v.motion(to, Some(MouseBtn::Left), cx);
+        v.release(to, MouseBtn::Left, cx);
+    });
+}
+
+fn selected(h: &Harness, cx: &mut TestAppContext) -> Option<String> {
+    h.view.read_with(cx, |v, _| v.selected_text())
+}
+
+#[gpui::test]
+fn wheel_on_alt_screen_sends_arrows(cx: &mut TestAppContext) {
+    let h = harness(cx, [b"\x1b[?1049h".to_vec()]);
+    cx.run_until_parked();
+    h.view.update(cx, |v, cx| v.wheel(3, at(0, 0), cx));
+    assert_eq!(typed(&h.inputs.borrow()), b"\x1b[B\x1b[B\x1b[B");
+    h.inputs.borrow_mut().clear();
+    h.output.unbounded_send(b"\x1b[?1h".to_vec()).unwrap();
+    cx.run_until_parked();
+    h.view.update(cx, |v, cx| v.wheel(3, at(0, 0), cx));
+    assert_eq!(typed(&h.inputs.borrow()), b"\x1bOB\x1bOB\x1bOB");
+    h.inputs.borrow_mut().clear();
+    h.view.update(cx, |v, cx| v.wheel(-1, at(0, 0), cx));
+    assert_eq!(typed(&h.inputs.borrow()), b"\x1bOA");
+}
+
+/// Review Focus 4: a program that tracks the mouse gets the wheel; the view does not scroll.
+#[gpui::test]
+fn wheel_with_tracking_goes_to_the_program_not_the_scrollback(cx: &mut TestAppContext) {
+    let lines: Vec<u8> = (0..60)
+        .flat_map(|i| format!("line {i}\r\n").into_bytes())
+        .collect();
+    let h = harness(cx, [lines, b"\x1b[?1000h\x1b[?1006h".to_vec()]);
+    cx.run_until_parked();
+    let before = h.view.read_with(cx, |v, _| v.screen_text());
+    h.view.update(cx, |v, cx| v.wheel(-2, at(4, 2), cx));
+    assert_eq!(typed(&h.inputs.borrow()), b"\x1b[<64;5;3M\x1b[<64;5;3M");
+    assert_eq!(h.view.read_with(cx, |v, _| v.screen_text()), before);
+}
+
+#[gpui::test]
+fn plain_wheel_scrolls_the_history(cx: &mut TestAppContext) {
+    let lines: Vec<u8> = (0..60)
+        .flat_map(|i| format!("line {i}\r\n").into_bytes())
+        .collect();
+    let h = harness(cx, [lines]);
+    cx.run_until_parked();
+    h.view.update(cx, |v, cx| v.wheel(-10, at(0, 0), cx));
+    assert!(typed(&h.inputs.borrow()).is_empty());
+    let text = h.view.read_with(cx, |v, _| v.screen_text());
+    assert!(text.starts_with("line 27\n"), "{text}");
+}
+
+#[gpui::test]
+fn click_reaches_a_tracking_program(cx: &mut TestAppContext) {
+    let h = harness(cx, [b"\x1b[?1000h\x1b[?1006h".to_vec()]);
+    cx.run_until_parked();
+    h.view.update(cx, |v, cx| {
+        v.press(at(4, 2), MouseBtn::Left, 1, cx);
+        v.release(at(4, 2), MouseBtn::Left, cx);
+    });
+    assert_eq!(typed(&h.inputs.borrow()), b"\x1b[<0;5;3M\x1b[<0;5;3m");
+    assert_eq!(selected(&h, cx), None);
+}
+
+#[gpui::test]
+fn double_click_selects_a_word_and_triple_a_line(cx: &mut TestAppContext) {
+    let h = harness(cx, [b"echo hello-world (foo)".to_vec()]);
+    cx.run_until_parked();
+    h.view.update(cx, |v, cx| {
+        v.press(at(8, 0), MouseBtn::Left, 2, cx);
+        v.release(at(8, 0), MouseBtn::Left, cx);
+    });
+    assert_eq!(selected(&h, cx).as_deref(), Some("hello-world"));
+    h.view.update(cx, |v, cx| {
+        v.press(at(8, 0), MouseBtn::Left, 3, cx);
+        v.release(at(8, 0), MouseBtn::Left, cx);
+    });
+    assert_eq!(selected(&h, cx).as_deref(), Some("echo hello-world (foo)"));
+}
+
+#[gpui::test]
+fn a_plain_click_selects_nothing(cx: &mut TestAppContext) {
+    let h = harness(cx, [b"text".to_vec()]);
+    cx.run_until_parked();
+    drag(&h, cx, at(1, 0), at(1, 0));
+    assert_eq!(selected(&h, cx), None);
+}
+
+#[gpui::test]
+fn selection_follows_text_when_output_scrolls(cx: &mut TestAppContext) {
+    let h = harness(cx, [b"a\r\nb\r\nmarker\r\n".to_vec()]);
+    cx.run_until_parked();
+    drag(&h, cx, at(0, 2), at(5, 2));
+    assert_eq!(selected(&h, cx).as_deref(), Some("marker"));
+    let more: Vec<u8> = (0..30)
+        .flat_map(|i| format!("new {i}\r\n").into_bytes())
+        .collect();
+    h.output.unbounded_send(more).unwrap();
+    cx.run_until_parked();
+    assert_eq!(selected(&h, cx).as_deref(), Some("marker"));
+}
+
+#[gpui::test]
+fn selection_is_cut_when_its_text_leaves_the_scrollback(cx: &mut TestAppContext) {
+    let h = harness(cx, [b"marker\r\n".to_vec()]);
+    cx.run_until_parked();
+    drag(&h, cx, at(0, 0), at(5, 0));
+    assert_eq!(selected(&h, cx).as_deref(), Some("marker"));
+    let flood: Vec<u8> = (0..20_000)
+        .flat_map(|i| format!("flood {i}\r\n").into_bytes())
+        .collect();
+    h.output.unbounded_send(flood).unwrap();
+    cx.run_until_parked();
+    assert_eq!(selected(&h, cx), None);
+}
+
+#[gpui::test]
+fn shift_forces_local_selection_under_tracking(cx: &mut TestAppContext) {
+    let h = harness(cx, [b"\x1b[?1002h\x1b[?1006hword".to_vec()]);
+    cx.run_until_parked();
+    drag(&h, cx, shifted(at(0, 0)), shifted(at(3, 0)));
+    assert!(typed(&h.inputs.borrow()).is_empty());
+    assert_eq!(selected(&h, cx).as_deref(), Some("word"));
+}
+
+#[gpui::test]
+fn copy_on_select_writes_the_clipboard(cx: &mut TestAppContext) {
+    let options = ViewOptions {
+        copy_on_select: true,
+        ..ViewOptions::default()
+    };
+    let h = harness_with(cx, [b"copied text".to_vec()], options);
+    cx.run_until_parked();
+    drag(&h, cx, at(0, 0), at(5, 0));
+    let clip = cx.read_from_clipboard().and_then(|c| c.text());
+    assert_eq!(clip.as_deref(), Some("copied"));
+}
+
+#[gpui::test]
+fn without_copy_on_select_the_clipboard_is_left_alone(cx: &mut TestAppContext) {
+    let h = harness(cx, [b"copied text".to_vec()]);
+    cx.run_until_parked();
+    drag(&h, cx, at(0, 0), at(5, 0));
+    assert_eq!(cx.read_from_clipboard(), None);
+}
+
+/// A click elsewhere in the window is not this program's: no release it never had a press for.
+#[gpui::test]
+fn a_release_outside_without_a_press_sends_nothing(cx: &mut TestAppContext) {
+    let h = harness(cx, [b"\x1b[?1000h\x1b[?1006h".to_vec()]);
+    cx.run_until_parked();
+    h.view
+        .update(cx, |v, cx| v.release_outside(at(0, 0), MouseBtn::Left, cx));
+    assert!(typed(&h.inputs.borrow()).is_empty());
+}
+
+/// A right drag released outside the pane still releases the button for the program.
+#[gpui::test]
+fn a_right_drag_released_outside_reaches_the_program(cx: &mut TestAppContext) {
+    let h = harness(cx, [b"\x1b[?1002h\x1b[?1006h".to_vec()]);
+    cx.run_until_parked();
+    h.view.update(cx, |v, cx| {
+        v.press(at(2, 2), MouseBtn::Right, 1, cx);
+        v.release_outside(at(79, 2), MouseBtn::Right, cx);
+    });
+    assert_eq!(typed(&h.inputs.borrow()), b"\x1b[<2;3;3M\x1b[<2;80;3m");
+    assert_eq!(h.view.read_with(cx, |v, _| v.model.mouse_pressed()), None);
+}
+
+/// A selection made on the alternate screen is gone once the program leaves it.
+#[gpui::test]
+fn a_selection_does_not_cross_to_the_other_screen(cx: &mut TestAppContext) {
+    let h = harness(cx, [b"primary\x1b[?1049h\x1b[Halternate".to_vec()]);
+    cx.run_until_parked();
+    drag(&h, cx, at(0, 0), at(8, 0));
+    assert_eq!(selected(&h, cx).as_deref(), Some("alternate"));
+    h.output.unbounded_send(b"\x1b[?1049l".to_vec()).unwrap();
+    cx.run_until_parked();
+    assert_eq!(selected(&h, cx), None);
 }
