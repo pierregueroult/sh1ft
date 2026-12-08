@@ -8,7 +8,7 @@ mod rows;
 mod view;
 
 pub use appearance::{Appearance, xterm_palette};
-pub use element::{TerminalElement, grid_for, grid_in};
+pub use element::{TerminalElement, cell_size, grid_for, grid_in};
 pub use keys::KeyInput;
 pub use model::TerminalModel;
 pub use rows::{CellRun, CursorInfo, CursorShape, Rgb, RowCache, RowLine, RowUpdate};

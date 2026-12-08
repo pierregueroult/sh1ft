@@ -6,12 +6,14 @@ use std::path::PathBuf;
 use futures::StreamExt;
 use futures::channel::mpsc;
 use gpui::{
-    App, Context, Entity, FocusHandle, Focusable, KeyBinding, Render, Subscription, Window,
-    actions, div, prelude::*, px,
+    App, Bounds, Context, Entity, FocusHandle, Focusable, KeyBinding, MouseButton, MouseMoveEvent,
+    Pixels, Point, Render, Size, Subscription, Window, actions, div, point, prelude::*, px, size,
 };
 use sh1ft_hc::{AttachRequest, Client, RunRequest, Stream, StreamEvent, SubscribeFilter};
 use sh1ft_term::{TermInput, TermIo, TerminalEvent, TerminalView};
 
+use crate::layout::{Dir, Direction, Rect};
+use crate::panes::{self, DividerDrag};
 use crate::sidebar;
 use crate::theme;
 use crate::workspace::{Effect, LABEL, Saved, ViewState, Workspace};
@@ -19,45 +21,68 @@ use crate::workspace::{Effect, LABEL, Saved, ViewState, Workspace};
 /// Lines of scrollback kept by a view, and asked back from the core on attach.
 const SCROLLBACK: usize = 10_000;
 
+pub use crate::appearance::ReloadConfig;
+
 actions!(
     sh1ft,
     [
-        NewTerminal,
-        CloseTerminal,
+        NewTab,
+        ClosePane,
+        CloseTab,
+        SplitRight,
+        SplitDown,
+        FocusLeft,
+        FocusDown,
+        FocusUp,
+        FocusRight,
+        ResizeLeft,
+        ResizeDown,
+        ResizeUp,
+        ResizeRight,
+        Zoom,
         NextTab,
         PrevTab,
         OpenSettings,
-        SelectTab1,
-        SelectTab2,
-        SelectTab3,
-        SelectTab4,
-        SelectTab5,
-        SelectTab6,
-        SelectTab7,
-        SelectTab8,
-        SelectTab9,
+        Palette,
+        Search,
+        CopyMode,
+        OpenConfig,
     ]
 );
 
+/// Selects the tab at that index, from 0.
+#[derive(Clone, PartialEq, Debug, gpui::Action)]
+#[action(namespace = sh1ft, no_json)]
+pub struct GotoTab(pub usize);
+
+/// Writes text to the focused pane's program, as if typed.
+#[derive(Clone, PartialEq, Debug, gpui::Action)]
+#[action(namespace = sh1ft, no_json)]
+pub struct SendText(pub String);
+
 pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
-        KeyBinding::new("cmd-t", NewTerminal, None),
-        KeyBinding::new("cmd-w", CloseTerminal, None),
+        KeyBinding::new("cmd-t", NewTab, None),
+        KeyBinding::new("cmd-w", ClosePane, None),
+        KeyBinding::new("cmd-shift-w", CloseTab, None),
+        KeyBinding::new("cmd-d", SplitRight, None),
+        KeyBinding::new("cmd-shift-d", SplitDown, None),
+        KeyBinding::new("cmd-alt-left", FocusLeft, None),
+        KeyBinding::new("cmd-alt-down", FocusDown, None),
+        KeyBinding::new("cmd-alt-up", FocusUp, None),
+        KeyBinding::new("cmd-alt-right", FocusRight, None),
+        KeyBinding::new("cmd-ctrl-left", ResizeLeft, None),
+        KeyBinding::new("cmd-ctrl-down", ResizeDown, None),
+        KeyBinding::new("cmd-ctrl-up", ResizeUp, None),
+        KeyBinding::new("cmd-ctrl-right", ResizeRight, None),
+        KeyBinding::new("cmd-shift-enter", Zoom, None),
         KeyBinding::new("cmd-shift-]", NextTab, None),
         KeyBinding::new("ctrl-tab", NextTab, None),
         KeyBinding::new("cmd-shift-[", PrevTab, None),
         KeyBinding::new("ctrl-shift-tab", PrevTab, None),
         KeyBinding::new("cmd-,", OpenSettings, None),
-        KeyBinding::new("cmd-1", SelectTab1, None),
-        KeyBinding::new("cmd-2", SelectTab2, None),
-        KeyBinding::new("cmd-3", SelectTab3, None),
-        KeyBinding::new("cmd-4", SelectTab4, None),
-        KeyBinding::new("cmd-5", SelectTab5, None),
-        KeyBinding::new("cmd-6", SelectTab6, None),
-        KeyBinding::new("cmd-7", SelectTab7, None),
-        KeyBinding::new("cmd-8", SelectTab8, None),
-        KeyBinding::new("cmd-9", SelectTab9, None),
     ]);
+    cx.bind_keys((0..9).map(|i| KeyBinding::new(&format!("cmd-{}", i + 1), GotoTab(i), None)));
 }
 
 /// What new terminals start with, and where the tab order is kept.
@@ -87,6 +112,33 @@ pub struct WorkspaceWindow {
     /// The working dots' pulse step, and the timer advancing it while it runs.
     pulse_step: usize,
     pulsing: Option<gpui::Task<()>>,
+    /// The center's size at the last render: where the selected tab's panes are laid out.
+    center: Size<Pixels>,
+    dragging: Option<DividerDrag>,
+}
+
+/// A pane never gets smaller than this many columns and rows.
+const MIN_COLS: f32 = 10.;
+const MIN_ROWS: f32 = 3.;
+
+/// The smallest pane, in pixels: `MIN_COLS` by `MIN_ROWS` cells and the padding.
+fn min_pane(window: &Window, cx: &App) -> (f32, f32) {
+    let (cell_w, line_h) = sh1ft_term::cell_size(window, cx);
+    let padding = cx
+        .try_global::<sh1ft_term::Appearance>()
+        .map_or((0., 0.), |a| a.padding);
+    (
+        MIN_COLS * f32::from(cell_w) + 2. * padding.0,
+        MIN_ROWS * f32::from(line_h) + 2. * padding.1,
+    )
+}
+
+/// The window minus the sidebar and the header band.
+fn center_of(window: &Window) -> Size<Pixels> {
+    let mut center = window.viewport_size();
+    center.width -= px(sidebar::WIDTH);
+    center.height -= px(theme::HEADER);
+    center
 }
 
 impl WorkspaceWindow {
@@ -112,6 +164,7 @@ impl WorkspaceWindow {
         .detach();
         let focus = cx.focus_handle();
         focus.focus(window);
+        let center = center_of(window);
         WorkspaceWindow {
             client,
             workspace,
@@ -123,6 +176,8 @@ impl WorkspaceWindow {
             snapshot_seen: false,
             pulse_step: 0,
             pulsing: None,
+            center,
+            dragging: None,
         }
     }
 
@@ -157,6 +212,43 @@ impl WorkspaceWindow {
 
     pub fn workspace(&self) -> &Workspace {
         &self.workspace
+    }
+
+    pub fn view(&self, address: &str) -> Option<&Entity<TerminalView>> {
+        self.views.get(address)
+    }
+
+    /// The selected tab's area, from the center's top left corner.
+    pub(crate) fn center_area(&self) -> Rect {
+        Rect {
+            x: 0.,
+            y: 0.,
+            w: f32::from(self.center.width),
+            h: f32::from(self.center.height),
+        }
+    }
+
+    /// Where a pane lies in its tab: the whole center when it is zoomed.
+    fn pane_area(&self, address: &str) -> Option<Rect> {
+        let tab = self.workspace.tab_of(address)?;
+        let area = self.center_area();
+        if tab.zoomed && tab.focused == address {
+            return Some(area);
+        }
+        tab.layout
+            .rects(area)
+            .into_iter()
+            .find(|(a, _)| a == address)
+            .map(|(_, r)| r)
+    }
+
+    /// A pane's bounds in the window, as last laid out.
+    pub fn pane_rect(&self, address: &str) -> Option<Bounds<Pixels>> {
+        let r = self.pane_area(address)?;
+        Some(Bounds::new(
+            point(px(sidebar::WIDTH + r.x), px(theme::HEADER + r.y)),
+            size(px(r.w), px(r.h)),
+        ))
     }
 
     pub fn has_view(&self, address: &str) -> bool {
@@ -195,7 +287,7 @@ impl WorkspaceWindow {
         if matches!(event, sh1ft_hc::CoreEvent::Snapshot(_)) && !self.snapshot_seen {
             self.snapshot_seen = true;
             if self.settings.first_shell && self.workspace.panes.is_empty() {
-                self.run_shell(window, cx);
+                self.run_shell(None, window, cx);
             }
         }
         if let Some(pending) = self.pending.clone()
@@ -212,17 +304,29 @@ impl WorkspaceWindow {
         self.workspace.saved()
     }
 
-    /// Gives the selected tab its view, focuses it, saves what changed, redraws.
+    /// Gives the selected tab's panes their views, focuses the focused one, dims the others,
+    /// saves what changed, redraws.
     fn after_change(&mut self, before: Saved, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(selected) = self.workspace.focused_address().map(str::to_owned) {
-            let viewless = self
-                .workspace
-                .pane(&selected)
-                .is_some_and(|p| p.live && p.view == ViewState::None);
-            if viewless {
-                self.attach(&selected, window, cx);
-            }
+        let viewless: Vec<String> = self
+            .workspace
+            .selected_tab()
+            .map(|tab| {
+                tab.layout
+                    .leaves()
+                    .into_iter()
+                    .filter(|a| {
+                        self.workspace
+                            .pane(a)
+                            .is_some_and(|p| p.live && p.view == ViewState::None)
+                    })
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        for address in viewless {
+            self.attach(&address, window, cx);
         }
+        self.update_dims(cx);
         // A removed view held the focus: give it back to the window so its keys still work.
         match self.selected_view() {
             Some(view) => view.read(cx).focus_handle().focus(window),
@@ -236,16 +340,26 @@ impl WorkspaceWindow {
         cx.notify();
     }
 
+    /// Dims the selected tab's panes but the focused one; a lone pane never dims.
+    fn update_dims(&self, cx: &mut Context<Self>) {
+        let tab = self.workspace.selected_tab();
+        let split = tab.is_some_and(|t| !t.zoomed && t.layout.leaves().len() > 1);
+        for (address, view) in &self.views {
+            let dimmed =
+                split && tab.is_some_and(|t| t.focused != *address && t.layout.contains(address));
+            view.update(cx, |view, cx| view.set_dimmed(dimmed, cx));
+        }
+    }
+
     /// Opens a stream for `address` and gives it a view, reusing none: the core repaints the
     /// screen and its scrollback on attach.
     fn attach(&mut self, address: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.workspace.set_view(address, ViewState::Attached);
         let client = self.client.clone();
         // The size the view will get, so the program is not squeezed to a default and back.
-        let mut center = window.viewport_size();
-        center.width -= px(sidebar::WIDTH);
-        center.height -= px(theme::HEADER);
-        let (cols, rows) = sh1ft_term::grid_for(center, window, cx);
+        self.center = center_of(window);
+        let area = self.pane_area(address).unwrap_or(self.center_area());
+        let (cols, rows) = sh1ft_term::grid_for(size(px(area.w), px(area.h)), window, cx);
         let request = AttachRequest {
             terminal: address.to_owned(),
             cols,
@@ -286,6 +400,7 @@ impl WorkspaceWindow {
             view.read(cx).focus_handle().focus(window);
         }
         self.views.insert(address.to_owned(), view);
+        self.update_dims(cx);
         cx.notify();
     }
 
@@ -298,12 +413,14 @@ impl WorkspaceWindow {
         }
     }
 
-    fn new_terminal(&mut self, _: &NewTerminal, window: &mut Window, cx: &mut Context<Self>) {
-        self.run_shell(window, cx);
-    }
-
-    /// Starts a login shell in the selected tab's folder (else home), selected once it exists.
-    pub(crate) fn run_shell(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Starts a login shell in the focused pane's folder (else home): in a new tab, or beside the
+    /// focused pane when `split` says how. Focused once it exists.
+    pub(crate) fn run_shell(
+        &mut self,
+        split: Option<Dir>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let cwd = self
             .workspace
             .focused_pane()
@@ -322,14 +439,82 @@ impl WorkspaceWindow {
             let Ok(info) = client.run(request).await else {
                 return;
             };
-            let _ = this.update_in(cx, |w, window, cx| w.adopt(&info.address, window, cx));
+            let _ = this.update_in(cx, |w, window, cx| match split {
+                Some(dir) => w.select_with(window, cx, |ws| ws.split_focused(dir, &info.address)),
+                None => w.adopt(&info.address, window, cx),
+            });
         })
         .detach();
     }
 
-    fn close_terminal(&mut self, _: &CloseTerminal, _window: &mut Window, cx: &mut Context<Self>) {
+    fn close_pane(&mut self, _: &ClosePane, _window: &mut Window, cx: &mut Context<Self>) {
         if let Some(address) = self.workspace.focused_address().map(str::to_owned) {
             self.close_address(&address, cx);
+        }
+    }
+
+    fn close_tab(&mut self, _: &CloseTab, _window: &mut Window, cx: &mut Context<Self>) {
+        let addresses: Vec<String> = self
+            .workspace
+            .selected_tab()
+            .map(|t| t.layout.leaves().into_iter().map(str::to_owned).collect())
+            .unwrap_or_default();
+        for address in addresses {
+            self.close_address(&address, cx);
+        }
+    }
+
+    fn focus_dir(&mut self, dir: Direction, window: &mut Window, cx: &mut Context<Self>) {
+        let area = self.center_area();
+        self.select_with(window, cx, |ws| ws.focus_dir(dir, area));
+    }
+
+    fn resize(&mut self, dir: Direction, window: &mut Window, cx: &mut Context<Self>) {
+        let area = self.center_area();
+        let min = min_pane(window, cx);
+        self.select_with(window, cx, |ws| {
+            ws.resize_focused(dir, area, min);
+        });
+    }
+
+    pub(crate) fn start_drag(&mut self, drag: DividerDrag) {
+        self.dragging = Some(drag);
+    }
+
+    /// Follows the mouse while a divider is held; the button up (seen here or on the next move)
+    /// ends the drag and saves the layout.
+    fn drag_to(
+        &mut self,
+        position: Point<Pixels>,
+        held: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(drag) = self.dragging.clone() else {
+            return;
+        };
+        if !held {
+            self.end_drag();
+            return;
+        }
+        let x = f32::from(position.x) - sidebar::WIDTH;
+        let y = f32::from(position.y) - theme::HEADER;
+        let area = self.center_area();
+        let min = min_pane(window, cx);
+        if let Some(tab) = self.workspace.tab_mut(drag.tab)
+            && tab
+                .layout
+                .set_ratio(&drag.path, drag.ratio_at(x, y), area, min)
+        {
+            cx.notify();
+        }
+    }
+
+    fn end_drag(&mut self) {
+        if self.dragging.take().is_some()
+            && let Some(path) = &self.settings.ui_path
+        {
+            let _ = self.workspace.save(path);
         }
     }
 
@@ -410,9 +595,12 @@ impl Render for WorkspaceWindow {
             .focused_pane()
             .map(|pane| crate::workspace::display_title(pane, None))
             .unwrap_or_default();
-        let body = match self.selected_view() {
-            Some(view) => div().flex_1().min_h_0().child(view.clone()),
+        self.center = center_of(window);
+        let area = self.center_area();
+        let body = match self.workspace.selected_tab() {
+            Some(tab) => panes::body(self, tab, area, &c, cx),
             None => div()
+                .id("panes")
                 .flex_1()
                 .bg(c.glass)
                 .flex()
@@ -450,23 +638,63 @@ impl Render for WorkspaceWindow {
             .id("workspace")
             .track_focus(&self.focus)
             .key_context("Workspace")
-            .on_action(cx.listener(Self::new_terminal))
-            .on_action(cx.listener(Self::close_terminal))
+            .on_action(cx.listener(|w, _: &NewTab, window, cx| w.run_shell(None, window, cx)))
+            .on_action(
+                cx.listener(|w, _: &SplitRight, window, cx| {
+                    w.run_shell(Some(Dir::Row), window, cx)
+                }),
+            )
+            .on_action(cx.listener(|w, _: &SplitDown, window, cx| {
+                w.run_shell(Some(Dir::Column), window, cx)
+            }))
+            .on_action(cx.listener(Self::close_pane))
+            .on_action(cx.listener(Self::close_tab))
+            .on_action(
+                cx.listener(|w, _: &FocusLeft, window, cx| {
+                    w.focus_dir(Direction::Left, window, cx)
+                }),
+            )
+            .on_action(
+                cx.listener(|w, _: &FocusDown, window, cx| {
+                    w.focus_dir(Direction::Down, window, cx)
+                }),
+            )
+            .on_action(
+                cx.listener(|w, _: &FocusUp, window, cx| w.focus_dir(Direction::Up, window, cx)),
+            )
+            .on_action(cx.listener(|w, _: &FocusRight, window, cx| {
+                w.focus_dir(Direction::Right, window, cx)
+            }))
+            .on_action(
+                cx.listener(|w, _: &ResizeLeft, window, cx| w.resize(Direction::Left, window, cx)),
+            )
+            .on_action(
+                cx.listener(|w, _: &ResizeDown, window, cx| w.resize(Direction::Down, window, cx)),
+            )
+            .on_action(
+                cx.listener(|w, _: &ResizeUp, window, cx| w.resize(Direction::Up, window, cx)),
+            )
+            .on_action(
+                cx.listener(|w, _: &ResizeRight, window, cx| {
+                    w.resize(Direction::Right, window, cx)
+                }),
+            )
+            .on_action(cx.listener(|w, _: &Zoom, window, cx| {
+                w.select_with(window, cx, Workspace::toggle_zoom)
+            }))
+            .on_action(
+                cx.listener(|w, goto: &GotoTab, window, cx| w.select_index(goto.0, window, cx)),
+            )
+            .on_mouse_move(cx.listener(|w, e: &MouseMoveEvent, window, cx| {
+                w.drag_to(e.position, e.dragging(), window, cx)
+            }))
+            .on_mouse_up(MouseButton::Left, cx.listener(|w, _, _, _| w.end_drag()))
             .on_action(cx.listener(|w, _: &NextTab, window, cx| {
                 w.select_with(window, cx, Workspace::select_next)
             }))
             .on_action(cx.listener(|w, _: &PrevTab, window, cx| {
                 w.select_with(window, cx, Workspace::select_prev)
             }))
-            .on_action(cx.listener(|w, _: &SelectTab1, window, cx| w.select_index(0, window, cx)))
-            .on_action(cx.listener(|w, _: &SelectTab2, window, cx| w.select_index(1, window, cx)))
-            .on_action(cx.listener(|w, _: &SelectTab3, window, cx| w.select_index(2, window, cx)))
-            .on_action(cx.listener(|w, _: &SelectTab4, window, cx| w.select_index(3, window, cx)))
-            .on_action(cx.listener(|w, _: &SelectTab5, window, cx| w.select_index(4, window, cx)))
-            .on_action(cx.listener(|w, _: &SelectTab6, window, cx| w.select_index(5, window, cx)))
-            .on_action(cx.listener(|w, _: &SelectTab7, window, cx| w.select_index(6, window, cx)))
-            .on_action(cx.listener(|w, _: &SelectTab8, window, cx| w.select_index(7, window, cx)))
-            .on_action(cx.listener(|w, _: &SelectTab9, window, cx| w.select_index(8, window, cx)))
             .size_full()
             .flex()
             .flex_row()

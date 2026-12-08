@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use futures::executor::block_on;
 use gpui::{Entity, TestAppContext, VisualTestContext};
 use sh1ft::core::ensure_core;
-use sh1ft::window::{NewTerminal, WindowSettings, WorkspaceWindow};
+use sh1ft::window::{ClosePane, NewTab, SplitRight, WindowSettings, WorkspaceWindow};
 use sh1ft::workspace::{ViewState, Workspace};
 use support::{Isolated, hc_bin};
 
@@ -46,7 +46,7 @@ fn new_terminal_appears_selected_and_attached(cx: &mut TestAppContext) {
     let (window, cx) = cx.add_window_view(|window, cx| {
         WorkspaceWindow::new(client, Workspace::default(), settings, window, cx)
     });
-    cx.dispatch_action(NewTerminal);
+    cx.dispatch_action(NewTab);
     wait_until(cx, &window, "a selected tab with a view", |w, _| {
         w.selected_view().is_some()
     });
@@ -230,4 +230,199 @@ fn new_terminals_carry_the_sh1ft_label(cx: &mut TestAppContext) {
     wait_until(cx, &window, "a tab", |w, _| w.selected_view().is_some());
     let owned = window.read_with(cx, |w, _| w.workspace().panes[0].owned);
     assert!(owned);
+}
+
+/// The selected tab's panes, in layout order.
+fn leaves(w: &WorkspaceWindow) -> Vec<String> {
+    w.workspace()
+        .selected_tab()
+        .map(|t| t.layout.leaves().into_iter().map(str::to_owned).collect())
+        .unwrap_or_default()
+}
+
+/// Opens a tab, splits it right, and waits for both panes to have a view: (first, second).
+fn tab_split_right(
+    cx: &mut VisualTestContext,
+    window: &Entity<WorkspaceWindow>,
+) -> (String, String) {
+    cx.dispatch_action(NewTab);
+    wait_until(cx, window, "a first pane", |w, _| {
+        w.selected_view().is_some()
+    });
+    cx.dispatch_action(SplitRight);
+    wait_until(cx, window, "two panes with views", |w, _| {
+        let panes = leaves(w);
+        panes.len() == 2 && panes.iter().all(|a| w.has_view(a))
+    });
+    let panes = window.read_with(cx, |w, _| leaves(w));
+    (panes[0].clone(), panes[1].clone())
+}
+
+fn screen(w: &WorkspaceWindow, cx: &gpui::App, address: &str) -> String {
+    w.view(address)
+        .map(|v| v.read(cx).screen_text())
+        .unwrap_or_default()
+}
+
+#[gpui::test]
+fn split_right_runs_a_shell_beside_and_both_take_input(cx: &mut TestAppContext) {
+    let (iso, window, cx) = open(cx);
+    let (first, second) = tab_split_right(cx, &window);
+    assert_eq!(
+        window.read_with(cx, |w, _| w
+            .workspace()
+            .focused_address()
+            .map(str::to_owned)),
+        Some(second.clone()),
+        "the new pane takes the focus"
+    );
+    assert!(
+        iso.hc(&["send", &first, "echo left-$((1 + 1))"])
+            .status
+            .success()
+    );
+    assert!(
+        iso.hc(&["send", &second, "echo right-$((2 + 2))"])
+            .status
+            .success()
+    );
+    wait_until(cx, &window, "each pane shows its own output", |w, cx| {
+        let (a, b) = (screen(w, cx, &first), screen(w, cx, &second));
+        a.contains("left-2") && b.contains("right-4") && !a.contains("right-4")
+    });
+}
+
+#[gpui::test]
+fn split_opens_in_the_focused_pane_folder(cx: &mut TestAppContext) {
+    let (iso, window, cx) = open(cx);
+    let work = iso.dir.path().join("work");
+    std::fs::create_dir(&work).unwrap();
+    let work = work.canonicalize().unwrap();
+    cx.dispatch_action(NewTab);
+    wait_until(cx, &window, "a first pane", |w, _| {
+        w.selected_view().is_some()
+    });
+    let first = window.read_with(cx, |w, _| {
+        w.workspace().focused_address().unwrap().to_owned()
+    });
+    let cd = format!("cd '{}'", work.display());
+    assert!(iso.hc(&["send", &first, &cd]).status.success());
+    wait_until(cx, &window, "the shell in the folder", |w, _| {
+        w.workspace()
+            .pane(&first)
+            .and_then(|p| p.cwd.as_ref())
+            .and_then(|c| c.canonicalize().ok())
+            .is_some_and(|c| c == work)
+    });
+    cx.dispatch_action(SplitRight);
+    wait_until(cx, &window, "the second pane", |w, _| leaves(w).len() == 2);
+    let cwd = window.read_with(cx, |w, _| {
+        let second = leaves(w)[1].clone();
+        w.workspace().pane(&second).and_then(|p| p.cwd.clone())
+    });
+    assert_eq!(cwd.and_then(|c| c.canonicalize().ok()), Some(work));
+}
+
+#[gpui::test]
+fn close_pane_keeps_the_sibling_focused(cx: &mut TestAppContext) {
+    let (_iso, window, cx) = open(cx);
+    let (first, _second) = tab_split_right(cx, &window);
+    cx.dispatch_action(ClosePane);
+    wait_until(
+        cx,
+        &window,
+        "one pane left, focused, with its view",
+        |w, _| {
+            leaves(w) == [first.clone()]
+                && w.workspace().focused_address() == Some(first.as_str())
+                && w.selected_view().is_some()
+        },
+    );
+}
+
+/// Reads `stty size` from a pane through a file: (rows, cols).
+fn stty_size(
+    iso: &Isolated,
+    cx: &mut VisualTestContext,
+    window: &Entity<WorkspaceWindow>,
+    address: &str,
+    file: &std::path::Path,
+    accept: impl Fn(u16) -> bool,
+) -> (u16, u16) {
+    let parse = |text: String| {
+        let mut parts = text.split_whitespace().map(|n| n.parse::<u16>().ok());
+        Some((parts.next()??, parts.next()??))
+    };
+    let start = Instant::now();
+    loop {
+        let _ = std::fs::remove_file(file);
+        let send = format!("stty size > '{}'", file.display());
+        assert!(iso.hc(&["send", address, &send]).status.success());
+        let asked = Instant::now();
+        while asked.elapsed() < Duration::from_secs(2) {
+            cx.run_until_parked();
+            if let Some(size) = std::fs::read_to_string(file).ok().and_then(parse)
+                && accept(size.1)
+            {
+                return size;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let _ = window;
+        assert!(
+            start.elapsed() < Duration::from_secs(20),
+            "no stty size from {address}"
+        );
+    }
+}
+
+#[gpui::test]
+fn each_pane_gets_its_own_grid(cx: &mut TestAppContext) {
+    let (iso, window, cx) = open(cx);
+    let file = iso.dir.path().join("size");
+    cx.dispatch_action(NewTab);
+    wait_until(cx, &window, "a first pane", |w, _| {
+        w.selected_view().is_some()
+    });
+    let first = window.read_with(cx, |w, _| {
+        w.workspace().focused_address().unwrap().to_owned()
+    });
+    let (_, whole) = stty_size(&iso, cx, &window, &first, &file, |_| true);
+    assert!(whole > 40, "a wide single pane: {whole}");
+    cx.dispatch_action(SplitRight);
+    wait_until(cx, &window, "two panes with views", |w, _| {
+        leaves(w).len() == 2 && leaves(w).iter().all(|a| w.has_view(a))
+    });
+    let second = window.read_with(cx, |w, _| leaves(w)[1].clone());
+    let half = |cols: u16| cols + 4 >= whole / 2 && cols <= whole / 2 + 1;
+    let (_, left) = stty_size(&iso, cx, &window, &first, &file, half);
+    let (_, right) = stty_size(&iso, cx, &window, &second, &file, half);
+    assert!(half(left) && half(right), "{whole} -> {left} + {right}");
+    let (a, b) = window.read_with(cx, |w, _| (w.pane_rect(&first), w.pane_rect(&second)));
+    let (a, b) = (a.unwrap(), b.unwrap());
+    assert!((a.size.width - b.size.width).abs() <= gpui::px(2.));
+    assert!(a.origin.x < b.origin.x);
+}
+
+#[gpui::test]
+fn relaunch_keeps_the_layout(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    cx.update(sh1ft::window::bind_keys);
+    let iso = Isolated::new();
+    let (window, vcx) = open_on(cx, &iso);
+    let (first, second) = tab_split_right(vcx, &window);
+    let (again, vcx) = open_on(cx, &iso);
+    wait_until(vcx, &again, "the same split with both views", |w, _| {
+        leaves(w) == [first.clone(), second.clone()] && w.has_view(&first) && w.has_view(&second)
+    });
+}
+
+#[gpui::test]
+fn exit_in_a_pane_removes_it(cx: &mut TestAppContext) {
+    let (iso, window, cx) = open(cx);
+    let (first, second) = tab_split_right(cx, &window);
+    assert!(iso.hc(&["send", &second, "exit"]).status.success());
+    wait_until(cx, &window, "one pane left", |w, _| {
+        leaves(w) == [first.clone()] && !w.has_view(&second)
+    });
 }

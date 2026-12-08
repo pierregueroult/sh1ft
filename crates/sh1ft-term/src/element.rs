@@ -19,6 +19,16 @@ pub(crate) fn hsla(c: Rgb) -> Hsla {
     .into()
 }
 
+/// Text of a pane that does not have the focus, beside one that does.
+const DIM_ALPHA: f32 = 0.8;
+
+pub(crate) fn dim(mut color: Hsla, dimmed: bool) -> Hsla {
+    if dimmed {
+        color.a *= DIM_ALPHA;
+    }
+    color
+}
+
 /// The appearance in force: the global when the app set one.
 pub(crate) fn appearance(cx: &App) -> Appearance {
     cx.try_global::<Appearance>().cloned().unwrap_or_default()
@@ -37,6 +47,11 @@ pub(crate) fn metrics(window: &Window, cx: &App) -> (Pixels, Pixels) {
         .advance(font_id, px(a.font_size), 'm')
         .map_or(px(8.), |a| a.width);
     (width, px(a.line_height))
+}
+
+/// Cell width and line height in force: what a grid is counted in.
+pub fn cell_size(window: &Window, cx: &App) -> (Pixels, Pixels) {
+    metrics(window, cx)
 }
 
 /// Columns and rows of `cell` size that fit in `size` once `padding` is taken on each side.
@@ -72,6 +87,7 @@ pub struct Frame {
     foreground: Rgb,
     background: Rgb,
     focused: bool,
+    dimmed: bool,
     /// The cursor is in the visible half of its blink.
     blink_on: bool,
     cell: (Pixels, Pixels),
@@ -143,6 +159,7 @@ impl Element for TerminalElement {
             foreground: view.cache.foreground,
             background: view.cache.background,
             focused: view.focus.is_focused(window),
+            dimmed: view.dimmed,
             blink_on: view.blink_on,
             cell: (cell_w, line_h),
             appearance,
@@ -199,7 +216,7 @@ impl Element for TerminalElement {
                 if run.italic {
                     run_font = run_font.italic();
                 }
-                let color = hsla(run.fg);
+                let color = dim(hsla(run.fg), frame.dimmed);
                 let style = |len| TextRun {
                     len,
                     font: run_font.clone(),
@@ -309,7 +326,8 @@ fn paint_cursor(
 mod tests {
     use gpui::px;
 
-    use super::fits_grid;
+    use super::{dim, fits_grid, hsla};
+    use crate::Rgb;
 
     #[test]
     fn a_fallback_advance_leaves_the_grid() {
@@ -323,5 +341,14 @@ mod tests {
             "one wider glyph shifts the rest"
         );
         assert!(!fits_grid(px(76.), px(8.), 10));
+    }
+
+    #[test]
+    fn dimmed_text_keeps_its_color_at_80_percent() {
+        let red = hsla(Rgb { r: 255, g: 0, b: 0 });
+        assert_eq!(dim(red, false), red);
+        let dimmed = dim(red, true);
+        assert_eq!((dimmed.h, dimmed.s, dimmed.l), (red.h, red.s, red.l));
+        assert!((dimmed.a - 0.8).abs() < 1e-6);
     }
 }

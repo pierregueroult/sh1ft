@@ -138,7 +138,7 @@ pub(crate) fn sidebar(
                     .text_color(c.muted)
                     .hover(|s| s.bg(c.hover).text_color(c.text))
                     .cursor_pointer()
-                    .on_click(cx.listener(|w, _, window, cx| w.run_shell(window, cx)))
+                    .on_click(cx.listener(|w, _, window, cx| w.run_shell(None, window, cx)))
                     .child("+"),
             ),
         )

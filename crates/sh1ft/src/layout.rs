@@ -64,6 +64,18 @@ pub enum RemoveResult {
     Absent,
 }
 
+/// A boundary between a split's two children.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Divider {
+    /// The split's turns from the root (see `set_ratio`).
+    pub path: Vec<bool>,
+    pub dir: Dir,
+    /// The split's whole rectangle.
+    pub split: Rect,
+    /// The boundary's position: x for a row, y for a column.
+    pub at: f32,
+}
+
 /// Ratios stay off the edges so a pane never collapses to nothing.
 const RATIO_MIN: f32 = 0.02;
 
@@ -268,21 +280,29 @@ impl Layout {
         if extent <= 0. {
             return false;
         }
-        let before = self.rects(area);
         let delta = step * area.extent(dir.axis()) / extent;
         let Layout::Split { ratio, .. } = self.node_mut(&path[..depth]) else {
             return false;
         };
-        let old = *ratio;
         let new = if dir.forward() {
-            old + delta
+            *ratio + delta
         } else {
-            old - delta
+            *ratio - delta
         };
+        self.set_ratio(&path[..depth], new, area, min)
+    }
+
+    /// Sets the ratio of the split at `path`; refused when it is no split, when the ratio is out
+    /// of range, or when a pane that shrinks would go under `min` (width, height).
+    pub fn set_ratio(&mut self, path: &[bool], new: f32, area: Rect, min: (f32, f32)) -> bool {
         if !(RATIO_MIN..=1. - RATIO_MIN).contains(&new) {
             return false;
         }
-        *ratio = new;
+        let before = self.rects(area);
+        let Layout::Split { ratio, .. } = self.node_mut(path) else {
+            return false;
+        };
+        let old = std::mem::replace(ratio, new);
         let squeezed = self
             .rects(area)
             .iter()
@@ -290,13 +310,38 @@ impl Layout {
             .any(|((_, now), (_, was))| {
                 (now.w < was.w && now.w < min.0) || (now.h < was.h && now.h < min.1)
             });
-        if squeezed {
-            if let Layout::Split { ratio, .. } = self.node_mut(&path[..depth]) {
-                *ratio = old;
-            }
-            return false;
+        if squeezed && let Layout::Split { ratio, .. } = self.node_mut(path) {
+            *ratio = old;
         }
-        true
+        !squeezed
+    }
+
+    /// Every split's boundary, parents first.
+    pub fn dividers(&self, area: Rect) -> Vec<Divider> {
+        let mut out = Vec::new();
+        self.divide(area, &mut Vec::new(), &mut out);
+        out
+    }
+
+    fn divide(&self, area: Rect, path: &mut Vec<bool>, out: &mut Vec<Divider>) {
+        let Layout::Split { dir, ratio, a, b } = self else {
+            return;
+        };
+        let (ra, rb) = area.cut(*dir, *ratio);
+        out.push(Divider {
+            path: path.clone(),
+            dir: *dir,
+            split: area,
+            at: match dir {
+                Dir::Row => rb.x,
+                Dir::Column => rb.y,
+            },
+        });
+        for (in_b, child, rect) in [(false, a, ra), (true, b, rb)] {
+            path.push(in_b);
+            child.divide(rect, path, out);
+            path.pop();
+        }
     }
 
     /// The turns from the root to `address`: false for `a`, true for `b`.
@@ -413,6 +458,44 @@ mod tests {
         let mut layout = leaf("a");
         assert_eq!(layout.remove("a"), RemoveResult::Empty);
         assert_eq!(three().remove("zz"), RemoveResult::Absent);
+    }
+
+    #[test]
+    fn dividers_sit_on_each_boundary() {
+        let dividers = three().dividers(AREA);
+        assert_eq!(dividers.len(), 2);
+        assert_eq!(dividers[0].path, Vec::<bool>::new());
+        assert_eq!(dividers[0].dir, Dir::Row);
+        assert_eq!(dividers[0].split, AREA);
+        assert_eq!(dividers[0].at, 500.);
+        assert_eq!(dividers[1].path, [true]);
+        assert_eq!(dividers[1].dir, Dir::Column);
+        assert_eq!(
+            dividers[1].split,
+            Rect {
+                x: 500.,
+                y: 0.,
+                w: 500.,
+                h: 600.
+            }
+        );
+        assert_eq!(dividers[1].at, 300.);
+    }
+
+    /// A divider drag sets a split's ratio, refused when a pane would go under the minimum.
+    #[test]
+    fn set_ratio_respects_min() {
+        let mut layout = three();
+        assert!(layout.set_ratio(&[], 0.3, AREA, (100., 50.)));
+        assert_eq!(layout.rects(AREA)[0].1.w, 300.);
+        assert!(!layout.set_ratio(&[], 0.05, AREA, (100., 50.)));
+        assert_eq!(layout.rects(AREA)[0].1.w, 300., "unchanged when refused");
+        assert!(layout.set_ratio(&[true], 0.75, AREA, (100., 50.)));
+        assert_eq!(layout.rects(AREA)[1].1.h, 450.);
+        assert!(
+            !layout.set_ratio(&[false], 0.5, AREA, (100., 50.)),
+            "a leaf has no ratio"
+        );
     }
 
     #[test]

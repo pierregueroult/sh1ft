@@ -9,7 +9,7 @@ use gpui::{
 };
 use sh1ft_agents::{AgentSpec, IntegrationState, detect, registry, state};
 
-use crate::window::{CloseTerminal, OpenSettings};
+use crate::window::{ClosePane, OpenSettings};
 
 /// The `PATH` agents are looked up in: the login shell's once known, else the app's.
 pub struct AgentPath(pub OsString);
@@ -79,7 +79,7 @@ impl SettingsWindow {
         window.activate_window();
     }
 
-    fn close(&mut self, _: &CloseTerminal, window: &mut Window, _cx: &mut Context<Self>) {
+    fn close(&mut self, _: &ClosePane, window: &mut Window, _cx: &mut Context<Self>) {
         window.remove_window();
     }
 

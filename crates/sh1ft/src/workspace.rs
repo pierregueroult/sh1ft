@@ -348,6 +348,10 @@ impl Workspace {
         self.tabs.iter().find(|t| t.id == id)
     }
 
+    pub fn tab_mut(&mut self, id: u64) -> Option<&mut Tab> {
+        self.tabs.iter_mut().find(|t| t.id == id)
+    }
+
     fn selected_tab_mut(&mut self) -> Option<&mut Tab> {
         let id = self.selected?;
         self.tabs.iter_mut().find(|t| t.id == id)

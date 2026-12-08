@@ -86,6 +86,8 @@ pub struct TerminalView {
     closed: bool,
     /// The cursor is drawn in this half of its blink.
     pub(crate) blink_on: bool,
+    /// Text drawn lighter: another pane of the tab has the focus.
+    pub(crate) dimmed: bool,
     blinking: Option<gpui::Task<()>>,
 }
 
@@ -121,6 +123,7 @@ impl TerminalView {
             sized: false,
             closed: false,
             blink_on: true,
+            dimmed: false,
             blinking: None,
         };
         view.model.apply(&crate::element::appearance(cx));
@@ -133,6 +136,13 @@ impl TerminalView {
         })
         .detach();
         view
+    }
+
+    pub fn set_dimmed(&mut self, dimmed: bool, cx: &mut Context<Self>) {
+        if self.dimmed != dimmed {
+            self.dimmed = dimmed;
+            cx.notify();
+        }
     }
 
     pub fn focus_handle(&self) -> FocusHandle {
