@@ -10,11 +10,9 @@ use crate::workspace::{Workspace, display_title};
 pub(crate) const WIDTH: f32 = 220.;
 
 /// Order of urgency, most first.
-#[allow(dead_code, reason = "a tab holds one pane until splits land")]
 const URGENCY: [&str; 5] = ["blocked", "error", "working", "done", "idle"];
 
 /// The most urgent state among a tab's panes.
-#[allow(dead_code, reason = "a tab holds one pane until splits land")]
 pub(crate) fn urgent<'a>(states: impl Iterator<Item = Option<&'a str>>) -> Option<&'a str> {
     states
         .flatten()
@@ -48,14 +46,15 @@ pub(crate) fn sidebar(
 ) -> impl IntoElement {
     let c = theme::current(cx);
     let rows = workspace.tabs.iter().enumerate().map(|(i, tab)| {
-        let selected = workspace.selected.as_deref() == Some(tab.address.as_str());
-        let status = tab.status.as_ref();
+        let selected = workspace.selected == Some(tab.id);
+        let status = workspace.tab_status(tab);
+        let focused = workspace.pane(&tab.focused);
         let state = status.map(|s| s.state.as_str());
         let needs_you = status
             .filter(|s| s.state == "blocked")
             .map(|s| s.kind.clone().unwrap_or_else(|| "needs you".into()));
-        let select = tab.address.clone();
-        let close = tab.address.clone();
+        let select = tab.focused.clone();
+        let close = tab.focused.clone();
         let group = format!("tab-{i}");
         div()
             .id(("tab", i))
@@ -79,7 +78,7 @@ pub(crate) fn sidebar(
                     .overflow_hidden()
                     .whitespace_nowrap()
                     .text_ellipsis()
-                    .child(display_title(tab, None)),
+                    .children(focused.map(|pane| display_title(pane, None))),
             )
             .children(needs_you.map(|kind| theme::chip(kind, c.status(Some("blocked")))))
             .child(

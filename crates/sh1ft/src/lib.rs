@@ -3,6 +3,7 @@
 pub mod app;
 pub mod appearance;
 pub mod core;
+pub mod layout;
 pub mod settings;
 mod sidebar;
 pub mod theme;

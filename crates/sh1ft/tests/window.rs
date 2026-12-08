@@ -50,7 +50,9 @@ fn new_terminal_appears_selected_and_attached(cx: &mut TestAppContext) {
     wait_until(cx, &window, "a selected tab with a view", |w, _| {
         w.selected_view().is_some()
     });
-    let address = window.read_with(cx, |w, _| w.workspace().selected.clone().unwrap());
+    let address = window.read_with(cx, |w, _| {
+        w.workspace().focused_address().unwrap().to_owned()
+    });
     let sent = iso.hc(&["send", &address, "echo ok-$((40 + 2))"]);
     assert!(sent.status.success(), "{sent:?}");
     wait_until(cx, &window, "ok-42 on screen", |w, cx| {
@@ -111,13 +113,13 @@ fn run_reply_after_created_still_attaches(cx: &mut TestAppContext) {
     wait_until(cx, &window, "the tab from created", |w, _| {
         w.workspace().tabs.len() == 1
     });
-    let address = window.read_with(cx, |w, _| w.workspace().tabs[0].address.clone());
+    let address = window.read_with(cx, |w, _| w.workspace().panes[0].address.clone());
     window.update_in(cx, |w, window, cx| w.adopt(&address, window, cx));
     // Adopting attaches at once, without waiting for another core event.
-    let view = window.read_with(cx, |w, _| w.workspace().tabs[0].view);
+    let view = window.read_with(cx, |w, _| w.workspace().panes[0].view);
     assert_eq!(view, ViewState::Attached);
     wait_until(cx, &window, "selected with a view", |w, _| {
-        w.workspace().selected.as_deref() == Some(address.as_str()) && w.selected_view().is_some()
+        w.workspace().focused_address() == Some(address.as_str()) && w.selected_view().is_some()
     });
 }
 
@@ -150,7 +152,9 @@ fn reattach_keeps_the_terminal_size(cx: &mut TestAppContext) {
     wait_until(vcx, &window, "a first tab", |w, _| {
         w.selected_view().is_some()
     });
-    let address = window.read_with(vcx, |w, _| w.workspace().selected.clone().unwrap());
+    let address = window.read_with(vcx, |w, _| {
+        w.workspace().focused_address().unwrap().to_owned()
+    });
     let trap = format!(
         "trap 'stty size >> {}' WINCH; echo trap-$((1 + 1))",
         winches.display()
@@ -209,7 +213,7 @@ fn a_dropped_tab_frees_its_view(cx: &mut TestAppContext) {
     ]);
     assert!(out.status.success(), "{out:?}");
     wait_until(cx, &window, "its tab", |w, _| w.workspace().tabs.len() == 1);
-    let address = window.read_with(cx, |w, _| w.workspace().tabs[0].address.clone());
+    let address = window.read_with(cx, |w, _| w.workspace().panes[0].address.clone());
     window.update_in(cx, |w, window, cx| w.adopt(&address, window, cx));
     wait_until(cx, &window, "its view", |w, _| w.has_view(&address));
     assert!(iso.hc(&["kill", &address]).status.success());
@@ -224,6 +228,6 @@ fn new_terminals_carry_the_sh1ft_label(cx: &mut TestAppContext) {
     let (_iso, window, cx) = open(cx);
     cx.simulate_keystrokes("cmd-t");
     wait_until(cx, &window, "a tab", |w, _| w.selected_view().is_some());
-    let owned = window.read_with(cx, |w, _| w.workspace().tabs[0].owned);
+    let owned = window.read_with(cx, |w, _| w.workspace().panes[0].owned);
     assert!(owned);
 }

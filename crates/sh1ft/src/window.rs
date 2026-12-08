@@ -14,7 +14,7 @@ use sh1ft_term::{TermInput, TermIo, TerminalEvent, TerminalView};
 
 use crate::sidebar;
 use crate::theme;
-use crate::workspace::{Effect, LABEL, ViewState, Workspace};
+use crate::workspace::{Effect, LABEL, Saved, ViewState, Workspace};
 
 /// Lines of scrollback kept by a view, and asked back from the core on attach.
 const SCROLLBACK: usize = 10_000;
@@ -130,9 +130,9 @@ impl WorkspaceWindow {
     fn update_pulse(&mut self, active: bool, cx: &mut Context<Self>) -> Option<usize> {
         let working = self
             .workspace
-            .tabs
+            .panes
             .iter()
-            .any(|t| t.status.as_ref().is_some_and(|s| s.state == "working"));
+            .any(|p| p.status.as_ref().is_some_and(|s| s.state == "working"));
         if !(active && working) {
             self.pulsing = None;
             self.pulse_step = 0;
@@ -164,7 +164,7 @@ impl WorkspaceWindow {
     }
 
     pub fn selected_view(&self) -> Option<&Entity<TerminalView>> {
-        self.views.get(self.workspace.selected.as_deref()?)
+        self.views.get(self.workspace.focused_address()?)
     }
 
     fn on_event(
@@ -188,51 +188,37 @@ impl WorkspaceWindow {
                 Effect::Detach(_) => {}
             }
         }
-        // A tab gone for any reason (finished, removed, stale) takes its view along.
-        let tabs = &self.workspace.tabs;
-        self.views
-            .retain(|address, _| tabs.iter().any(|t| &t.address == address));
-        self.watches
-            .retain(|address, _| tabs.iter().any(|t| &t.address == address));
+        // A pane gone for any reason (finished, removed, stale) takes its view along.
+        let ws = &self.workspace;
+        self.views.retain(|address, _| ws.pane(address).is_some());
+        self.watches.retain(|address, _| ws.pane(address).is_some());
         if matches!(event, sh1ft_hc::CoreEvent::Snapshot(_)) && !self.snapshot_seen {
             self.snapshot_seen = true;
-            if self.settings.first_shell && self.workspace.tabs.is_empty() {
+            if self.settings.first_shell && self.workspace.panes.is_empty() {
                 self.run_shell(window, cx);
             }
         }
         if let Some(pending) = self.pending.clone()
-            && self.workspace.tabs.iter().any(|t| t.address == pending)
+            && self.workspace.pane(&pending).is_some()
         {
             self.pending = None;
-            self.workspace.select(&pending);
+            self.workspace.focus(&pending);
         }
         self.after_change(before, window, cx);
     }
 
-    /// Order and selection: what `ui.json` keeps.
-    fn saved_state(&self) -> (Vec<String>, Option<String>) {
-        let order = self
-            .workspace
-            .tabs
-            .iter()
-            .map(|t| t.address.clone())
-            .collect();
-        (order, self.workspace.selected.clone())
+    /// What `ui.json` keeps.
+    fn saved_state(&self) -> Saved {
+        self.workspace.saved()
     }
 
     /// Gives the selected tab its view, focuses it, saves what changed, redraws.
-    fn after_change(
-        &mut self,
-        before: (Vec<String>, Option<String>),
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if let Some(selected) = self.workspace.selected.clone() {
+    fn after_change(&mut self, before: Saved, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(selected) = self.workspace.focused_address().map(str::to_owned) {
             let viewless = self
                 .workspace
-                .tabs
-                .iter()
-                .any(|t| t.address == selected && t.live && t.view == ViewState::None);
+                .pane(&selected)
+                .is_some_and(|p| p.live && p.view == ViewState::None);
             if viewless {
                 self.attach(&selected, window, cx);
             }
@@ -278,8 +264,8 @@ impl WorkspaceWindow {
     }
 
     fn show(&mut self, address: &str, stream: Stream, window: &mut Window, cx: &mut Context<Self>) {
-        // The tab went away while the attach ran: dropping the stream closes it.
-        if !self.workspace.tabs.iter().any(|t| t.address == address) {
+        // The pane went away while the attach ran: dropping the stream closes it.
+        if self.workspace.pane(address).is_none() {
             return;
         }
         let io = term_io(stream, cx);
@@ -290,13 +276,13 @@ impl WorkspaceWindow {
             // core's `restarted`, whose Attach replaces this view.
             if *event == TerminalEvent::Closed
                 && w.views.get(&watched) == Some(&view)
-                && w.workspace.tabs.iter().any(|t| t.address == watched)
+                && w.workspace.pane(&watched).is_some()
             {
                 w.workspace.set_view(&watched, ViewState::Detached);
             }
         });
         self.watches.insert(address.to_owned(), subscription);
-        if self.workspace.selected.as_deref() == Some(address) {
+        if self.workspace.focused_address() == Some(address) {
             view.read(cx).focus_handle().focus(window);
         }
         self.views.insert(address.to_owned(), view);
@@ -305,7 +291,7 @@ impl WorkspaceWindow {
 
     /// Selects the terminal a `terminal.run` reply names, or waits for its `created` event.
     pub fn adopt(&mut self, address: &str, window: &mut Window, cx: &mut Context<Self>) {
-        if self.workspace.tabs.iter().any(|t| t.address == address) {
+        if self.workspace.pane(address).is_some() {
             self.select_address(address, window, cx);
         } else {
             self.pending = Some(address.to_string());
@@ -320,10 +306,8 @@ impl WorkspaceWindow {
     pub(crate) fn run_shell(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let cwd = self
             .workspace
-            .selected
-            .as_deref()
-            .and_then(|s| self.workspace.tabs.iter().find(|t| t.address == s))
-            .and_then(|t| t.cwd.clone())
+            .focused_pane()
+            .and_then(|p| p.cwd.clone())
             .unwrap_or_else(|| self.settings.home.clone());
         let request = RunRequest {
             argv: vec![self.settings.shell.clone(), "-l".into()],
@@ -344,7 +328,7 @@ impl WorkspaceWindow {
     }
 
     fn close_terminal(&mut self, _: &CloseTerminal, _window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(address) = self.workspace.selected.clone() {
+        if let Some(address) = self.workspace.focused_address().map(str::to_owned) {
             self.close_address(&address, cx);
         }
     }
@@ -381,7 +365,7 @@ impl WorkspaceWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.select_with(window, cx, |ws| ws.select(address));
+        self.select_with(window, cx, |ws| ws.focus(address));
     }
 }
 
@@ -423,10 +407,8 @@ impl Render for WorkspaceWindow {
         let c = theme::current(cx);
         let title = self
             .workspace
-            .selected
-            .as_deref()
-            .and_then(|s| self.workspace.tabs.iter().find(|t| t.address == s))
-            .map(|tab| crate::workspace::display_title(tab, None))
+            .focused_pane()
+            .map(|pane| crate::workspace::display_title(pane, None))
             .unwrap_or_default();
         let body = match self.selected_view() {
             Some(view) => div().flex_1().min_h_0().child(view.clone()),
