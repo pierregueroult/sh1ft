@@ -100,3 +100,23 @@ fn version_still_different_is_an_error() {
     assert!(result.is_err(), "a core that stays different is an error");
     assert!(start.elapsed() < Duration::from_secs(60), "no restart loop");
 }
+
+/// The core and its shells never inherit another core's address or herdr's own settings.
+#[test]
+fn core_env_drops_hc_and_herdr_vars() {
+    let env: std::collections::HashMap<String, String> = [
+        ("PATH", "/usr/bin"),
+        ("HC_SOCKET", "/tmp/other.sock"),
+        ("HC_SESSION", "other"),
+        ("HERDR_ENV", "1"),
+        ("HERDR_PANE", "3"),
+        ("HOME", "/Users/someone"),
+        ("SHC_KEEP", "x"),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_owned(), v.to_owned()))
+    .collect();
+    let mut kept: Vec<String> = sh1ft::core::core_env(&env).into_keys().collect();
+    kept.sort();
+    assert_eq!(kept, ["HOME", "PATH", "SHC_KEEP"]);
+}

@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use futures::executor::block_on;
 use gpui::{Entity, TestAppContext, VisualTestContext};
 use sh1ft::core::ensure_core;
-use sh1ft::window::{ClosePane, NewTab, SplitRight, WindowSettings, WorkspaceWindow};
+use sh1ft::window::{ClosePane, CoreLaunch, NewTab, SplitRight, WindowSettings, WorkspaceWindow};
 use sh1ft::workspace::{ViewState, Workspace};
 use support::{Isolated, hc_bin};
 
@@ -42,6 +42,7 @@ fn new_terminal_appears_selected_and_attached(cx: &mut TestAppContext) {
         home: iso.dir.path().to_path_buf(),
         ui_path: Some(iso.dir.path().join("ui.json")),
         first_shell: false,
+        core: None,
     };
     let (window, cx) = cx.add_window_view(|window, cx| {
         WorkspaceWindow::new(client, Workspace::default(), settings, window, cx)
@@ -71,6 +72,7 @@ fn open(cx: &mut TestAppContext) -> (Isolated, Entity<WorkspaceWindow>, &mut Vis
         home: iso.dir.path().to_path_buf(),
         ui_path: None,
         first_shell: false,
+        core: None,
     };
     let (window, cx) = cx.add_window_view(|window, cx| {
         WorkspaceWindow::new(client, Workspace::default(), settings, window, cx)
@@ -134,6 +136,7 @@ fn open_on<'a>(
         home: iso.dir.path().to_path_buf(),
         ui_path: Some(ui_path.clone()),
         first_shell: false,
+        core: None,
     };
     let workspace = Workspace::load(&ui_path);
     cx.add_window_view(|window, cx| WorkspaceWindow::new(client, workspace, settings, window, cx))
@@ -186,6 +189,7 @@ fn first_open_starts_a_shell(cx: &mut TestAppContext) {
         home: iso.dir.path().to_path_buf(),
         ui_path: None,
         first_shell: true,
+        core: None,
     };
     let (window, cx) = cx.add_window_view(|window, cx| {
         WorkspaceWindow::new(client, Workspace::default(), settings, window, cx)
@@ -689,10 +693,103 @@ fn palette_blocks_bound_keys_behind_it(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("cmd-v cmd-w");
     cx.run_until_parked();
     assert!(window.read_with(cx, |w, _| w.palette_open()));
-    assert_eq!(window.read_with(cx, |w, _| leaves(w)), std::slice::from_ref(&address));
+    assert_eq!(
+        window.read_with(cx, |w, _| leaves(w)),
+        std::slice::from_ref(&address)
+    );
     cx.simulate_keystrokes("escape o k enter");
     wait_until(cx, &window, "ok reaches cat", |w, cx| {
         screen(w, cx, &address).contains("ok")
     });
     assert!(!window.read_with(cx, |w, cx| screen(w, cx, &address).contains("leaked")));
+}
+
+/// A window whose settings say how to start the core again.
+fn open_with_core(
+    cx: &mut TestAppContext,
+) -> (Isolated, Entity<WorkspaceWindow>, &mut VisualTestContext) {
+    cx.executor().allow_parking();
+    cx.update(sh1ft::window::bind_keys);
+    let iso = Isolated::new();
+    let client = block_on(ensure_core(&hc_bin(), &iso.paths, &iso.env)).unwrap();
+    let settings = WindowSettings {
+        shell: "/bin/sh".into(),
+        home: iso.dir.path().to_path_buf(),
+        ui_path: None,
+        first_shell: false,
+        core: Some(CoreLaunch {
+            bin: hc_bin(),
+            paths: iso.paths.clone(),
+            env: iso.env.clone(),
+        }),
+    };
+    let (window, cx) = cx.add_window_view(|window, cx| {
+        WorkspaceWindow::new(client, Workspace::default(), settings, window, cx)
+    });
+    (iso, window, cx)
+}
+
+/// Two new tabs asked for back to back: both open, the second ends up in front.
+#[gpui::test]
+fn two_fast_new_tabs_both_get_selected_in_turn(cx: &mut TestAppContext) {
+    let (_iso, window, cx) = open(cx);
+    cx.dispatch_action(NewTab);
+    cx.dispatch_action(NewTab);
+    wait_until(cx, &window, "two tabs, the second selected", |w, _| {
+        let ws = w.workspace();
+        ws.tabs.len() == 2 && ws.selected_index() == Some(1)
+    });
+}
+
+/// The core goes away: the window says so, starts a new core and goes on working.
+#[gpui::test]
+fn window_reconnects_after_the_core_stops(cx: &mut TestAppContext) {
+    let (iso, window, cx) = open_with_core(cx);
+    cx.dispatch_action(NewTab);
+    wait_until(cx, &window, "a first pane", |w, _| {
+        w.selected_view().is_some()
+    });
+    let stopped = iso.hc(&["server", "stop"]);
+    assert!(stopped.status.success(), "{stopped:?}");
+    wait_until(cx, &window, "the notice shows", |w, _| w.notice().is_some());
+    // The retry waits on the app's clock: move it on while the core starts again.
+    let start = Instant::now();
+    while window.read_with(cx, |w, _| w.notice().is_some()) {
+        assert!(
+            start.elapsed() < Duration::from_secs(20),
+            "timed out: connected again"
+        );
+        cx.executor().advance_clock(Duration::from_millis(500));
+        cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let tabs = window.read_with(cx, |w, _| w.workspace().tabs.len());
+    cx.dispatch_action(NewTab);
+    wait_until(cx, &window, "a new tab with a view", |w, _| {
+        w.workspace().tabs.len() == tabs + 1 && w.selected_view().is_some()
+    });
+    let address = window.read_with(cx, |w, _| {
+        w.workspace().focused_address().unwrap().to_owned()
+    });
+    assert!(
+        iso.hc(&["send", &address, "echo back-$((20 + 1))"])
+            .status
+            .success()
+    );
+    wait_until(cx, &window, "the new shell answers", |w, cx| {
+        screen(w, cx, &address).contains("back-21")
+    });
+}
+
+/// The waits between attempts to start the core again: 0.5 s, doubling, capped at 5 s.
+#[test]
+fn reconnect_waits_grow_to_five_seconds() {
+    use sh1ft::window::retry_delay;
+    let ms = |n| retry_delay(n).as_millis();
+    assert_eq!(
+        [ms(0), ms(1), ms(2), ms(3), ms(4)],
+        [500, 1000, 2000, 4000, 5000]
+    );
+    assert_eq!(ms(40), 5000);
+    assert_eq!(ms(u32::MAX), 5000);
 }

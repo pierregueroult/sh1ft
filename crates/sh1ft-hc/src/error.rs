@@ -14,6 +14,9 @@ pub enum HcError {
     },
     #[error("herdr-core connection closed")]
     Closed,
+    /// Seconds waited, as shown.
+    #[error("the core did not answer in {0} s")]
+    Timeout(String),
 }
 
 impl HcError {

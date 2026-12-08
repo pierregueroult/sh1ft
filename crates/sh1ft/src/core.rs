@@ -129,6 +129,15 @@ pub fn login_env(shell: &Path) -> HashMap<String, String> {
     }
 }
 
+/// The environment the core starts with: the login one without `HC_*` and `HERDR_*`, which
+/// belong to another core or to a herdr the user runs (a shell started inside herdr has them).
+pub fn core_env(env: &HashMap<String, String>) -> HashMap<String, String> {
+    env.iter()
+        .filter(|(key, _)| !(key.starts_with("HC_") || key.starts_with("HERDR_")))
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect()
+}
+
 /// The bundled core: `SH1FT_HC_BIN`, else the helper app beside the executable.
 pub fn hc_binary() -> Result<PathBuf> {
     if let Some(bin) = std::env::var_os("SH1FT_HC_BIN") {
@@ -149,7 +158,10 @@ pub(crate) fn version_from(output: &str) -> Result<String> {
 
 fn bundled_version(bin: &Path, env: &HashMap<String, String>) -> Result<String> {
     let out = run_with_timeout(
-        Command::new(bin).arg("--version").env_clear().envs(env),
+        Command::new(bin)
+            .arg("--version")
+            .env_clear()
+            .envs(core_env(env)),
         VERSION_TIMEOUT,
     )
     .with_context(|| format!("{} --version", bin.display()))?;
@@ -182,7 +194,7 @@ fn start(bin: &Path, paths: &CorePaths, env: &HashMap<String, String>) -> Result
     let out = Command::new(bin)
         .args(["server", "start"])
         .env_clear()
-        .envs(env)
+        .envs(core_env(env))
         .env("HC_SESSION", &paths.session)
         .env("HC_SOCKET", &paths.socket)
         .stdin(Stdio::null())

@@ -7,6 +7,7 @@ use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use futures::channel::{mpsc, oneshot};
 use serde::Serialize;
@@ -53,21 +54,58 @@ struct Routes {
     on_close: Vec<oneshot::Sender<()>>,
 }
 
+/// How long the core has to answer the hello and a restart.
+pub const CORE_TIMEOUT: Duration = Duration::from_secs(10);
+
+fn timeout(after: Duration) -> HcError {
+    HcError::Timeout(format!("{}", after.as_secs_f32()))
+}
+
+fn timed_out(e: &std::io::Error) -> bool {
+    matches!(
+        e.kind(),
+        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+    )
+}
+
 impl Client {
-    /// Connects, says hello in framed mode and starts the reader thread.
+    /// Connects, says hello in framed mode and starts the reader thread; gives up after
+    /// [`CORE_TIMEOUT`] without an answer.
     pub fn connect(socket: &Path) -> Result<Client, HcError> {
-        Client::from_stream(UnixStream::connect(socket)?)
+        Client::connect_timeout(socket, CORE_TIMEOUT)
     }
 
+    /// [`Client::connect`], waiting at most `after` for the hello's answer.
+    pub fn connect_timeout(socket: &Path, after: Duration) -> Result<Client, HcError> {
+        Client::from_stream_within(UnixStream::connect(socket)?, Some(after))
+    }
+
+    #[cfg(test)]
     pub(crate) fn from_stream(stream: UnixStream) -> Result<Client, HcError> {
+        Client::from_stream_within(stream, None)
+    }
+
+    fn from_stream_within(stream: UnixStream, after: Option<Duration>) -> Result<Client, HcError> {
+        if after.is_some() {
+            stream.set_read_timeout(after)?;
+        }
         let mut reader = BufReader::new(stream.try_clone()?);
         let mut writer = stream;
         let hello =
             json!({"jsonrpc": "2.0", "id": 0, "method": "hello", "params": {"framed": true}});
         writer.write_all(format!("{hello}\n").as_bytes())?;
         let mut line = String::new();
-        if reader.read_line(&mut line)? == 0 {
+        let read = reader.read_line(&mut line).map_err(|e| match after {
+            Some(after) if timed_out(&e) => timeout(after),
+            _ => HcError::Io(e),
+        })?;
+        if read == 0 {
             return Err(HcError::Closed);
+        }
+        // The reader thread then waits as long as the connection lives. macOS refuses the
+        // option on a socket whose peer already left: the reader then sees the end at once.
+        if after.is_some() {
+            let _ = writer.set_read_timeout(None);
         }
         let reply: Value =
             serde_json::from_str(&line).map_err(|e| HcError::Protocol(format!("hello: {e}")))?;
@@ -134,8 +172,34 @@ impl Client {
     /// Asks the core to hand its programs to the next core and exit; await [`Client::closed`]
     /// for the exit.
     pub async fn server_restart(&self) -> Result<(), HcError> {
-        let _: Value = self.call("server.restart", json!({})).await?;
+        self.server_restart_within(CORE_TIMEOUT).await
+    }
+
+    /// [`Client::server_restart`], giving up when the core has not answered after `after`.
+    pub async fn server_restart_within(&self, after: Duration) -> Result<(), HcError> {
+        let _: Value = self.call_within("server.restart", json!({}), after).await?;
         Ok(())
+    }
+
+    /// [`Client::call`], failing with [`HcError::Timeout`] when no answer came after `after`.
+    pub async fn call_within<P: Serialize, R: DeserializeOwned>(
+        &self,
+        method: &str,
+        params: P,
+        after: Duration,
+    ) -> Result<R, HcError> {
+        let (tx, rx) = oneshot::channel::<()>();
+        std::thread::Builder::new()
+            .name("herdr-core timeout".into())
+            .spawn(move || {
+                std::thread::sleep(after);
+                let _ = tx.send(());
+            })?;
+        let call = std::pin::pin!(self.call(method, params));
+        match futures::future::select(call, rx).await {
+            futures::future::Either::Left((result, _)) => result,
+            futures::future::Either::Right(_) => Err(timeout(after)),
+        }
     }
 
     /// Resolves once the connection has ended (at once if it already has).

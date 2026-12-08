@@ -1,8 +1,8 @@
 //! The main window: the native tab list on the left, the selected terminal in the center.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use futures::StreamExt;
 use futures::channel::mpsc;
@@ -15,6 +15,7 @@ use sh1ft_hc::{AttachRequest, Client, RunRequest, Stream, StreamEvent, Subscribe
 use sh1ft_term::{TermInput, TermIo, TerminalEvent, TerminalView, ViewOptions};
 
 use crate::appearance::ConfigState;
+use crate::core::{CorePaths, ensure_core};
 use crate::keymap::{Command, KeymapView, Prefix, PrefixOutcome};
 use crate::layout::{Dir, Direction, Rect};
 use crate::palette::{self, Entry, Palette as PaletteState, Shown};
@@ -25,6 +26,20 @@ use crate::workspace::{Effect, LABEL, Saved, ViewState, Workspace};
 
 /// Lines of scrollback kept by a view, and asked back from the core on attach.
 const SCROLLBACK: usize = 10_000;
+
+/// What the header says while the core is away.
+pub const RECONNECTING: &str = "Reconnecting to the terminal core…";
+
+/// The wait before each attempt to start the core again: doubling from the first, capped.
+const RETRY_FIRST: Duration = Duration::from_millis(500);
+const RETRY_MAX: Duration = Duration::from_secs(5);
+
+/// The wait before attempt `n` (from 0): 0.5 s, 1 s, 2 s, 4 s, then 5 s.
+pub fn retry_delay(n: u32) -> Duration {
+    RETRY_FIRST
+        .checked_mul(1u32.checked_shl(n).unwrap_or(u32::MAX))
+        .map_or(RETRY_MAX, |d| d.min(RETRY_MAX))
+}
 
 pub use crate::appearance::ReloadConfig;
 
@@ -81,6 +96,16 @@ pub struct WindowSettings {
     pub ui_path: Option<PathBuf>,
     /// Open a shell when the core's first snapshot holds no terminal (the app's first launch).
     pub first_shell: bool,
+    /// How to start the core again when it goes away; None leaves the window disconnected.
+    pub core: Option<CoreLaunch>,
+}
+
+/// What `ensure_core` needs to start the core.
+#[derive(Debug, Clone)]
+pub struct CoreLaunch {
+    pub bin: PathBuf,
+    pub paths: CorePaths,
+    pub env: HashMap<String, String>,
 }
 
 pub struct WorkspaceWindow {
@@ -88,8 +113,18 @@ pub struct WorkspaceWindow {
     workspace: Workspace,
     settings: WindowSettings,
     views: HashMap<String, Entity<TerminalView>>,
-    /// A terminal this window asked for: selected as soon as its tab appears.
-    pending: Option<String>,
+    /// Terminals this window asked for: each selected as soon as its tab appears.
+    pending: HashSet<String>,
+    /// New tabs asked for so far, and the latest of them whose reply was adopted: replies can
+    /// come back out of order, and an older one must not take the selection from a newer one.
+    asked: u64,
+    adopted: u64,
+    /// The pane the keyboard focus was last given to: focus moves only when this changes.
+    last_focused: Option<String>,
+    /// Counts the connections to the core: work started on an older one is dropped.
+    generation: u64,
+    /// Starting the core again after it went away, while it runs.
+    reconnecting: Option<gpui::Task<()>>,
     focus: FocusHandle,
     /// Each view's `Closed` watch, dropped with the view.
     watches: HashMap<String, Subscription>,
@@ -141,19 +176,7 @@ impl WorkspaceWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> WorkspaceWindow {
-        let events = client.clone();
-        cx.spawn_in(window, async move |this, cx| {
-            let Ok(mut stream) = events.subscribe(SubscribeFilter::default()).await else {
-                return;
-            };
-            while let Some(event) = stream.events.next().await {
-                let alive = this.update_in(cx, |w, window, cx| w.on_event(&event, window, cx));
-                if alive.is_err() {
-                    break;
-                }
-            }
-        })
-        .detach();
+        subscribe(&client, 0, window, cx);
         // A reload can switch the keyboard mode, the prefix or the mouse options.
         cx.observe_global::<ConfigState>(|w, cx| {
             let config = cx.global::<ConfigState>().config.clone();
@@ -186,7 +209,12 @@ impl WorkspaceWindow {
             workspace,
             settings,
             views: HashMap::new(),
-            pending: None,
+            pending: HashSet::new(),
+            asked: 0,
+            adopted: 0,
+            last_focused: None,
+            generation: 0,
+            reconnecting: None,
             focus,
             watches: HashMap::new(),
             snapshot_seen: false,
@@ -229,6 +257,67 @@ impl WorkspaceWindow {
             }));
         }
         Some(self.pulse_step)
+    }
+
+    /// What the header says while the core is away.
+    pub fn notice(&self) -> Option<&'static str> {
+        self.reconnecting.is_some().then_some(RECONNECTING)
+    }
+
+    /// The core went away: starts it again in the background, retrying with a growing wait,
+    /// then picks the workspace back up on the new connection.
+    fn core_lost(&mut self, generation: u64, window: &mut Window, cx: &mut Context<Self>) {
+        if generation != self.generation || self.reconnecting.is_some() {
+            return;
+        }
+        let Some(launch) = self.settings.core.clone() else {
+            return;
+        };
+        self.reconnecting = Some(cx.spawn_in(window, async move |this, cx| {
+            let mut attempt = 0;
+            let client = loop {
+                cx.background_executor().timer(retry_delay(attempt)).await;
+                attempt = attempt.saturating_add(1);
+                let launch = launch.clone();
+                let started = cx
+                    .background_spawn(async move {
+                        ensure_core(&launch.bin, &launch.paths, &launch.env).await
+                    })
+                    .await;
+                if let Ok(client) = started {
+                    break client;
+                }
+                if this.upgrade().is_none() {
+                    return;
+                }
+            };
+            let _ = this.update_in(cx, |w, window, cx| w.reconnected(client, window, cx));
+        }));
+        cx.notify();
+    }
+
+    /// Drops every view of the old connection and subscribes again: the new snapshot keeps the
+    /// terminals the core still has, and the selected tab's panes attach again.
+    fn reconnected(&mut self, client: Client, window: &mut Window, cx: &mut Context<Self>) {
+        self.generation = self.generation.wrapping_add(1);
+        self.client = client;
+        self.reconnecting = None;
+        self.views.clear();
+        self.watches.clear();
+        self.confirm = None;
+        self.last_focused = None;
+        let addresses: Vec<String> = self
+            .workspace
+            .panes
+            .iter()
+            .map(|p| p.address.clone())
+            .collect();
+        for address in &addresses {
+            self.workspace.set_view(address, ViewState::None);
+        }
+        subscribe(&self.client, self.generation, window, cx);
+        self.focus.focus(window);
+        cx.notify();
     }
 
     pub fn workspace(&self) -> &Workspace {
@@ -492,10 +581,17 @@ impl WorkspaceWindow {
 
     fn on_event(
         &mut self,
+        generation: u64,
         event: &sh1ft_hc::CoreEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if generation != self.generation {
+            return;
+        }
+        if *event == sh1ft_hc::CoreEvent::Closed {
+            return self.core_lost(generation, window, cx);
+        }
         let before = self.saved_state();
         for effect in self.workspace.apply(event) {
             match effect {
@@ -521,11 +617,15 @@ impl WorkspaceWindow {
                 self.run_shell(None, window, cx);
             }
         }
-        if let Some(pending) = self.pending.clone()
-            && self.workspace.pane(&pending).is_some()
-        {
-            self.pending = None;
-            self.workspace.focus(&pending);
+        let appeared: Vec<String> = self
+            .pending
+            .iter()
+            .filter(|a| self.workspace.pane(a).is_some())
+            .cloned()
+            .collect();
+        for address in appeared {
+            self.pending.remove(&address);
+            self.workspace.focus(&address);
         }
         self.after_change(before, window, cx);
     }
@@ -558,10 +658,12 @@ impl WorkspaceWindow {
             self.attach(&address, window, cx);
         }
         self.update_dims(cx);
-        // A removed view held the focus: give it back to the window so its keys still work.
-        match self.selected_view() {
-            Some(view) => view.read(cx).focus_handle().focus(window),
-            None => self.focus.focus(window),
+        // Only a change of pane moves the keyboard focus: a core event leaves it where it is. A
+        // removed view held the focus: the window takes it so its keys still work.
+        let focused = self.workspace.focused_address().map(str::to_owned);
+        if focused != self.last_focused {
+            self.refocus(window, cx);
+            self.last_focused = focused;
         }
         if self.saved_state() != before
             && let Some(path) = &self.settings.ui_path
@@ -598,11 +700,18 @@ impl WorkspaceWindow {
             history: SCROLLBACK as u32,
         };
         let address = address.to_owned();
+        let generation = self.generation;
         cx.spawn_in(window, async move |this, cx| {
             let stream = client.attach(request).await;
-            let _ = this.update_in(cx, |w, window, cx| match stream {
-                Ok(stream) => w.show(&address, stream, window, cx),
-                Err(_) => w.workspace.set_view(&address, ViewState::Detached),
+            let _ = this.update_in(cx, |w, window, cx| {
+                // A stream from a core that went away meanwhile: the reconnection attaches again.
+                if w.generation != generation {
+                    return;
+                }
+                match stream {
+                    Ok(stream) => w.show(&address, stream, window, cx),
+                    Err(_) => w.workspace.set_view(&address, ViewState::Detached),
+                }
             });
         })
         .detach();
@@ -643,9 +752,11 @@ impl WorkspaceWindow {
     /// Selects the terminal a `terminal.run` reply names, or waits for its `created` event.
     pub fn adopt(&mut self, address: &str, window: &mut Window, cx: &mut Context<Self>) {
         if self.workspace.pane(address).is_some() {
+            // Selected now: an older tab still on its way must not take it back.
+            self.pending.clear();
             self.select_address(address, window, cx);
         } else {
-            self.pending = Some(address.to_string());
+            self.pending.insert(address.to_string());
         }
     }
 
@@ -671,13 +782,20 @@ impl WorkspaceWindow {
             ..RunRequest::default()
         };
         let client = self.client.clone();
+        self.asked = self.asked.wrapping_add(1);
+        let ticket = self.asked;
         cx.spawn_in(window, async move |this, cx| {
             let Ok(info) = client.run(request).await else {
                 return;
             };
             let _ = this.update_in(cx, |w, window, cx| match split {
                 Some(dir) => w.select_with(window, cx, |ws| ws.split_focused(dir, &info.address)),
-                None => w.adopt(&info.address, window, cx),
+                None if ticket > w.adopted => {
+                    w.adopted = ticket;
+                    w.adopt(&info.address, window, cx);
+                }
+                // A newer tab already took the selection: this one opens behind it.
+                None => {}
             });
         })
         .detach();
@@ -790,6 +908,30 @@ impl WorkspaceWindow {
     }
 }
 
+/// Follows the core's events on `client`; the end of the stream means the core went away.
+fn subscribe(
+    client: &Client,
+    generation: u64,
+    window: &mut Window,
+    cx: &mut Context<WorkspaceWindow>,
+) {
+    let events = client.clone();
+    cx.spawn_in(window, async move |this, cx| {
+        if let Ok(mut stream) = events.subscribe(SubscribeFilter::default()).await {
+            while let Some(event) = stream.events.next().await {
+                let alive = this.update_in(cx, |w, window, cx| {
+                    w.on_event(generation, &event, window, cx)
+                });
+                if alive.is_err() {
+                    return;
+                }
+            }
+        }
+        let _ = this.update_in(cx, |w, window, cx| w.core_lost(generation, window, cx));
+    })
+    .detach();
+}
+
 /// The program's side of a view, over an attach stream: output forwarded, input written back.
 fn term_io(mut stream: Stream, cx: &mut Context<WorkspaceWindow>) -> TermIo {
     let (tx, rx) = mpsc::unbounded();
@@ -872,7 +1014,14 @@ impl Render for WorkspaceWindow {
                     .overflow_hidden()
                     .whitespace_nowrap()
                     .text_ellipsis()
-                    .child(title),
+                    .child(title)
+                    .children(self.notice().map(|notice| {
+                        div()
+                            .ml_auto()
+                            .pl(px(12.))
+                            .text_color(c.accent)
+                            .child(notice)
+                    })),
             )
             .child(body);
         let pulse = self.update_pulse(window.is_window_active(), cx);
