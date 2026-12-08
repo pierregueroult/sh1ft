@@ -7,12 +7,15 @@ use std::task::{Context as TaskContext, Poll};
 use futures::StreamExt;
 use futures::channel::mpsc::{self, TryRecvError};
 use gpui::{
-    App, ClipboardItem, Context, EventEmitter, FocusHandle, Focusable, KeyDownEvent, MouseButton,
-    MouseDownEvent, MouseMoveEvent, Pixels, Point, ScrollWheelEvent, Window, div, prelude::*, px,
+    App, ClipboardItem, Context, EventEmitter, FocusHandle, Focusable, KeyDownEvent, Keystroke,
+    MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Point, ScrollWheelEvent, Window, actions,
+    div, prelude::*, px,
 };
 
 use crate::element::{TerminalElement, metrics};
 use crate::{CursorInfo, KeyInput, RowCache, TerminalModel};
+
+actions!(terminal, [Copy, Paste]);
 
 /// One output batch at most this big is fed before the view yields and credit goes back: the
 /// core's initial credit window, so a flood never holds the UI thread for more than one window.
@@ -247,17 +250,19 @@ impl TerminalView {
     }
 
     fn key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
-        let keystroke = &event.keystroke;
-        let mods = keystroke.modifiers;
-        if mods.platform {
-            match keystroke.key.as_str() {
-                "c" => self.copy(cx),
-                "v" => self.paste(cx),
-                _ => return,
-            }
-            cx.stop_propagation();
+        // cmd keys are the keymap's.
+        if event.keystroke.modifiers.platform {
             return;
         }
+        if self.send_keystroke(&event.keystroke, cx) {
+            cx.stop_propagation();
+        }
+    }
+
+    /// Encodes a key for the program as the terminal's keyboard mode wants it (legacy or kitty);
+    /// false when it has no encoding.
+    pub fn send_keystroke(&mut self, keystroke: &Keystroke, cx: &mut Context<Self>) -> bool {
+        let mods = keystroke.modifiers;
         let input = KeyInput {
             key: keystroke.key.clone(),
             key_char: keystroke.key_char.clone(),
@@ -266,9 +271,19 @@ impl TerminalView {
             shift: mods.shift,
             cmd: false,
         };
-        if let Some(bytes) = self.model.encode_key(&input) {
-            self.type_bytes(bytes, cx);
-            cx.stop_propagation();
+        match self.model.encode_key(&input) {
+            Some(bytes) => {
+                self.type_bytes(bytes, cx);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Writes text to the program as typed, unbracketed.
+    pub fn send_text(&mut self, text: &str, cx: &mut Context<Self>) {
+        if !text.is_empty() {
+            self.type_bytes(text.as_bytes().to_vec(), cx);
         }
     }
 
@@ -432,6 +447,8 @@ impl Render for TerminalView {
             .track_focus(&self.focus)
             .key_context("Terminal")
             .on_key_down(cx.listener(Self::key_down))
+            .on_action(cx.listener(|view, _: &Copy, _, cx| view.copy(cx)))
+            .on_action(cx.listener(|view, _: &Paste, _, cx| view.paste(cx)))
             .on_scroll_wheel(cx.listener(Self::scroll))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
             .on_mouse_move(cx.listener(Self::mouse_move))

@@ -12,7 +12,7 @@ pub use element::{TerminalElement, cell_size, grid_for, grid_in};
 pub use keys::KeyInput;
 pub use model::TerminalModel;
 pub use rows::{CellRun, CursorInfo, CursorShape, Rgb, RowCache, RowLine, RowUpdate};
-pub use view::{BATCH_BUDGET, TermInput, TermIo, TerminalEvent, TerminalView};
+pub use view::{BATCH_BUDGET, Copy, Paste, TermInput, TermIo, TerminalEvent, TerminalView};
 
 #[cfg(test)]
 mod tests;

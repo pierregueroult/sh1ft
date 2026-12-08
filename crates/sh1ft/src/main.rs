@@ -1,20 +1,14 @@
 use gpui::{
-    App, Application, Bounds, KeyBinding, TitlebarOptions, WindowBounds, WindowOptions, actions,
-    point, prelude::*, px, size,
+    App, Application, Bounds, TitlebarOptions, WindowBounds, WindowOptions, point, prelude::*, px,
+    size,
 };
 use sh1ft::app::Root;
 use sh1ft::appearance::ConfigState;
 
-actions!(sh1ft, [Quit]);
-
 fn main() {
     Application::new().run(|cx: &mut App| {
         sh1ft::window::bind_keys(cx);
-        cx.bind_keys([
-            KeyBinding::new("cmd-q", Quit, None),
-            KeyBinding::new("cmd-shift-,", sh1ft::appearance::ReloadConfig, None),
-        ]);
-        cx.on_action(|_: &Quit, cx| cx.quit());
+        cx.on_action(|_: &sh1ft::window::Quit, cx| cx.quit());
         sh1ft::settings::init(cx);
         sh1ft::appearance::init(cx);
         load_config(cx);

@@ -3,7 +3,7 @@
 use gpui::{Context, Div, MouseButton, Stateful, div, prelude::*, px};
 
 use crate::layout::{Dir, Rect};
-use crate::theme::Chrome;
+use crate::theme::{self, Chrome};
 use crate::window::WorkspaceWindow;
 use crate::workspace::Tab;
 
@@ -41,8 +41,17 @@ pub(crate) fn body(
     } else {
         tab.layout.rects(area)
     };
+    let chip = w.prefix_chip();
     let panes = rects.into_iter().map(|(address, r)| {
         let content = div().size_full().children(w.view(&address).cloned());
+        // While the prefix waits, the focused pane says so in its corner.
+        let chip = chip.clone().filter(|_| address == tab.focused).map(|text| {
+            div()
+                .absolute()
+                .top(px(6.))
+                .right(px(8.))
+                .child(theme::chip(text, c.accent))
+        });
         div()
             .absolute()
             .left(px(r.x))
@@ -57,6 +66,7 @@ pub(crate) fn body(
                 }
             }))
             .child(content)
+            .children(chip)
     });
     let dividers = if tab.zoomed {
         Vec::new()

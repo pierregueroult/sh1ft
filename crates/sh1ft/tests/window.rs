@@ -426,3 +426,101 @@ fn exit_in_a_pane_removes_it(cx: &mut TestAppContext) {
         leaves(w) == [first.clone()] && !w.has_view(&second)
     });
 }
+
+fn prefix_config() -> sh1ft_config::Config {
+    sh1ft_config::Config {
+        keymap: sh1ft_config::KeymapMode::Prefix,
+        ..sh1ft_config::Config::default()
+    }
+}
+
+/// One pane running `cat -v` with `setup` printed first; returns its address.
+fn cat_pane(
+    iso: &Isolated,
+    cx: &mut VisualTestContext,
+    window: &Entity<WorkspaceWindow>,
+    setup: &str,
+) -> String {
+    cx.dispatch_action(NewTab);
+    wait_until(cx, window, "a first pane", |w, _| {
+        w.selected_view().is_some()
+    });
+    let address = window.read_with(cx, |w, _| {
+        w.workspace().focused_address().unwrap().to_owned()
+    });
+    let run = format!("{setup}exec cat -v");
+    assert!(iso.hc(&["send", &address, &run]).status.success());
+    wait_until(cx, window, "cat in the foreground", |w, _| {
+        w.workspace()
+            .pane(&address)
+            .is_some_and(|p| p.program.as_deref() == Some("cat"))
+    });
+    address
+}
+
+#[gpui::test]
+fn prefix_split_in_a_real_window(cx: &mut TestAppContext) {
+    let (_iso, window, cx) = open(cx);
+    window.update(cx, |w, _| w.set_keymap(&prefix_config()));
+    cx.dispatch_action(NewTab);
+    wait_until(cx, &window, "a first pane", |w, _| {
+        w.selected_view().is_some()
+    });
+    cx.simulate_keystrokes("ctrl-a");
+    assert!(window.read_with(cx, |w, _| w.prefix_pending()));
+    cx.simulate_keystrokes("-");
+    wait_until(cx, &window, "two panes", |w, _| leaves(w).len() == 2);
+    assert!(!window.read_with(cx, |w, _| w.prefix_pending()));
+}
+
+/// Review Focus 3: the prefix twice reaches a program in kitty keyboard mode in its own form.
+#[gpui::test]
+fn prefix_twice_reaches_the_program_under_kitty_keys(cx: &mut TestAppContext) {
+    let (iso, window, cx) = open(cx);
+    window.update(cx, |w, _| w.set_keymap(&prefix_config()));
+    let address = cat_pane(&iso, cx, &window, "printf '\\033[>1u'; ");
+    cx.simulate_keystrokes("ctrl-a ctrl-a");
+    wait_until(cx, &window, "the kitty form of ctrl+a", |w, cx| {
+        screen(w, cx, &address).contains("^[[97;5u")
+    });
+}
+
+/// The owner's `keybind = shift+enter=text:\\\n\r`.
+#[gpui::test]
+fn shift_enter_text_binding_sends_its_text(cx: &mut TestAppContext) {
+    let (iso, window, cx) = open(cx);
+    let mut config = sh1ft_config::Config::default();
+    config.keybinds.push((
+        sh1ft_config::Trigger::parse("shift+enter").unwrap(),
+        sh1ft_config::BindAction::parse("text:\\\\\\n\\r", false).unwrap(),
+    ));
+    cx.update(|_, cx| sh1ft::keymap::install(cx, &config));
+    let address = cat_pane(&iso, cx, &window, "");
+    cx.simulate_keystrokes("shift-enter");
+    wait_until(
+        cx,
+        &window,
+        "a backslash echoed then printed by cat",
+        |w, cx| {
+            let text = screen(w, cx, &address);
+            text.lines().filter(|l| l.trim_end() == "\\").count() >= 2
+        },
+    );
+}
+
+/// A printable prefix (tmux users often pick a backtick) pressed twice types it, in the legacy
+/// keyboard mode too.
+#[gpui::test]
+fn printable_prefix_twice_types_it(cx: &mut TestAppContext) {
+    let (iso, window, cx) = open(cx);
+    let config = sh1ft_config::Config {
+        prefix: sh1ft_config::Trigger::parse("`").unwrap(),
+        ..prefix_config()
+    };
+    window.update(cx, |w, _| w.set_keymap(&config));
+    let address = cat_pane(&iso, cx, &window, "");
+    cx.simulate_keystrokes("`->` `->`");
+    wait_until(cx, &window, "the backtick reaches the program", |w, cx| {
+        screen(w, cx, &address).lines().any(|l| l.contains('`'))
+    });
+}

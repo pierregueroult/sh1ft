@@ -1,0 +1,659 @@
+//! The two keyboard modes: the default one, cmd bindings through GPUI's keymap, and the prefix
+//! one (tmux-style), a small state machine on top of it run by the window.
+
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+
+use gpui::{Action, App, DummyKeyboardMapper, KeyBinding, Keystroke};
+use sh1ft_config::{BindAction, Config, KeymapMode, Trigger};
+use sh1ft_term::{Copy, Paste};
+
+use crate::window::{
+    ClosePane, CloseTab, CopyMode, FocusDown, FocusLeft, FocusRight, FocusUp, GotoTab, NewTab,
+    NextTab, OpenConfig, OpenSettings, Palette, PrevTab, Quit, ReloadConfig, ResizeDown,
+    ResizeLeft, ResizeRight, ResizeUp, Search, SendText, SplitDown, SplitRight, Zoom,
+};
+
+/// What a key does.
+pub enum Command {
+    Action(Box<dyn Action>),
+    /// Bytes for the focused pane's program.
+    Text(String),
+}
+
+impl Clone for Command {
+    fn clone(&self) -> Command {
+        match self {
+            Command::Action(action) => Command::Action(action.boxed_clone()),
+            Command::Text(text) => Command::Text(text.clone()),
+        }
+    }
+}
+
+impl PartialEq for Command {
+    fn eq(&self, other: &Command) -> bool {
+        match (self, other) {
+            (Command::Action(a), Command::Action(b)) => a.partial_eq(&**b),
+            (Command::Text(a), Command::Text(b)) => a == b,
+            _ => false,
+        }
+    }
+}
+
+impl std::fmt::Debug for Command {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Command::Action(action) => write!(f, "Action({})", action.name()),
+            Command::Text(text) => write!(f, "Text({text:?})"),
+        }
+    }
+}
+
+impl Command {
+    /// As a GPUI action: text goes through `SendText`.
+    fn into_action(self) -> Box<dyn Action> {
+        match self {
+            Command::Action(action) => action,
+            Command::Text(text) => Box::new(SendText(text)),
+        }
+    }
+}
+
+fn action(name: &str, arg: Option<u32>) -> Option<Box<dyn Action>> {
+    Some(match name {
+        "new_tab" => Box::new(NewTab),
+        "close_pane" => Box::new(ClosePane),
+        "close_tab" => Box::new(CloseTab),
+        "split_right" => Box::new(SplitRight),
+        "split_down" => Box::new(SplitDown),
+        "focus_left" => Box::new(FocusLeft),
+        "focus_down" => Box::new(FocusDown),
+        "focus_up" => Box::new(FocusUp),
+        "focus_right" => Box::new(FocusRight),
+        "resize_left" => Box::new(ResizeLeft),
+        "resize_down" => Box::new(ResizeDown),
+        "resize_up" => Box::new(ResizeUp),
+        "resize_right" => Box::new(ResizeRight),
+        "zoom" => Box::new(Zoom),
+        "next_tab" => Box::new(NextTab),
+        "prev_tab" => Box::new(PrevTab),
+        "goto_tab" => Box::new(GotoTab(arg?.checked_sub(1)? as usize)),
+        "copy_mode" => Box::new(CopyMode),
+        "search" => Box::new(Search),
+        "palette" => Box::new(Palette),
+        "copy" => Box::new(Copy),
+        "paste" => Box::new(Paste),
+        "reload_config" => Box::new(ReloadConfig),
+        "open_config" => Box::new(OpenConfig),
+        "settings" => Box::new(OpenSettings),
+        "quit" => Box::new(Quit),
+        _ => return None,
+    })
+}
+
+/// The command a binding runs; None for `unbind` and the Ghostty actions sh1ft does not do.
+pub fn command(bind: &BindAction) -> Option<Command> {
+    match bind {
+        BindAction::Action(name, arg) => action(name, *arg).map(Command::Action),
+        BindAction::Text(text) => Some(Command::Text(text.clone())),
+        BindAction::Unbind | BindAction::Ignored(_) => None,
+    }
+}
+
+fn named(name: &str) -> Command {
+    command(&BindAction::Action(name.into(), None)).expect("a known action")
+}
+
+fn goto(n: u32) -> Command {
+    command(&BindAction::Action("goto_tab".into(), Some(n))).expect("tabs 1 to 10")
+}
+
+/// The default mode's bindings, as GPUI keystrokes (Ghostty's macOS defaults).
+pub fn default_bindings() -> Vec<(&'static str, Command)> {
+    const NAMED: [(&str, &str); 26] = [
+        ("cmd-t", "new_tab"),
+        ("cmd-w", "close_pane"),
+        ("cmd-shift-w", "close_tab"),
+        ("cmd-d", "split_right"),
+        ("cmd-shift-d", "split_down"),
+        ("cmd-alt-left", "focus_left"),
+        ("cmd-alt-down", "focus_down"),
+        ("cmd-alt-up", "focus_up"),
+        ("cmd-alt-right", "focus_right"),
+        ("cmd-ctrl-left", "resize_left"),
+        ("cmd-ctrl-down", "resize_down"),
+        ("cmd-ctrl-up", "resize_up"),
+        ("cmd-ctrl-right", "resize_right"),
+        ("cmd-shift-enter", "zoom"),
+        ("cmd-shift-]", "next_tab"),
+        ("cmd-shift-[", "prev_tab"),
+        ("ctrl-tab", "next_tab"),
+        ("ctrl-shift-tab", "prev_tab"),
+        ("cmd-f", "search"),
+        ("cmd-shift-c", "copy_mode"),
+        ("cmd-shift-p", "palette"),
+        ("cmd-c", "copy"),
+        ("cmd-v", "paste"),
+        ("cmd-,", "settings"),
+        ("cmd-shift-,", "reload_config"),
+        ("cmd-q", "quit"),
+    ];
+    const TABS: [&str; 9] = [
+        "cmd-1", "cmd-2", "cmd-3", "cmd-4", "cmd-5", "cmd-6", "cmd-7", "cmd-8", "cmd-9",
+    ];
+    NAMED
+        .iter()
+        .map(|(key, name)| (*key, named(name)))
+        .chain(TABS.iter().zip(1..).map(|(key, n)| (*key, goto(n))))
+        .collect()
+}
+
+/// The prefix mode's keys after the prefix: (key, command, repeatable).
+pub fn prefix_defaults() -> Vec<(&'static str, Command, bool)> {
+    const NAMED: [(&str, &str); 18] = [
+        ("c", "new_tab"),
+        ("x", "close_pane"),
+        ("-", "split_right"),
+        ("_", "split_down"),
+        ("h", "focus_left"),
+        ("j", "focus_down"),
+        ("k", "focus_up"),
+        ("l", "focus_right"),
+        ("H", "resize_left"),
+        ("J", "resize_down"),
+        ("K", "resize_up"),
+        ("L", "resize_right"),
+        ("z", "zoom"),
+        ("n", "next_tab"),
+        ("p", "prev_tab"),
+        ("[", "copy_mode"),
+        ("/", "search"),
+        (":", "palette"),
+    ];
+    const DIGITS: [&str; 10] = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "0"];
+    // The same row on a French AZERTY keyboard, unshifted.
+    const AZERTY: [&str; 10] = ["&", "é", "\"", "'", "(", "§", "è", "!", "ç", "à"];
+    NAMED
+        .iter()
+        .map(|(key, name)| (*key, named(name), repeatable(name)))
+        .chain(std::iter::once(("r", named("reload_config"), false)))
+        .chain(
+            DIGITS
+                .iter()
+                .zip(1..)
+                .map(|(key, n)| (*key, goto(n), false)),
+        )
+        .chain(
+            AZERTY
+                .iter()
+                .zip(1..)
+                .map(|(key, n)| (*key, goto(n), false)),
+        )
+        .collect()
+}
+
+/// Resizing is the one thing pressed several times in a row.
+fn repeatable(name: &str) -> bool {
+    name.starts_with("resize_")
+}
+
+/// The default bindings with the user's `keybind`s over them: `unbind` removes the default, an
+/// action or a text replaces it.
+pub fn bindings_for(config: &Config) -> Vec<(String, Command)> {
+    let mut bindings: Vec<(String, Command)> = default_bindings()
+        .into_iter()
+        .map(|(key, command)| (key.to_owned(), command))
+        .collect();
+    for (trigger, bind) in &config.keybinds {
+        if matches!(bind, BindAction::Ignored(_)) {
+            continue;
+        }
+        let keystroke = trigger.to_gpui();
+        let Ok(parsed) = Keystroke::parse(&keystroke) else {
+            continue;
+        };
+        bindings.retain(|(key, _)| Keystroke::parse(key).ok().as_ref() != Some(&parsed));
+        if let Some(command) = command(bind) {
+            bindings.push((keystroke, command));
+        }
+    }
+    bindings
+}
+
+/// Binds the keys for `config`, replacing every earlier binding: run again on each reload.
+pub fn install(cx: &mut App, config: &Config) {
+    cx.clear_key_bindings();
+    let bindings: Vec<KeyBinding> = bindings_for(config)
+        .into_iter()
+        .filter_map(|(key, command)| {
+            let action = command.into_action();
+            KeyBinding::load(&key, action, None, false, None, &DummyKeyboardMapper).ok()
+        })
+        .collect();
+    cx.bind_keys(bindings);
+}
+
+/// Where the prefix machine is.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PrefixState {
+    Idle,
+    /// The prefix was pressed: the next key is a command.
+    Pending,
+    /// A repeatable command ran: its key runs again without the prefix until then.
+    Repeat {
+        key_until: Instant,
+        last: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum PrefixOutcome {
+    /// Not the machine's: the key goes on as usual.
+    PassThrough,
+    Consumed,
+    Run(Command),
+    /// The prefix pressed twice: the program gets the prefix key itself.
+    SendPrefix,
+}
+
+pub struct Prefix {
+    trigger: Trigger,
+    binds: HashMap<String, (Command, bool)>,
+    state: PrefixState,
+    repeat: Duration,
+}
+
+impl Prefix {
+    /// None in the default mode.
+    pub fn for_config(config: &Config) -> Option<Prefix> {
+        (config.keymap == KeymapMode::Prefix).then(|| Prefix::from_config(config))
+    }
+
+    pub fn from_config(config: &Config) -> Prefix {
+        let mut binds = HashMap::new();
+        if !config.clear_prefix_defaults {
+            for (key, command, repeat) in prefix_defaults() {
+                binds.insert(key.to_owned(), (command, repeat));
+            }
+        }
+        for (trigger, bind) in &config.prefix_binds {
+            let key = trigger_key(trigger);
+            match command(bind) {
+                Some(command) => {
+                    let repeat = matches!(bind, BindAction::Action(name, _) if repeatable(name));
+                    binds.insert(key, (command, repeat));
+                }
+                None => {
+                    binds.remove(&key);
+                }
+            }
+        }
+        Prefix {
+            trigger: config.prefix.clone(),
+            binds,
+            state: PrefixState::Idle,
+            repeat: Duration::from_millis(config.prefix_repeat_ms),
+        }
+    }
+
+    pub fn trigger(&self) -> &Trigger {
+        &self.trigger
+    }
+
+    pub fn is_pending(&self) -> bool {
+        self.state == PrefixState::Pending
+    }
+
+    pub fn on_key(&mut self, key: &Keystroke, now: Instant) -> PrefixOutcome {
+        match std::mem::replace(&mut self.state, PrefixState::Idle) {
+            PrefixState::Idle => self.idle(key),
+            PrefixState::Pending => {
+                if self.is_prefix(key) {
+                    return PrefixOutcome::SendPrefix;
+                }
+                if key.key == "escape" {
+                    return PrefixOutcome::Consumed;
+                }
+                let name = key_name(key);
+                match self.binds.get(&name) {
+                    Some((command, repeat)) => {
+                        if *repeat {
+                            self.state = PrefixState::Repeat {
+                                key_until: now + self.repeat,
+                                last: name,
+                            };
+                        }
+                        PrefixOutcome::Run(command.clone())
+                    }
+                    // An unbound key cancels and is dropped (tmux).
+                    None => PrefixOutcome::Consumed,
+                }
+            }
+            PrefixState::Repeat { key_until, .. } => {
+                let name = key_name(key);
+                match self.binds.get(&name) {
+                    Some((command, true)) if now < key_until => {
+                        let command = command.clone();
+                        self.state = PrefixState::Repeat {
+                            key_until: now + self.repeat,
+                            last: name,
+                        };
+                        PrefixOutcome::Run(command)
+                    }
+                    _ => self.idle(key),
+                }
+            }
+        }
+    }
+
+    fn idle(&mut self, key: &Keystroke) -> PrefixOutcome {
+        if self.is_prefix(key) {
+            self.state = PrefixState::Pending;
+            PrefixOutcome::Consumed
+        } else {
+            PrefixOutcome::PassThrough
+        }
+    }
+
+    fn is_prefix(&self, key: &Keystroke) -> bool {
+        Keystroke::parse(&self.trigger.to_gpui())
+            .is_ok_and(|t| t.modifiers == key.modifiers && t.key == key.key)
+    }
+}
+
+/// A printable key without ctrl, alt or cmd is the character it types (so AZERTY's `é` and a
+/// shifted `H` match without knowing the layout); anything else is its GPUI keystroke text.
+fn key_name(key: &Keystroke) -> String {
+    let m = key.modifiers;
+    if !(m.control || m.alt || m.platform)
+        && let Some(ch) = key.key_char.as_deref().filter(|c| printable(c))
+    {
+        return ch.to_owned();
+    }
+    // No character reported (synthetic keys): a single key with shift is its uppercase.
+    if !(m.control || m.alt || m.platform) && key.key.chars().count() == 1 {
+        return if m.shift {
+            key.key.to_uppercase()
+        } else {
+            key.key.clone()
+        };
+    }
+    let trigger = Trigger {
+        key: key.key.clone(),
+        ctrl: m.control,
+        alt: m.alt,
+        shift: m.shift,
+        cmd: m.platform,
+    };
+    trigger.to_gpui()
+}
+
+fn printable(text: &str) -> bool {
+    !text.is_empty() && !text.chars().any(char::is_control) && text != " "
+}
+
+/// A prefix-bind trigger as `key_name` spells the key.
+fn trigger_key(trigger: &Trigger) -> String {
+    if !(trigger.ctrl || trigger.alt || trigger.cmd || trigger.shift)
+        && trigger.key.chars().count() == 1
+    {
+        return trigger.key.clone();
+    }
+    trigger.to_gpui()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use gpui::Keystroke;
+    use sh1ft_config::{BindAction, Config, Trigger};
+
+    use super::*;
+    use crate::window::{GotoTab, NewTab, ResizeLeft, SplitRight, Zoom};
+
+    fn key(text: &str) -> Keystroke {
+        Keystroke::parse(text).unwrap()
+    }
+
+    /// A printable key as AppKit reports it: the character it types.
+    fn typed(text: &str, ch: &str) -> Keystroke {
+        let mut k = key(text);
+        k.key_char = Some(ch.into());
+        k
+    }
+
+    fn prefix() -> Prefix {
+        Prefix::from_config(&Config::default())
+    }
+
+    fn runs(outcome: PrefixOutcome, action: &dyn gpui::Action) -> bool {
+        matches!(outcome, PrefixOutcome::Run(Command::Action(a)) if a.partial_eq(action))
+    }
+
+    #[test]
+    fn prefix_then_key_runs_its_command() {
+        let mut p = prefix();
+        let now = Instant::now();
+        assert_eq!(p.on_key(&key("ctrl-a"), now), PrefixOutcome::Consumed);
+        assert!(p.is_pending());
+        assert!(runs(p.on_key(&typed("-", "-"), now), &SplitRight));
+        assert!(!p.is_pending());
+        assert_eq!(p.on_key(&typed("-", "-"), now), PrefixOutcome::PassThrough);
+    }
+
+    #[test]
+    fn prefix_twice_sends_the_prefix() {
+        let mut p = prefix();
+        let now = Instant::now();
+        p.on_key(&key("ctrl-a"), now);
+        assert_eq!(p.on_key(&key("ctrl-a"), now), PrefixOutcome::SendPrefix);
+        assert!(!p.is_pending());
+    }
+
+    #[test]
+    fn unknown_key_after_prefix_is_dropped() {
+        let mut p = prefix();
+        let now = Instant::now();
+        p.on_key(&key("ctrl-a"), now);
+        assert_eq!(p.on_key(&typed("q", "q"), now), PrefixOutcome::Consumed);
+        assert_eq!(p.on_key(&typed("q", "q"), now), PrefixOutcome::PassThrough);
+    }
+
+    #[test]
+    fn escape_cancels() {
+        let mut p = prefix();
+        let now = Instant::now();
+        p.on_key(&key("ctrl-a"), now);
+        assert_eq!(p.on_key(&key("escape"), now), PrefixOutcome::Consumed);
+        assert!(!p.is_pending());
+        assert_eq!(p.on_key(&key("escape"), now), PrefixOutcome::PassThrough);
+    }
+
+    #[test]
+    fn repeatable_key_works_again_inside_the_window_and_not_after() {
+        let mut p = prefix();
+        let now = Instant::now();
+        p.on_key(&key("ctrl-a"), now);
+        let big_h = typed("shift-h", "H");
+        assert!(runs(p.on_key(&big_h, now), &ResizeLeft));
+        let soon = now + Duration::from_millis(300);
+        assert!(
+            runs(p.on_key(&big_h, soon), &ResizeLeft),
+            "repeat, no prefix"
+        );
+        // Each repeat opens the window again from its own time.
+        let later = soon + Duration::from_millis(400);
+        assert!(runs(p.on_key(&big_h, later), &ResizeLeft));
+        let after = later + Duration::from_millis(600);
+        assert_eq!(p.on_key(&big_h, after), PrefixOutcome::PassThrough);
+        // Another key ends the window and passes through.
+        p.on_key(&key("ctrl-a"), after);
+        p.on_key(&big_h, after);
+        assert_eq!(
+            p.on_key(&typed("x", "x"), after),
+            PrefixOutcome::PassThrough
+        );
+        assert_eq!(p.on_key(&big_h, after), PrefixOutcome::PassThrough);
+        // A key that is not repeatable opens no window.
+        p.on_key(&key("ctrl-a"), after);
+        assert!(runs(p.on_key(&typed("z", "z"), after), &Zoom));
+        assert_eq!(
+            p.on_key(&typed("z", "z"), after),
+            PrefixOutcome::PassThrough
+        );
+    }
+
+    #[test]
+    fn azerty_digits_select_tabs() {
+        let mut p = prefix();
+        let now = Instant::now();
+        // AZERTY: the key in the `2` position types `é`.
+        p.on_key(&key("ctrl-a"), now);
+        assert!(runs(p.on_key(&typed("é", "é"), now), &GotoTab(1)));
+        p.on_key(&key("ctrl-a"), now);
+        assert!(runs(p.on_key(&typed("à", "à"), now), &GotoTab(9)));
+        p.on_key(&key("ctrl-a"), now);
+        assert!(runs(p.on_key(&typed("0", "0"), now), &GotoTab(9)));
+        p.on_key(&key("ctrl-a"), now);
+        assert!(runs(p.on_key(&typed("1", "1"), now), &GotoTab(0)));
+    }
+
+    #[test]
+    fn keys_without_prefix_pass_through() {
+        let mut p = prefix();
+        let now = Instant::now();
+        for k in [
+            typed("c", "c"),
+            key("ctrl-b"),
+            key("enter"),
+            typed("-", "-"),
+        ] {
+            assert_eq!(p.on_key(&k, now), PrefixOutcome::PassThrough);
+        }
+    }
+
+    #[test]
+    fn user_prefix_bind_overrides_and_clear_drops_defaults() {
+        let mut config = Config {
+            prefix: Trigger::parse("ctrl+b").unwrap(),
+            prefix_binds: vec![
+                (
+                    Trigger::parse("c").unwrap(),
+                    BindAction::Action("zoom".into(), None),
+                ),
+                (Trigger::parse("x").unwrap(), BindAction::Unbind),
+                (
+                    Trigger::parse("t").unwrap(),
+                    BindAction::Text("hello".into()),
+                ),
+            ],
+            ..Config::default()
+        };
+        let mut p = Prefix::from_config(&config);
+        let now = Instant::now();
+        assert_eq!(p.on_key(&key("ctrl-a"), now), PrefixOutcome::PassThrough);
+        p.on_key(&key("ctrl-b"), now);
+        assert!(runs(p.on_key(&typed("c", "c"), now), &Zoom));
+        p.on_key(&key("ctrl-b"), now);
+        assert_eq!(p.on_key(&typed("x", "x"), now), PrefixOutcome::Consumed);
+        p.on_key(&key("ctrl-b"), now);
+        assert_eq!(
+            p.on_key(&typed("t", "t"), now),
+            PrefixOutcome::Run(Command::Text("hello".into()))
+        );
+        p.on_key(&key("ctrl-b"), now);
+        assert!(
+            runs(p.on_key(&typed("-", "-"), now), &SplitRight),
+            "other defaults stay"
+        );
+
+        config.clear_prefix_defaults = true;
+        let mut p = Prefix::from_config(&config);
+        p.on_key(&key("ctrl-b"), now);
+        assert_eq!(p.on_key(&typed("-", "-"), now), PrefixOutcome::Consumed);
+        p.on_key(&key("ctrl-b"), now);
+        assert!(runs(p.on_key(&typed("c", "c"), now), &Zoom));
+    }
+
+    /// The spec's default shortcuts, each bound exactly once.
+    #[test]
+    fn default_bindings_cover_every_spec_shortcut() {
+        let spec = [
+            "cmd-t",
+            "cmd-w",
+            "cmd-shift-w",
+            "cmd-d",
+            "cmd-shift-d",
+            "cmd-alt-left",
+            "cmd-alt-down",
+            "cmd-alt-up",
+            "cmd-alt-right",
+            "cmd-ctrl-left",
+            "cmd-ctrl-down",
+            "cmd-ctrl-up",
+            "cmd-ctrl-right",
+            "cmd-shift-enter",
+            "cmd-shift-]",
+            "cmd-shift-[",
+            "ctrl-tab",
+            "ctrl-shift-tab",
+            "cmd-1",
+            "cmd-2",
+            "cmd-3",
+            "cmd-4",
+            "cmd-5",
+            "cmd-6",
+            "cmd-7",
+            "cmd-8",
+            "cmd-9",
+            "cmd-f",
+            "cmd-shift-c",
+            "cmd-shift-p",
+            "cmd-c",
+            "cmd-v",
+            "cmd-,",
+            "cmd-shift-,",
+            "cmd-q",
+        ];
+        let bound: Vec<Keystroke> = default_bindings().iter().map(|(k, _)| key(k)).collect();
+        for shortcut in spec {
+            let n = bound.iter().filter(|k| **k == key(shortcut)).count();
+            assert_eq!(n, 1, "{shortcut} bound {n} times");
+        }
+        assert_eq!(bound.len(), spec.len(), "no binding outside the spec");
+    }
+
+    #[test]
+    fn user_keybind_unbind_removes_a_default() {
+        let config = Config {
+            keybinds: vec![
+                (Trigger::parse("cmd+d").unwrap(), BindAction::Unbind),
+                (
+                    Trigger::parse("shift+enter").unwrap(),
+                    BindAction::Text("\\\n".into()),
+                ),
+                (
+                    Trigger::parse("cmd+t").unwrap(),
+                    BindAction::Ignored("new_window".into()),
+                ),
+            ],
+            ..Config::default()
+        };
+        let bindings = bindings_for(&config);
+        let has = |k: &str| bindings.iter().any(|(s, _)| key(s) == key(k));
+        assert!(!has("cmd-d"));
+        assert!(has("cmd-shift-d"));
+        assert!(has("shift-enter"));
+        assert!(
+            bindings
+                .iter()
+                .any(|(s, c)| key(s) == key("cmd-t") && runs_command(c, &NewTab)),
+            "an ignored Ghostty action leaves the default"
+        );
+    }
+
+    fn runs_command(command: &Command, action: &dyn gpui::Action) -> bool {
+        matches!(command, Command::Action(a) if a.partial_eq(action))
+    }
+}

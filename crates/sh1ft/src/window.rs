@@ -2,16 +2,20 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
+use std::time::Instant;
 
 use futures::StreamExt;
 use futures::channel::mpsc;
 use gpui::{
-    App, Bounds, Context, Entity, FocusHandle, Focusable, KeyBinding, MouseButton, MouseMoveEvent,
-    Pixels, Point, Render, Size, Subscription, Window, actions, div, point, prelude::*, px, size,
+    App, Bounds, Context, Entity, FocusHandle, Focusable, KeyDownEvent, MouseButton,
+    MouseMoveEvent, Pixels, Point, Render, Size, Subscription, Window, actions, div, point,
+    prelude::*, px, size,
 };
 use sh1ft_hc::{AttachRequest, Client, RunRequest, Stream, StreamEvent, SubscribeFilter};
 use sh1ft_term::{TermInput, TermIo, TerminalEvent, TerminalView};
 
+use crate::appearance::ConfigState;
+use crate::keymap::{Command, Prefix, PrefixOutcome};
 use crate::layout::{Dir, Direction, Rect};
 use crate::panes::{self, DividerDrag};
 use crate::sidebar;
@@ -47,6 +51,7 @@ actions!(
         Search,
         CopyMode,
         OpenConfig,
+        Quit,
     ]
 );
 
@@ -60,29 +65,9 @@ pub struct GotoTab(pub usize);
 #[action(namespace = sh1ft, no_json)]
 pub struct SendText(pub String);
 
+/// The default mode's keys, without a config (tests and before the config loads).
 pub fn bind_keys(cx: &mut App) {
-    cx.bind_keys([
-        KeyBinding::new("cmd-t", NewTab, None),
-        KeyBinding::new("cmd-w", ClosePane, None),
-        KeyBinding::new("cmd-shift-w", CloseTab, None),
-        KeyBinding::new("cmd-d", SplitRight, None),
-        KeyBinding::new("cmd-shift-d", SplitDown, None),
-        KeyBinding::new("cmd-alt-left", FocusLeft, None),
-        KeyBinding::new("cmd-alt-down", FocusDown, None),
-        KeyBinding::new("cmd-alt-up", FocusUp, None),
-        KeyBinding::new("cmd-alt-right", FocusRight, None),
-        KeyBinding::new("cmd-ctrl-left", ResizeLeft, None),
-        KeyBinding::new("cmd-ctrl-down", ResizeDown, None),
-        KeyBinding::new("cmd-ctrl-up", ResizeUp, None),
-        KeyBinding::new("cmd-ctrl-right", ResizeRight, None),
-        KeyBinding::new("cmd-shift-enter", Zoom, None),
-        KeyBinding::new("cmd-shift-]", NextTab, None),
-        KeyBinding::new("ctrl-tab", NextTab, None),
-        KeyBinding::new("cmd-shift-[", PrevTab, None),
-        KeyBinding::new("ctrl-shift-tab", PrevTab, None),
-        KeyBinding::new("cmd-,", OpenSettings, None),
-    ]);
-    cx.bind_keys((0..9).map(|i| KeyBinding::new(&format!("cmd-{}", i + 1), GotoTab(i), None)));
+    crate::keymap::install(cx, &sh1ft_config::Config::default());
 }
 
 /// What new terminals start with, and where the tab order is kept.
@@ -115,6 +100,8 @@ pub struct WorkspaceWindow {
     /// The center's size at the last render: where the selected tab's panes are laid out.
     center: Size<Pixels>,
     dragging: Option<DividerDrag>,
+    /// The prefix machine; None in the default keyboard mode.
+    prefix: Option<Prefix>,
 }
 
 /// A pane never gets smaller than this many columns and rows.
@@ -162,6 +149,13 @@ impl WorkspaceWindow {
             }
         })
         .detach();
+        // A reload can switch the keyboard mode or the prefix.
+        cx.observe_global::<ConfigState>(|w, cx| {
+            let config = cx.global::<ConfigState>().config.clone();
+            w.set_keymap(&config);
+            cx.notify();
+        })
+        .detach();
         let focus = cx.focus_handle();
         focus.focus(window);
         let center = center_of(window);
@@ -178,6 +172,9 @@ impl WorkspaceWindow {
             pulsing: None,
             center,
             dragging: None,
+            prefix: cx
+                .try_global::<ConfigState>()
+                .and_then(|state| Prefix::for_config(&state.config)),
         }
     }
 
@@ -212,6 +209,64 @@ impl WorkspaceWindow {
 
     pub fn workspace(&self) -> &Workspace {
         &self.workspace
+    }
+
+    /// Takes the keyboard mode from `config`: the prefix machine or none.
+    pub fn set_keymap(&mut self, config: &sh1ft_config::Config) {
+        self.prefix = Prefix::for_config(config);
+    }
+
+    pub fn prefix_pending(&self) -> bool {
+        self.prefix.as_ref().is_some_and(Prefix::is_pending)
+    }
+
+    /// The chip the focused pane shows while the prefix waits for its key.
+    pub(crate) fn prefix_chip(&self) -> Option<String> {
+        let prefix = self.prefix.as_ref().filter(|p| p.is_pending())?;
+        let t = prefix.trigger();
+        Some(match (t.ctrl, t.alt, t.cmd) {
+            (true, false, false) => format!("^{}", t.key.to_uppercase()),
+            _ => t.to_gpui(),
+        })
+    }
+
+    /// The prefix machine sees every key the keymap did not bind, before the focused pane: GPUI
+    /// runs a bound key's action first.
+    fn prefix_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(prefix) = self.prefix.as_mut() else {
+            return;
+        };
+        let was_pending = prefix.is_pending();
+        let outcome = prefix.on_key(&event.keystroke, Instant::now());
+        let now_pending = prefix.is_pending();
+        match outcome {
+            PrefixOutcome::PassThrough => {}
+            PrefixOutcome::Consumed => cx.stop_propagation(),
+            PrefixOutcome::Run(Command::Action(action)) => {
+                cx.stop_propagation();
+                window.dispatch_action(action, cx);
+            }
+            PrefixOutcome::Run(Command::Text(text)) => {
+                cx.stop_propagation();
+                self.send_text(&text, cx);
+            }
+            PrefixOutcome::SendPrefix => {
+                cx.stop_propagation();
+                // The key as typed: it carries the character a printable prefix types.
+                if let Some(view) = self.selected_view() {
+                    view.update(cx, |view, cx| view.send_keystroke(&event.keystroke, cx));
+                }
+            }
+        }
+        if was_pending != now_pending {
+            cx.notify();
+        }
+    }
+
+    fn send_text(&self, text: &str, cx: &mut Context<Self>) {
+        if let Some(view) = self.selected_view() {
+            view.update(cx, |view, cx| view.send_text(text, cx));
+        }
     }
 
     pub fn view(&self, address: &str) -> Option<&Entity<TerminalView>> {
@@ -682,6 +737,8 @@ impl Render for WorkspaceWindow {
             .on_action(cx.listener(|w, _: &Zoom, window, cx| {
                 w.select_with(window, cx, Workspace::toggle_zoom)
             }))
+            .capture_key_down(cx.listener(Self::prefix_key))
+            .on_action(cx.listener(|w, text: &SendText, _, cx| w.send_text(&text.0, cx)))
             .on_action(
                 cx.listener(|w, goto: &GotoTab, window, cx| w.select_index(goto.0, window, cx)),
             )

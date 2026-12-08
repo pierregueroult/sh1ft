@@ -110,6 +110,7 @@ pub fn install(cx: &mut App, config: Config, sources: Sources, dark: bool) {
         }
     }
     cx.set_global(appearance);
+    crate::keymap::install(cx, &config);
     cx.set_global(ConfigState {
         config,
         sources,
