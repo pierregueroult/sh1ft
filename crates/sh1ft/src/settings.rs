@@ -5,7 +5,7 @@ use std::ffi::OsString;
 
 use gpui::{
     App, Bounds, Context, FocusHandle, Global, SharedString, TitlebarOptions, Window, WindowBounds,
-    WindowHandle, WindowOptions, div, prelude::*, px, rgb, size,
+    WindowHandle, WindowOptions, div, prelude::*, px, size,
 };
 use sh1ft_agents::{AgentSpec, IntegrationState, detect, registry, state};
 
@@ -87,10 +87,11 @@ impl SettingsWindow {
         let state = self.states.get(i).and_then(Option::as_ref);
         let installed = !matches!(state, Some(IntegrationState::NotInstalled));
         let line = status_line(state);
+        let c = crate::theme::current(cx);
         let line_color = match state {
-            Some(IntegrationState::Native { .. }) => rgb(0x98c379),
-            Some(IntegrationState::NeedsUpdate { .. }) => rgb(0xe5a050),
-            _ => rgb(0x8a8f98),
+            Some(IntegrationState::Native { .. }) => c.status(Some("done")),
+            Some(IntegrationState::NeedsUpdate { .. }) => c.status(Some("blocked")),
+            _ => c.muted,
         };
         let mut row = div()
             .flex()
@@ -99,14 +100,10 @@ impl SettingsWindow {
             .px_4()
             .py_3()
             .border_b_1()
-            .border_color(rgb(0x2c313a))
+            .border_color(c.hairline)
             .child(
                 div()
-                    .text_color(if installed {
-                        rgb(0xd7dae0)
-                    } else {
-                        rgb(0x5c6370)
-                    })
+                    .text_color(if installed { c.text } else { c.muted })
                     .child(spec.name),
             )
             .child(div().text_sm().text_color(line_color).child(line));
@@ -116,7 +113,7 @@ impl SettingsWindow {
                 div()
                     .id(("install-hint", i))
                     .text_sm()
-                    .text_color(rgb(0x61afef))
+                    .text_color(c.accent)
                     .cursor_pointer()
                     .child(SharedString::from(hint))
                     .on_click(cx.listener(move |_, _, _, cx| cx.open_url(hint))),
@@ -194,19 +191,21 @@ impl Render for SettingsWindow {
             .enumerate()
             .map(|(i, spec)| self.row(i, spec, cx).into_any_element())
             .collect();
+        let c = crate::theme::current(cx);
         div()
             .track_focus(&self.focus)
             .on_action(cx.listener(Self::close))
             .size_full()
             .flex()
             .flex_col()
-            .bg(rgb(0x1e2127))
+            .bg(c.surface)
+            .text_size(px(crate::theme::TEXT_BODY))
             .child(
                 div()
                     .px_4()
                     .pt_4()
                     .pb_2()
-                    .text_color(rgb(0xd7dae0))
+                    .text_color(c.text)
                     .child("Integrations"),
             )
             .child(
@@ -214,7 +213,7 @@ impl Render for SettingsWindow {
                     .px_4()
                     .pb_2()
                     .text_sm()
-                    .text_color(rgb(0x8a8f98))
+                    .text_color(c.muted)
                     .child("Agents that report their status show it in the tab list."),
             )
             .children(rows)

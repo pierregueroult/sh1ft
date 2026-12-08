@@ -1,7 +1,7 @@
 //! The config in force and the terminal appearance it gives, as GPUI globals. Reloaded on
 //! `ReloadConfig` and when the window comes back to the front with a file changed.
 
-use gpui::{App, Global, WindowAppearance, actions};
+use gpui::{App, Global, WindowAppearance, WindowBackgroundAppearance, actions};
 use sh1ft_config::{CellAdjust, Colors, Config, CursorStyle, Problem, Sources, resolve_theme};
 use sh1ft_term::{Appearance, CursorShape, Rgb};
 
@@ -141,6 +141,15 @@ pub fn set_dark(cx: &mut App, dark: bool) {
     }
     let (config, sources) = (state.config.clone(), state.sources.clone());
     install(cx, config, sources, dark);
+}
+
+/// A translucent window when the config asks for one, blurred behind when it says so.
+pub fn window_background(config: &Config) -> WindowBackgroundAppearance {
+    match (config.background_opacity < 1., config.blur) {
+        (false, _) => WindowBackgroundAppearance::Opaque,
+        (true, true) => WindowBackgroundAppearance::Blurred,
+        (true, false) => WindowBackgroundAppearance::Transparent,
+    }
 }
 
 pub fn is_dark(appearance: WindowAppearance) -> bool {

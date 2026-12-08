@@ -5,5 +5,6 @@ pub mod appearance;
 pub mod core;
 pub mod settings;
 mod sidebar;
+pub mod theme;
 pub mod window;
 pub mod workspace;

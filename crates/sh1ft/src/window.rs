@@ -7,12 +7,13 @@ use futures::StreamExt;
 use futures::channel::mpsc;
 use gpui::{
     App, Context, Entity, FocusHandle, Focusable, KeyBinding, Render, Subscription, Window,
-    actions, div, prelude::*, px, rgb,
+    actions, div, prelude::*, px,
 };
 use sh1ft_hc::{AttachRequest, Client, RunRequest, Stream, StreamEvent, SubscribeFilter};
 use sh1ft_term::{TermInput, TermIo, TerminalEvent, TerminalView};
 
 use crate::sidebar;
+use crate::theme;
 use crate::workspace::{Effect, LABEL, ViewState, Workspace};
 
 /// Lines of scrollback kept by a view, and asked back from the core on attach.
@@ -83,6 +84,9 @@ pub struct WorkspaceWindow {
     watches: HashMap<String, Subscription>,
     /// The core's first snapshot was handled (it decides on the first shell).
     snapshot_seen: bool,
+    /// The working dots' pulse step, and the timer advancing it while it runs.
+    pulse_step: usize,
+    pulsing: Option<gpui::Task<()>>,
 }
 
 impl WorkspaceWindow {
@@ -117,7 +121,38 @@ impl WorkspaceWindow {
             focus,
             watches: HashMap::new(),
             snapshot_seen: false,
+            pulse_step: 0,
+            pulsing: None,
         }
+    }
+
+    /// Runs the pulse timer only while the window is active and an agent works.
+    fn update_pulse(&mut self, active: bool, cx: &mut Context<Self>) -> Option<usize> {
+        let working = self
+            .workspace
+            .tabs
+            .iter()
+            .any(|t| t.status.as_ref().is_some_and(|s| s.state == "working"));
+        if !(active && working) {
+            self.pulsing = None;
+            self.pulse_step = 0;
+            return None;
+        }
+        if self.pulsing.is_none() {
+            self.pulsing = Some(cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor().timer(theme::PULSE_STEP).await;
+                    let alive = this.update(cx, |w, cx| {
+                        w.pulse_step = w.pulse_step.wrapping_add(1);
+                        cx.notify();
+                    });
+                    if alive.is_err() {
+                        break;
+                    }
+                }
+            }));
+        }
+        Some(self.pulse_step)
     }
 
     pub fn workspace(&self) -> &Workspace {
@@ -223,6 +258,7 @@ impl WorkspaceWindow {
         // The size the view will get, so the program is not squeezed to a default and back.
         let mut center = window.viewport_size();
         center.width -= px(sidebar::WIDTH);
+        center.height -= px(theme::HEADER);
         let (cols, rows) = sh1ft_term::grid_for(center, window, cx);
         let request = AttachRequest {
             terminal: address.to_owned(),
@@ -281,7 +317,7 @@ impl WorkspaceWindow {
     }
 
     /// Starts a login shell in the selected tab's folder (else home), selected once it exists.
-    fn run_shell(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn run_shell(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let cwd = self
             .workspace
             .selected
@@ -308,9 +344,14 @@ impl WorkspaceWindow {
     }
 
     fn close_terminal(&mut self, _: &CloseTerminal, _window: &mut Window, cx: &mut Context<Self>) {
-        let Some(address) = self.workspace.selected.clone() else {
-            return;
-        };
+        if let Some(address) = self.workspace.selected.clone() {
+            self.close_address(&address, cx);
+        }
+    }
+
+    /// Kills a terminal; its tab goes on `finished`.
+    pub(crate) fn close_address(&mut self, address: &str, cx: &mut Context<Self>) {
+        let address = address.to_owned();
         let client = self.client.clone();
         // The tab goes on `finished`, which also removes the terminal.
         cx.background_spawn(async move {
@@ -378,17 +419,51 @@ impl Focusable for WorkspaceWindow {
 }
 
 impl Render for WorkspaceWindow {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let center = match self.selected_view() {
-            Some(view) => div().size_full().child(view.clone()),
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let c = theme::current(cx);
+        let title = self
+            .workspace
+            .selected
+            .as_deref()
+            .and_then(|s| self.workspace.tabs.iter().find(|t| t.address == s))
+            .map(|tab| crate::workspace::display_title(tab, None))
+            .unwrap_or_default();
+        let body = match self.selected_view() {
+            Some(view) => div().flex_1().min_h_0().child(view.clone()),
             None => div()
-                .size_full()
+                .flex_1()
+                .bg(c.glass)
                 .flex()
                 .items_center()
                 .justify_center()
-                .text_color(rgb(0x8a8f98))
-                .child("No terminal. Press ⌘T to open one."),
+                .text_size(px(theme::TEXT_BODY))
+                .text_color(c.muted)
+                .child("Press ⌘T to open a terminal"),
         };
+        let center = div()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .flex()
+            .flex_col()
+            .child(
+                // The window drags from this band; it names what the terminal shows.
+                div()
+                    .flex_none()
+                    .h(px(theme::HEADER))
+                    .bg(c.glass)
+                    .px(px(theme::ROW_INSET + 4.))
+                    .flex()
+                    .items_center()
+                    .text_size(px(theme::TEXT_BODY))
+                    .text_color(c.muted)
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .child(title),
+            )
+            .child(body);
+        let pulse = self.update_pulse(window.is_window_active(), cx);
         div()
             .id("workspace")
             .track_focus(&self.focus)
@@ -413,9 +488,8 @@ impl Render for WorkspaceWindow {
             .size_full()
             .flex()
             .flex_row()
-            .bg(rgb(0x1e2127))
-            .text_color(rgb(0xd7dae0))
-            .child(sidebar::sidebar(&self.workspace, cx))
+            .text_color(c.text)
+            .child(sidebar::sidebar(&self.workspace, pulse, cx))
             .child(center)
     }
 }

@@ -3,7 +3,7 @@
 
 use std::path::PathBuf;
 
-use gpui::{Context, Entity, Window, div, prelude::*, rgb};
+use gpui::{Context, Entity, Window, div, prelude::*};
 
 use crate::core::{CorePaths, ensure_core, hc_binary, login_env};
 use crate::settings::AgentPath;
@@ -39,6 +39,12 @@ impl Root {
         // comes back to the front.
         cx.observe_window_appearance(window, |_, window, cx| {
             crate::appearance::set_dark(cx, crate::appearance::is_dark(window.appearance()));
+        })
+        .detach();
+        // A reload can turn the window translucent or opaque.
+        cx.observe_global_in::<crate::appearance::ConfigState>(window, |_, window, cx| {
+            let config = &cx.global::<crate::appearance::ConfigState>().config;
+            window.set_background_appearance(crate::appearance::window_background(config));
         })
         .detach();
         cx.observe_window_activation(window, |_, window, cx| {
@@ -81,7 +87,8 @@ impl Root {
 }
 
 impl Render for Root {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let c = crate::theme::current(cx);
         let message = |text: String| {
             div()
                 .size_full()
@@ -89,8 +96,9 @@ impl Render for Root {
                 .items_center()
                 .justify_center()
                 .p_8()
-                .bg(rgb(0x1e2127))
-                .text_color(rgb(0x8a8f98))
+                .bg(c.glass)
+                .text_size(gpui::px(crate::theme::TEXT_BODY))
+                .text_color(c.muted)
                 .child(text)
         };
         match &self.state {

@@ -1,6 +1,6 @@
 use gpui::{
-    App, Application, Bounds, KeyBinding, TitlebarOptions, WindowBackgroundAppearance,
-    WindowBounds, WindowOptions, actions, prelude::*, px, size,
+    App, Application, Bounds, KeyBinding, TitlebarOptions, WindowBounds, WindowOptions, actions,
+    point, prelude::*, px, size,
 };
 use sh1ft::app::Root;
 use sh1ft::appearance::ConfigState;
@@ -30,9 +30,15 @@ fn main() {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             titlebar: Some(TitlebarOptions {
                 title: Some("sh1ft".into()),
-                ..Default::default()
+                appears_transparent: true,
+                traffic_light_position: Some(point(
+                    px(sh1ft::theme::TRAFFIC_LIGHTS.0),
+                    px(sh1ft::theme::TRAFFIC_LIGHTS.1),
+                )),
             }),
-            window_background: background(cx),
+            window_background: sh1ft::appearance::window_background(
+                &cx.global::<ConfigState>().config,
+            ),
             ..Default::default()
         };
         cx.open_window(options, |window, cx| cx.new(|cx| Root::new(window, cx)))
@@ -51,14 +57,4 @@ fn load_config(cx: &mut App) {
     let config = sh1ft_config::load(&sources);
     let dark = sh1ft::appearance::is_dark(cx.window_appearance());
     sh1ft::appearance::install(cx, config, sources, dark);
-}
-
-/// A translucent window when the config asks for one, blurred behind when it says so.
-fn background(cx: &App) -> WindowBackgroundAppearance {
-    let config = &cx.global::<ConfigState>().config;
-    match (config.background_opacity < 1., config.blur) {
-        (false, _) => WindowBackgroundAppearance::Opaque,
-        (true, true) => WindowBackgroundAppearance::Blurred,
-        (true, false) => WindowBackgroundAppearance::Transparent,
-    }
 }
