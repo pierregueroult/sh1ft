@@ -35,6 +35,18 @@ impl Root {
             let path = env.get("PATH").cloned();
             anyhow::Ok((client, paths, shell, home, path))
         });
+        // Light and dark follow the system; a config edited elsewhere applies when the window
+        // comes back to the front.
+        cx.observe_window_appearance(window, |_, window, cx| {
+            crate::appearance::set_dark(cx, crate::appearance::is_dark(window.appearance()));
+        })
+        .detach();
+        cx.observe_window_activation(window, |_, window, cx| {
+            if window.is_window_active() {
+                crate::appearance::reload(cx, false);
+            }
+        })
+        .detach();
         cx.spawn_in(window, async move |this, cx| {
             let result = connecting.await;
             let _ = this.update_in(cx, |root, window, cx| {

@@ -4,8 +4,11 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use libghostty_vt::render::{CellIterator, RenderState, RowIterator};
-use libghostty_vt::terminal::{Options, ScrollViewport};
+use libghostty_vt::style::{Palette, RgbColor};
+use libghostty_vt::terminal::{CursorStyle, Options, ScrollViewport};
 use libghostty_vt::{Error, Terminal};
+
+use crate::{Appearance, CursorShape, Rgb};
 
 /// Prefix of the reply libghostty-vt writes for a title report (`ESC ] l`).
 const TITLE_REPORT: &[u8] = b"\x1b]l";
@@ -42,6 +45,32 @@ impl TerminalModel {
             cells: CellIterator::new()?,
             replies,
         })
+    }
+
+    /// Sets the default colors and cursor: what a program gets until it sets its own (OSC 4, 10,
+    /// 11, 12, DECSCUSR), and what a reset returns to.
+    pub fn apply(&mut self, a: &Appearance) {
+        let color = |c: Rgb| RgbColor {
+            r: c.r,
+            g: c.g,
+            b: c.b,
+        };
+        let mut palette = Palette([color(Rgb::default()); 256]);
+        for (slot, c) in palette.0.iter_mut().zip(a.palette) {
+            *slot = color(c);
+        }
+        let style = match a.cursor_style {
+            CursorShape::Bar => CursorStyle::Bar,
+            CursorShape::Underline => CursorStyle::Underline,
+            CursorShape::Block | CursorShape::BlockHollow => CursorStyle::Block,
+        };
+        let t = &mut self.terminal;
+        let _ = t.set_default_color_palette(Some(palette));
+        let _ = t.set_default_fg_color(Some(color(a.foreground)));
+        let _ = t.set_default_bg_color(Some(color(a.background)));
+        let _ = t.set_default_cursor_color(a.cursor.map(color));
+        let _ = t.set_default_cursor_style(Some(style));
+        let _ = t.set_default_cursor_blink(Some(a.cursor_blink));
     }
 
     /// Feeds program output.

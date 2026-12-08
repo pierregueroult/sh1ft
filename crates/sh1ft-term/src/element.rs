@@ -7,11 +7,7 @@ use gpui::{
 };
 
 use crate::view::{Selection, TerminalView};
-use crate::{CursorInfo, CursorShape, Rgb, RowLine};
-
-const FONT_FAMILY: &str = "Menlo";
-const FONT_SIZE: f32 = 13.;
-const LINE_HEIGHT: f32 = 17.;
+use crate::{Appearance, CursorInfo, CursorShape, Rgb, RowLine};
 
 pub(crate) fn hsla(c: Rgb) -> Hsla {
     Rgba {
@@ -23,27 +19,39 @@ pub(crate) fn hsla(c: Rgb) -> Hsla {
     .into()
 }
 
-fn base_font() -> Font {
-    font(FONT_FAMILY)
+/// The appearance in force: the global when the app set one.
+pub(crate) fn appearance(cx: &App) -> Appearance {
+    cx.try_global::<Appearance>().cloned().unwrap_or_default()
+}
+
+fn base_font(a: &Appearance) -> Font {
+    font(a.font_family.clone())
 }
 
 /// Cell width (advance of `m`) and line height.
-pub(crate) fn metrics(window: &Window) -> (Pixels, Pixels) {
+pub(crate) fn metrics(window: &Window, cx: &App) -> (Pixels, Pixels) {
+    let a = appearance(cx);
     let text = window.text_system();
-    let font_id = text.resolve_font(&base_font());
+    let font_id = text.resolve_font(&base_font(&a));
     let width = text
-        .advance(font_id, px(FONT_SIZE), 'm')
+        .advance(font_id, px(a.font_size), 'm')
         .map_or(px(8.), |a| a.width);
-    (width, px(LINE_HEIGHT))
+    (width, px(a.line_height))
+}
+
+/// Columns and rows of `cell` size that fit in `size` once `padding` is taken on each side.
+pub fn grid_in(size: Size<Pixels>, cell: (Pixels, Pixels), padding: (f32, f32)) -> (u16, u16) {
+    let width = size.width - px(padding.0 * 2.);
+    let height = size.height - px(padding.1 * 2.);
+    let cols = (width / cell.0).floor().max(2.) as u16;
+    let rows = (height / cell.1).floor().max(2.) as u16;
+    (cols, rows)
 }
 
 /// Columns and rows that fit in `size`: what a view of that size asks its program for. Known
 /// before a view exists, so an attach can ask the core for the right size at once.
-pub fn grid_for(size: Size<Pixels>, window: &Window) -> (u16, u16) {
-    let (cell_w, line_h) = metrics(window);
-    let cols = (size.width / cell_w).floor().max(2.) as u16;
-    let rows = (size.height / line_h).floor().max(2.) as u16;
-    (cols, rows)
+pub fn grid_for(size: Size<Pixels>, window: &Window, cx: &App) -> (u16, u16) {
+    grid_in(size, metrics(window, cx), appearance(cx).padding)
 }
 
 pub struct TerminalElement {
@@ -64,7 +72,10 @@ pub struct Frame {
     foreground: Rgb,
     background: Rgb,
     focused: bool,
+    /// The cursor is in the visible half of its blink.
+    blink_on: bool,
     cell: (Pixels, Pixels),
+    appearance: Appearance,
 }
 
 impl IntoElement for TerminalElement {
@@ -108,10 +119,12 @@ impl Element for TerminalElement {
         window: &mut Window,
         cx: &mut App,
     ) -> Frame {
-        let (cell_w, line_h) = metrics(window);
-        let (cols, rows) = grid_for(bounds.size, window);
+        let appearance = appearance(cx);
+        let (cell_w, line_h) = metrics(window, cx);
+        let (cols, rows) = grid_in(bounds.size, (cell_w, line_h), appearance.padding);
+        let focused = self.view.read(cx).focus.is_focused(window) && window.is_window_active();
         self.view.update(cx, |view, cx| {
-            view.origin = bounds.origin;
+            view.origin = grid_origin(bounds, &appearance);
             view.cell = (cell_w, line_h);
             view.set_grid(
                 cols,
@@ -120,6 +133,7 @@ impl Element for TerminalElement {
                 f32::from(line_h) as u32,
                 cx,
             );
+            view.set_blinking(focused && appearance.cursor_blink, cx);
         });
         let view = self.view.read(cx);
         Frame {
@@ -129,7 +143,9 @@ impl Element for TerminalElement {
             foreground: view.cache.foreground,
             background: view.cache.background,
             focused: view.focus.is_focused(window),
+            blink_on: view.blink_on,
             cell: (cell_w, line_h),
+            appearance,
         }
     }
 
@@ -144,14 +160,16 @@ impl Element for TerminalElement {
         cx: &mut App,
     ) {
         let (cell_w, line_h) = frame.cell;
-        let origin = bounds.origin;
+        let origin = grid_origin(bounds, &frame.appearance);
         let at = |col: u16, row: usize| {
             point(
                 origin.x + cell_w * f32::from(col),
                 origin.y + line_h * row as f32,
             )
         };
-        window.paint_quad(fill(bounds, hsla(frame.background)));
+        let mut background = hsla(frame.background);
+        background.a = frame.appearance.background_opacity;
+        window.paint_quad(fill(bounds, background));
         for (row, line) in frame.rows.iter().enumerate() {
             for run in &line.cells {
                 if let Some(bg) = run.bg {
@@ -168,13 +186,13 @@ impl Element for TerminalElement {
         if let Some(selection) = frame.selection.filter(|s| s.anchor != s.head) {
             paint_selection(selection, frame, origin, window);
         }
-        let font_size = px(FONT_SIZE);
+        let font_size = px(frame.appearance.font_size);
         for (row, line) in frame.rows.iter().enumerate() {
             for run in &line.cells {
                 if run.text.trim().is_empty() {
                     continue;
                 }
-                let mut run_font = base_font();
+                let mut run_font = base_font(&frame.appearance);
                 if run.bold {
                     run_font = run_font.bold();
                 }
@@ -215,10 +233,19 @@ impl Element for TerminalElement {
                 }
             }
         }
-        if let Some(cursor) = frame.cursor.filter(|c| c.visible) {
+        let blink_off = frame.focused && frame.appearance.cursor_blink && !frame.blink_on;
+        if let Some(cursor) = frame.cursor.filter(|c| c.visible && !blink_off) {
             paint_cursor(cursor, frame, origin, window);
         }
     }
+}
+
+/// Where cell (0, 0) starts: the bounds' origin moved in by the padding.
+fn grid_origin(bounds: Bounds<Pixels>, a: &Appearance) -> gpui::Point<Pixels> {
+    point(
+        bounds.origin.x + px(a.padding.0),
+        bounds.origin.y + px(a.padding.1),
+    )
 }
 
 /// Whether a run shaped as one line still lands every glyph on its cell.
@@ -235,8 +262,7 @@ fn paint_selection(
     let (cell_w, line_h) = frame.cell;
     let ((start_col, start_row), (end_col, end_row)) = selection.ordered();
     let cols = frame.rows.first().map_or(0, |_| u16::MAX);
-    let mut color = hsla(frame.foreground);
-    color.a = 0.3;
+    let color = hsla(frame.appearance.selection_bg);
     for row in start_row..=end_row {
         let from = if row == start_row { start_col } else { 0 };
         let to = if row == end_row {
@@ -260,12 +286,13 @@ fn paint_cursor(
     let (cell_w, line_h) = frame.cell;
     let x = origin.x + cell_w * f32::from(cursor.col);
     let y = origin.y + line_h * f32::from(cursor.row);
-    let mut color = hsla(frame.foreground);
+    let mut color = hsla(frame.appearance.cursor.unwrap_or(frame.foreground));
+    color.a = frame.appearance.cursor_opacity;
     let (pos, dims) = match (cursor.shape, frame.focused) {
         (CursorShape::Bar, _) => (point(x, y), size(px(2.), line_h)),
         (CursorShape::Underline, _) => (point(x, y + line_h - px(2.)), size(cell_w, px(2.))),
         (CursorShape::Block, true) => {
-            color.a = 0.6;
+            color.a *= 0.6;
             (point(x, y), size(cell_w, line_h))
         }
         // Unfocused or hollow: an outline.

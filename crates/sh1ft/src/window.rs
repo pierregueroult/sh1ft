@@ -223,7 +223,7 @@ impl WorkspaceWindow {
         // The size the view will get, so the program is not squeezed to a default and back.
         let mut center = window.viewport_size();
         center.width -= px(sidebar::WIDTH);
-        let (cols, rows) = sh1ft_term::grid_for(center, window);
+        let (cols, rows) = sh1ft_term::grid_for(center, window, cx);
         let request = AttachRequest {
             terminal: address.to_owned(),
             cols,

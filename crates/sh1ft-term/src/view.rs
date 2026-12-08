@@ -18,6 +18,9 @@ use crate::{CursorInfo, KeyInput, RowCache, TerminalModel};
 /// core's initial credit window, so a flood never holds the UI thread for more than one window.
 pub const BATCH_BUDGET: usize = 256 * 1024;
 
+/// Half a cursor blink, as in most terminals.
+const BLINK: std::time::Duration = std::time::Duration::from_millis(530);
+
 /// What the view sends towards the program.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TermInput {
@@ -81,6 +84,9 @@ pub struct TerminalView {
     /// The grid has been set from the element at least once.
     sized: bool,
     closed: bool,
+    /// The cursor is drawn in this half of its blink.
+    pub(crate) blink_on: bool,
+    blinking: Option<gpui::Task<()>>,
 }
 
 impl EventEmitter<TerminalEvent> for TerminalView {}
@@ -114,8 +120,18 @@ impl TerminalView {
             scroll_rest: 0.,
             sized: false,
             closed: false,
+            blink_on: true,
+            blinking: None,
         };
+        view.model.apply(&crate::element::appearance(cx));
         view.refresh();
+        // A new config reaches every open view.
+        cx.observe_global::<crate::Appearance>(|view, cx| {
+            view.model.apply(&crate::element::appearance(cx));
+            view.refresh();
+            cx.notify();
+        })
+        .detach();
         view
     }
 
@@ -166,6 +182,31 @@ impl TerminalView {
             cx.emit(TerminalEvent::Closed);
             cx.notify();
         }
+    }
+
+    /// Starts or stops the cursor blink: a timer runs only while the pane is focused in the
+    /// active window, and each tick repaints this view alone.
+    pub(crate) fn set_blinking(&mut self, on: bool, cx: &mut Context<Self>) {
+        if !on {
+            self.blinking = None;
+            self.blink_on = true;
+            return;
+        }
+        if self.blinking.is_some() {
+            return;
+        }
+        self.blinking = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(BLINK).await;
+                let alive = this.update(cx, |view, cx| {
+                    view.blink_on = !view.blink_on;
+                    cx.notify();
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        }));
     }
 
     /// Takes the model's changes into the row cache.
@@ -223,6 +264,8 @@ impl TerminalView {
 
     fn type_bytes(&mut self, bytes: Vec<u8>, cx: &mut Context<Self>) {
         (self.input)(TermInput::Data(bytes));
+        // Typing shows the cursor at once.
+        self.blink_on = true;
         self.selection = None;
         self.model.scroll_to_bottom();
         self.refresh();
@@ -369,9 +412,10 @@ impl Focusable for TerminalView {
 
 impl Render for TerminalView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (cell_w, line_h) = metrics(window);
+        let (cell_w, line_h) = metrics(window, cx);
         self.cell = (cell_w, line_h);
-        let background = crate::element::hsla(self.cache.background);
+        // The element paints the translucent default background; the div stays clear.
+        let background = gpui::transparent_black();
         div()
             .size_full()
             .bg(background)

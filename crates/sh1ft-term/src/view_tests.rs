@@ -172,3 +172,96 @@ fn screen_text_shows_output(cx: &mut TestAppContext) {
     let text = h.view.read_with(cx, |v, _| v.screen_text());
     assert!(text.starts_with("first\nsecond line"), "{text:?}");
 }
+
+fn themed(bg: crate::Rgb, fg: crate::Rgb) -> crate::Appearance {
+    let mut palette = crate::Appearance::default().palette;
+    palette[1] = crate::Rgb {
+        r: 0xaa,
+        g: 0x11,
+        b: 0x22,
+    };
+    crate::Appearance {
+        background: bg,
+        foreground: fg,
+        palette,
+        ..crate::Appearance::default()
+    }
+}
+
+#[gpui::test]
+fn default_colors_come_from_appearance(cx: &mut TestAppContext) {
+    let bg = crate::Rgb {
+        r: 0x11,
+        g: 0x22,
+        b: 0x33,
+    };
+    let fg = crate::Rgb {
+        r: 0xee,
+        g: 0xdd,
+        b: 0xcc,
+    };
+    cx.update(|cx| cx.set_global(themed(bg, fg)));
+    let h = harness(cx, [b"plain".to_vec()]);
+    cx.run_until_parked();
+    h.view.read_with(cx, |v, _| {
+        assert_eq!(v.cache.background, bg);
+        assert_eq!(v.cache.rows()[0].cells[0].fg, fg);
+    });
+}
+
+#[gpui::test]
+fn palette_index_uses_the_theme(cx: &mut TestAppContext) {
+    let bg = crate::Rgb { r: 0, g: 0, b: 0 };
+    cx.update(|cx| cx.set_global(themed(bg, bg)));
+    let h = harness(cx, [b"\x1b[31mred".to_vec()]);
+    cx.run_until_parked();
+    h.view.read_with(cx, |v, _| {
+        assert_eq!(
+            v.cache.rows()[0].cells[0].fg,
+            crate::Rgb {
+                r: 0xaa,
+                g: 0x11,
+                b: 0x22
+            }
+        );
+    });
+}
+
+#[gpui::test]
+fn a_new_appearance_reaches_open_views(cx: &mut TestAppContext) {
+    let first = crate::Rgb { r: 1, g: 1, b: 1 };
+    let second = crate::Rgb { r: 2, g: 2, b: 2 };
+    cx.update(|cx| cx.set_global(themed(first, first)));
+    let h = harness(cx, [b"x".to_vec()]);
+    cx.run_until_parked();
+    cx.update(|cx| cx.set_global(themed(second, second)));
+    cx.run_until_parked();
+    h.view
+        .read_with(cx, |v, _| assert_eq!(v.cache.background, second));
+}
+
+#[test]
+fn grid_accounts_for_padding_and_line_height() {
+    use gpui::{px, size};
+    let grid = crate::element::grid_in(size(px(800.), px(600.)), (px(8.), px(20.)), (10., 8.));
+    assert_eq!(grid, ((800 - 20) / 8, (600 - 16) / 20));
+}
+
+#[gpui::test]
+fn cursor_style_comes_from_appearance(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        cx.set_global(crate::Appearance {
+            cursor_style: crate::CursorShape::Bar,
+            ..crate::Appearance::default()
+        })
+    });
+    let h = harness(cx, [b"$ ".to_vec()]);
+    cx.run_until_parked();
+    let shape = h.view.read_with(cx, |v, _| v.cursor.map(|c| c.shape));
+    assert_eq!(shape, Some(crate::CursorShape::Bar));
+    // A program's own style still wins (vim's block in normal mode).
+    h.output.unbounded_send(b"\x1b[2 q".to_vec()).unwrap();
+    cx.run_until_parked();
+    let shape = h.view.read_with(cx, |v, _| v.cursor.map(|c| c.shape));
+    assert_eq!(shape, Some(crate::CursorShape::Block));
+}
