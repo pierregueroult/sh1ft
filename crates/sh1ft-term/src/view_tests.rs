@@ -610,6 +610,38 @@ fn copy_mode_holds_the_view_while_output_floods(cx: &mut TestAppContext) {
     assert_eq!(h.view.read_with(cx, |v, _| v.copy_cursor()), None);
 }
 
+/// Review Focus 5 past the scrollback: the cursor's text is pruned, copy mode keeps a cursor on
+/// the oldest text left and the view stays off the live bottom.
+#[gpui::test]
+fn copy_mode_keeps_a_cursor_when_its_text_leaves_the_scrollback(cx: &mut TestAppContext) {
+    let h = harness_full(cx, [lines(0..5, "early")], ViewOptions::default(), 100);
+    cx.run_until_parked();
+    h.view.update(cx, |v, cx| {
+        v.enter_copy_mode(cx);
+        v.copy_key("g", false, cx);
+        v.copy_key("g", false, cx);
+    });
+    for batch in 0..20 {
+        let start = batch * 2_000;
+        h.output
+            .unbounded_send(lines(start..start + 2_000, "flood"))
+            .unwrap();
+        cx.run_until_parked();
+        let cursor = h.view.read_with(cx, |v, _| v.copy_cursor());
+        assert!(cursor.is_some(), "a cursor after batch {batch}");
+        let screen = h.view.read_with(cx, |v, _| v.screen_text());
+        assert!(
+            !screen.contains(&format!("flood {}", start + 1_999)),
+            "the view does not follow output after batch {batch}"
+        );
+    }
+    let (top, cursor) = h
+        .view
+        .read_with(cx, |v, _| (v.model.viewport_top(), v.copy_cursor()));
+    assert_eq!(top, 0, "held at the oldest text");
+    assert_eq!(cursor.map(|p| p.row), Some(0));
+}
+
 #[gpui::test]
 fn copy_mode_yank_copies_and_leaves(cx: &mut TestAppContext) {
     let h = harness(cx, [b"hello world".to_vec()]);

@@ -225,8 +225,39 @@ impl TerminalView {
             return;
         };
         state.new_lines = state.new_lines.saturating_add(lines);
+        self.repin_pruned();
         if let (Some(offset), Some(cursor)) = (hold, self.copy_cursor()) {
-            self.model.scroll_to_row(cursor.row - offset);
+            self.model.scroll_to_row((cursor.row - offset).max(0));
+        }
+    }
+
+    /// The scrollback dropped the cursor's or the anchor's text: they move to the oldest text
+    /// left, so copy mode keeps a cursor and a yank never reads a stale row.
+    fn repin_pruned(&mut self) {
+        let Some(mut state) = self.copy.take() else {
+            return;
+        };
+        let oldest = TextPoint { row: 0, col: 0 };
+        let mut cursor = Some(state.cursor);
+        if cursor.as_ref().and_then(TerminalModel::point_of).is_none() {
+            cursor = None;
+            self.model.retrack(&mut cursor, oldest);
+            state.mode.cursor = oldest;
+        }
+        if state
+            .anchor
+            .as_ref()
+            .is_some_and(|a| TerminalModel::point_of(a).is_none())
+        {
+            state.anchor = None;
+            self.model.retrack(&mut state.anchor, oldest);
+            if let Some((anchor, _)) = state.mode.visual.as_mut() {
+                *anchor = oldest;
+            }
+        }
+        if let Some(cursor) = cursor {
+            state.cursor = cursor;
+            self.copy = Some(state);
         }
     }
 
