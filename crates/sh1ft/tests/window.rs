@@ -751,10 +751,12 @@ fn window_reconnects_after_the_core_stops(cx: &mut TestAppContext) {
     });
     let stopped = iso.hc(&["server", "stop"]);
     assert!(stopped.status.success(), "{stopped:?}");
-    wait_until(cx, &window, "the notice shows", |w, _| w.notice().is_some());
+    wait_until(cx, &window, "the notice shows", |w, cx| {
+        w.notice(cx).is_some()
+    });
     // The retry waits on the app's clock: move it on while the core starts again.
     let start = Instant::now();
-    while window.read_with(cx, |w, _| w.notice().is_some()) {
+    while window.read_with(cx, |w, cx| w.notice(cx).is_some()) {
         assert!(
             start.elapsed() < Duration::from_secs(20),
             "timed out: connected again"
@@ -792,4 +794,27 @@ fn reconnect_waits_grow_to_five_seconds() {
     );
     assert_eq!(ms(40), 5000);
     assert_eq!(ms(u32::MAX), 5000);
+}
+
+/// The spec's window notice: config problems show as one line with their count.
+#[gpui::test]
+fn config_problems_show_a_notice_with_a_count(cx: &mut TestAppContext) {
+    let (iso, window, cx) = open(cx);
+    assert_eq!(window.read_with(cx, |w, cx| w.notice(cx)), None);
+    let problem = |message: &str| sh1ft_config::Problem {
+        file: None,
+        line: None,
+        message: message.into(),
+    };
+    cx.update(|_, cx| {
+        cx.set_global(sh1ft::appearance::ConfigState {
+            config: sh1ft_config::Config::default(),
+            sources: sh1ft_config::Sources::for_home(iso.dir.path(), None),
+            dark: true,
+            problems: vec![problem("theme not found: nope"), problem("font-size: big")],
+        });
+    });
+    cx.run_until_parked();
+    let notice = window.read_with(cx, |w, cx| w.notice(cx).map(|n| n.to_string()));
+    assert_eq!(notice.as_deref(), Some("2 config problems"));
 }

@@ -18,7 +18,7 @@ built-in `sh1ft-light` and `sh1ft-dark`.
 sh1ft writes only its own file, and only when the user asks: "Open config file" in the palette
 creates it with a three-line comment header if missing, then opens it in the default editor.
 
-The config reloads with `cmd-shift-,` (`reload_config`) and each time the window comes back to
+The config reloads with `cmd-shift-,` (`reload_config`, `⌘⇧;` on a French Mac) and each time the window comes back to
 the front if a file changed (modification times are kept per file).
 
 ## Ghostty keys sh1ft uses
@@ -75,6 +75,11 @@ Only read from sh1ft's own file. In that file an unknown action or a bad value i
 | `cmd-c` / `cmd-v` | copy / paste |
 | `cmd-,` / `cmd-shift-,` / `cmd-q` | settings / reload config / quit |
 
+These default keys sit where Ghostty's do on a US keyboard, and move with the key on another
+layout: on a French Mac `cmd-1` is `⌘&`, `cmd-shift-]` is `⌘⇧$` and `cmd-shift-,` is `⌘⇧;`
+(GPUI's key equivalents, `keymap::key_bindings`). A `keybind` from a config file stays the
+character it names. The bindings are installed again when the keyboard layout changes.
+
 ## Prefix mode
 
 The cmd keys above stay bound. After the prefix:
@@ -100,5 +105,6 @@ while it waits.
 
 ## Problems
 
-Problems carry a file and a line. The palette lists "Show Config Problems (N)" when there are any and
-shows them in place; the config keeps every other value.
+Problems carry a file and a line. The header shows "N config problems" on the right while there
+are any (the core reconnecting notice takes its place meanwhile); a click on it, or "Show Config
+Problems (N)" in the palette, lists them. The config keeps every other value.

@@ -259,8 +259,29 @@ impl WorkspaceWindow {
     }
 
     /// What the header says while the core is away.
-    pub fn notice(&self) -> Option<&'static str> {
-        self.reconnecting.is_some().then_some(RECONNECTING)
+    /// The header's one-line notice: the core reconnecting, else the config's problems.
+    pub fn notice(&self, cx: &App) -> Option<gpui::SharedString> {
+        if self.reconnecting.is_some() {
+            return Some(RECONNECTING.into());
+        }
+        match cx
+            .try_global::<ConfigState>()
+            .map_or(0, |s| s.problems.len())
+        {
+            0 => None,
+            1 => Some("1 config problem".into()),
+            n => Some(format!("{n} config problems").into()),
+        }
+    }
+
+    /// Opens the list of the config's problems.
+    fn show_problems(&mut self, cx: &mut Context<Self>) {
+        let list = cx
+            .try_global::<ConfigState>()
+            .map(|s| s.problems.clone())
+            .unwrap_or_default();
+        self.palette = Some(Shown::Problems(list));
+        cx.notify();
     }
 
     /// The core went away: starts it again in the background, retrying with a growing wait,
@@ -476,13 +497,7 @@ impl WorkspaceWindow {
                 }
             }
             Entry::OpenConfig => open_config(cx),
-            Entry::Problems(_) => {
-                let list = cx
-                    .try_global::<ConfigState>()
-                    .map(|s| s.problems.clone())
-                    .unwrap_or_default();
-                self.palette = Some(Shown::Problems(list));
-            }
+            Entry::Problems(_) => self.show_problems(cx),
         }
     }
 
@@ -1028,11 +1043,18 @@ impl Render for WorkspaceWindow {
                     .whitespace_nowrap()
                     .text_ellipsis()
                     .child(title)
-                    .children(self.notice().map(|notice| {
+                    .children(self.notice(cx).map(|notice| {
+                        let problems = self.reconnecting.is_none();
                         div()
+                            .id("notice")
                             .ml_auto()
                             .pl(px(12.))
                             .text_color(c.accent)
+                            .when(problems, |d| {
+                                d.cursor_pointer().on_click(cx.listener(|w, _, _, cx| {
+                                    w.show_problems(cx);
+                                }))
+                            })
                             .child(notice)
                     })),
             )
