@@ -115,10 +115,10 @@ pub struct WorkspaceWindow {
     views: HashMap<String, Entity<TerminalView>>,
     /// Terminals this window asked for: each selected as soon as its tab appears.
     pending: HashSet<String>,
-    /// New tabs asked for so far, and the latest of them whose reply was adopted: replies can
-    /// come back out of order, and an older one must not take the selection from a newer one.
-    asked: u64,
-    adopted: u64,
+    /// The last new tab whose reply was adopted. Replies, and the order the core creates the
+    /// terminals in, can differ from the order they were asked in: a reply never takes the
+    /// selection from an adopted tab further right.
+    adopted: Option<String>,
     /// The pane the keyboard focus was last given to: focus moves only when this changes.
     last_focused: Option<String>,
     /// Counts the connections to the core: work started on an older one is dropped.
@@ -210,8 +210,7 @@ impl WorkspaceWindow {
             settings,
             views: HashMap::new(),
             pending: HashSet::new(),
-            asked: 0,
-            adopted: 0,
+            adopted: None,
             last_focused: None,
             generation: 0,
             reconnecting: None,
@@ -760,6 +759,23 @@ impl WorkspaceWindow {
         }
     }
 
+    /// Another new tab already adopted sits right of `address`'s tab: it keeps the selection.
+    fn adopted_further_right(&self, address: &str) -> bool {
+        let index = |a: &str| {
+            let tab = self.workspace.tab_of(a)?;
+            self.workspace.tabs.iter().position(|t| t.id == tab.id)
+        };
+        let Some(adopted) = self.adopted.as_deref().filter(|a| *a != address) else {
+            return false;
+        };
+        match (index(adopted), index(address)) {
+            (Some(a), Some(b)) => a > b,
+            // Still on its way: its tab will open last.
+            (None, _) => self.pending.contains(adopted),
+            (Some(_), None) => false,
+        }
+    }
+
     /// Starts a login shell in the focused pane's folder (else home): in a new tab, or beside the
     /// focused pane when `split` says how. Focused once it exists.
     pub(crate) fn run_shell(
@@ -782,20 +798,17 @@ impl WorkspaceWindow {
             ..RunRequest::default()
         };
         let client = self.client.clone();
-        self.asked = self.asked.wrapping_add(1);
-        let ticket = self.asked;
         cx.spawn_in(window, async move |this, cx| {
             let Ok(info) = client.run(request).await else {
                 return;
             };
             let _ = this.update_in(cx, |w, window, cx| match split {
                 Some(dir) => w.select_with(window, cx, |ws| ws.split_focused(dir, &info.address)),
-                None if ticket > w.adopted => {
-                    w.adopted = ticket;
+                None if w.adopted_further_right(&info.address) => {}
+                None => {
+                    w.adopted = Some(info.address.clone());
                     w.adopt(&info.address, window, cx);
                 }
-                // A newer tab already took the selection: this one opens behind it.
-                None => {}
             });
         })
         .detach();
