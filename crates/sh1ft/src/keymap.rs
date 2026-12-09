@@ -125,8 +125,9 @@ pub fn default_bindings() -> Vec<(&'static str, Command)> {
         ("cmd-ctrl-up", "resize_up"),
         ("cmd-ctrl-right", "resize_right"),
         ("cmd-shift-enter", "zoom"),
-        ("cmd-shift-]", "next_tab"),
-        ("cmd-shift-[", "prev_tab"),
+        // GPUI names a shifted symbol by the character it types: cmd-shift-] is cmd-}.
+        ("cmd-}", "next_tab"),
+        ("cmd-{", "prev_tab"),
         ("ctrl-tab", "next_tab"),
         ("ctrl-shift-tab", "prev_tab"),
         ("cmd-f", "search"),
@@ -135,7 +136,7 @@ pub fn default_bindings() -> Vec<(&'static str, Command)> {
         ("cmd-c", "copy"),
         ("cmd-v", "paste"),
         ("cmd-,", "settings"),
-        ("cmd-shift-,", "reload_config"),
+        ("cmd-<", "reload_config"),
         ("cmd-q", "quit"),
     ];
     const TABS: [&str; 9] = [
@@ -220,17 +221,57 @@ pub fn bindings_for(config: &Config) -> Vec<(String, Command)> {
     bindings
 }
 
-/// Binds the keys for `config`, replacing every earlier binding: run again on each reload.
+/// Binds the keys for `config`, replacing every earlier binding: run again on each reload and
+/// each keyboard layout change.
 pub fn install(cx: &mut App, config: &Config) {
     cx.clear_key_bindings();
-    let bindings: Vec<KeyBinding> = bindings_for(config)
+    let mapper = cx.keyboard_mapper().clone();
+    let table = mapper.get_key_equivalents();
+    let bindings = key_bindings(config, &|c| table.and_then(|t| t.get(&c).copied()));
+    cx.bind_keys(bindings);
+}
+
+/// The key bindings for `config`. A default binding moves to the key at the same place on the
+/// current layout, as Ghostty's physical keys do (`cmd-1` is `cmd-&` on a French Mac); a
+/// user's `keybind` stays the character it names.
+pub fn key_bindings(config: &Config, equivalent: &dyn Fn(char) -> Option<char>) -> Vec<KeyBinding> {
+    let defaults = default_bindings();
+    bindings_for(config)
         .into_iter()
         .filter_map(|(key, command)| {
-            let action = command.into_action();
-            KeyBinding::load(&key, action, None, false, None, &DummyKeyboardMapper).ok()
+            let is_default = defaults.iter().any(|(k, _)| *k == key);
+            let key = if is_default {
+                on_layout(&key, equivalent)
+            } else {
+                key
+            };
+            KeyBinding::load(
+                &key,
+                command.into_action(),
+                None,
+                false,
+                None,
+                &DummyKeyboardMapper,
+            )
+            .ok()
         })
-        .collect();
-    cx.bind_keys(bindings);
+        .collect()
+}
+
+/// `keystroke` with its key, when one character, swapped for the layout's equivalent.
+fn on_layout(keystroke: &str, equivalent: &dyn Fn(char) -> Option<char>) -> String {
+    let (mods, key) = match keystroke.rsplit_once('-') {
+        // `cmd--` would split on its own key: only a key after a dash is a key.
+        Some((mods, "")) => (keystroke.strip_suffix('-').unwrap_or(mods), "-"),
+        Some((mods, key)) => (mods, key),
+        None => ("", keystroke),
+    };
+    let mut chars = key.chars();
+    match (chars.next().and_then(equivalent), chars.next()) {
+        (Some(to), None) if mods.is_empty() => to.to_string(),
+        (Some(to), None) => format!("{mods}-{to}"),
+        _ => keystroke.to_owned(),
+    }
 }
 
 /// A key as macOS menus show it: `cmd-shift-d` is `⇧⌘D`.
@@ -514,7 +555,9 @@ mod tests {
     use sh1ft_config::{BindAction, Config, Trigger};
 
     use super::*;
-    use crate::window::{GotoTab, NewTab, ResizeLeft, SplitRight, Zoom};
+    use crate::window::{
+        GotoTab, NewTab, NextTab, PrevTab, ReloadConfig, ResizeLeft, SplitRight, Zoom,
+    };
 
     fn key(text: &str) -> Keystroke {
         Keystroke::parse(text).unwrap()
@@ -723,8 +766,8 @@ mod tests {
             "cmd-ctrl-up",
             "cmd-ctrl-right",
             "cmd-shift-enter",
-            "cmd-shift-]",
-            "cmd-shift-[",
+            "cmd-}",
+            "cmd-{",
             "ctrl-tab",
             "ctrl-shift-tab",
             "cmd-1",
@@ -742,7 +785,7 @@ mod tests {
             "cmd-c",
             "cmd-v",
             "cmd-,",
-            "cmd-shift-,",
+            "cmd-<",
             "cmd-q",
         ];
         let bound: Vec<Keystroke> = default_bindings().iter().map(|(k, _)| key(k)).collect();
@@ -780,6 +823,39 @@ mod tests {
                 .any(|(s, c)| key(s) == key("cmd-t") && runs_command(c, &NewTab)),
             "an ignored Ghostty action leaves the default"
         );
+    }
+
+    /// The French layout's key equivalents GPUI reads on macOS, for the keys sh1ft binds.
+    fn french(c: char) -> Option<char> {
+        [('1', '&'), ('2', 'é'), ('{', '¨'), ('}', '*'), ('<', '.')]
+            .into_iter()
+            .find_map(|(from, to)| (from == c).then_some(to))
+    }
+
+    fn fires(bindings: &[KeyBinding], typed: &str, action: &dyn gpui::Action) -> bool {
+        let typed = key(typed);
+        bindings.iter().any(|b| {
+            b.match_keystrokes(std::slice::from_ref(&typed)) == Some(false)
+                && b.action().partial_eq(action)
+        })
+    }
+
+    /// GPUI reports cmd-shift-] as cmd-} and, on a French Mac, cmd with the & key as cmd-&.
+    #[test]
+    fn default_shortcuts_fire_as_gpui_reports_them_on_us_and_french_layouts() {
+        let us = key_bindings(&Config::default(), &|_| None);
+        assert!(fires(&us, "cmd-}", &NextTab));
+        assert!(fires(&us, "cmd-{", &PrevTab));
+        assert!(fires(&us, "cmd-<", &ReloadConfig));
+        assert!(fires(&us, "cmd-1", &GotoTab(0)));
+        let fr = key_bindings(&Config::default(), &french);
+        assert!(fires(&fr, "cmd-&", &GotoTab(0)));
+        assert!(fires(&fr, "cmd-é", &GotoTab(1)));
+        assert!(fires(&fr, "cmd-*", &NextTab));
+        assert!(fires(&fr, "cmd-¨", &PrevTab));
+        assert!(fires(&fr, "cmd-.", &ReloadConfig));
+        assert!(fires(&fr, "cmd-t", &NewTab));
+        assert!(fires(&fr, "cmd-,", &crate::window::OpenSettings));
     }
 
     fn runs_command(command: &Command, action: &dyn gpui::Action) -> bool {

@@ -51,4 +51,14 @@ fn load_config(cx: &mut App) {
     let config = sh1ft_config::load(&sources);
     let dark = sh1ft::appearance::is_dark(cx.window_appearance());
     sh1ft::appearance::install(cx, config, sources, dark);
+    // The default shortcuts follow the keys' places: a new layout moves them.
+    cx.on_keyboard_layout_change(|cx| {
+        if let Some(config) = cx
+            .try_global::<sh1ft::appearance::ConfigState>()
+            .map(|s| s.config.clone())
+        {
+            sh1ft::keymap::install(cx, &config);
+        }
+    })
+    .detach();
 }
