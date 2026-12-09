@@ -48,7 +48,7 @@ impl Entry {
 }
 
 /// The actions the palette offers, by binding name, with their label.
-pub(crate) const ACTIONS: [(&str, &str); 27] = [
+pub(crate) const ACTIONS: [(&str, &str); 28] = [
     ("new_tab", "New Tab"),
     ("split_right", "Split Right"),
     ("split_down", "Split Down"),
@@ -70,6 +70,7 @@ pub(crate) const ACTIONS: [(&str, &str); 27] = [
     ("copy", "Copy"),
     ("paste", "Paste"),
     ("reload_config", "Reload Config"),
+    ("open_keymap", "Open Keymap File"),
     ("settings", "Settings"),
     ("quit", "Quit sh1ft"),
     ("next_waiting", "Go to Next Agent Waiting"),
@@ -164,13 +165,8 @@ pub enum Shown {
     Problems(Vec<Problem>),
 }
 
-/// The first lines of a config file sh1ft creates.
-const CONFIG_HEADER: &str = "# sh1ft config, read after Ghostty's own files, in Ghostty's syntax.\n\
-# Every Ghostty option sh1ft knows works here: https://ghostty.org/docs/config/reference\n\
-# sh1ft's own keys: keymap = prefix, prefix = ctrl+a, prefix-bind = <key>=<action>.\n";
-
-/// Creates the config file with its header when it does not exist; leaves one that does.
-pub fn ensure_config_file(path: &Path) -> io::Result<()> {
+/// Creates a config file with `starter` in it when it does not exist; leaves one that does.
+pub fn ensure_config_file(path: &Path, starter: &str) -> io::Result<()> {
     if path.exists() {
         return Ok(());
     }
@@ -181,7 +177,7 @@ pub fn ensure_config_file(path: &Path) -> io::Result<()> {
         .write(true)
         .create_new(true)
         .open(path)
-        .and_then(|mut f| io::Write::write_all(&mut f, CONFIG_HEADER.as_bytes()))
+        .and_then(|mut f| io::Write::write_all(&mut f, starter.as_bytes()))
 }
 
 /// A `file://` URL for a path, every byte but the unreserved ones and `/` escaped.
@@ -293,11 +289,10 @@ fn problems(list: &[Problem], c: &Chrome) -> Div {
                 .child("Config problems"),
         )
         .children(list.iter().map(|p| {
-            let place = match (&p.file, p.line) {
-                (Some(file), Some(line)) => format!("{}:{line}", file.display()),
-                (Some(file), None) => file.display().to_string(),
-                _ => String::new(),
-            };
+            let place = p
+                .file
+                .as_ref()
+                .map_or_else(String::new, |file| file.display().to_string());
             div()
                 .flex()
                 .flex_col()
@@ -379,16 +374,17 @@ mod tests {
     }
 
     #[test]
-    fn the_config_file_is_created_once_with_its_header() {
+    fn the_config_file_is_created_once_with_its_starter() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("sh1ft/config");
-        ensure_config_file(&path).unwrap();
-        let text = std::fs::read_to_string(&path).unwrap();
-        assert_eq!(text.lines().count(), 3);
-        assert!(text.lines().all(|l| l.starts_with('#')));
-        std::fs::write(&path, "font-size = 14\n").unwrap();
-        ensure_config_file(&path).unwrap();
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "font-size = 14\n");
+        let path = dir.path().join("sh1ft/settings.json");
+        ensure_config_file(&path, "{}\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{}\n");
+        std::fs::write(&path, "{ \"font\": {} }\n").unwrap();
+        ensure_config_file(&path, "{}\n").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "{ \"font\": {} }\n"
+        );
     }
 
     #[test]

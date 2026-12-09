@@ -1,64 +1,121 @@
 # Configuration
 
-sh1ft reads Ghostty's config files, then its own, all in Ghostty's syntax (`key = value`, `#`
-comments, `config-file` includes). The parser lives in `crates/sh1ft-config`; it never writes a
-file, and a value it cannot use becomes a problem, never an error.
+sh1ft has its own config, independent of Ghostty's: three kinds of JSON file under
+`$XDG_CONFIG_HOME/sh1ft` (`~/.config/sh1ft` without the variable), shaped like Zed's. The reader
+lives in `crates/sh1ft-config`. Comments and trailing commas are accepted
+(`serde_json_lenient`). Reading writes nothing, and a value sh1ft cannot use becomes a problem
+that keeps its default: the rest of the file still applies.
 
-## Files and layering
-
-Read in this order, each one over the ones before (`Sources::for_home`):
-
-1. `$XDG_CONFIG_HOME/ghostty/config`, then `config.ghostty` (`~/.config` without the variable)
-2. `~/Library/Application Support/com.mitchellh.ghostty/config`, then `config.ghostty`
-3. `$XDG_CONFIG_HOME/sh1ft/config`: sh1ft's own file, read last
-
-Themes are looked up in `sh1ft/themes`, `ghostty/themes`, Ghostty.app's bundled themes, then the
-built-in `sh1ft-light` and `sh1ft-dark`.
-
-sh1ft writes only its own file, and only when the user asks: "Open config file" in the palette
-creates it with a three-line comment header if missing, then opens it in the default editor.
-
-The config reloads with `cmd-shift-,` (`reload_config`, `⌘⇧;` on a French Mac) and each time the window comes back to
-the front if a file changed (modification times are kept per file).
-
-## Ghostty keys sh1ft uses
-
-| Key | Notes |
+| File | What |
 | --- | --- |
-| `font-family` | The first line of a file is the font; Ghostty's extra lines (fallbacks) are skipped |
-| `font-size` | 4 to 200, default 13 |
-| `adjust-cell-height` | Points or `%` |
-| `theme` | One name, or `light:<name>,dark:<name>`; follows the system appearance |
-| `background`, `foreground`, `cursor-color`, `selection-background`, `selection-foreground`, `palette` | Over the theme |
-| `background-opacity` | 0 to 1 |
-| `background-blur`, `background-blur-radius` | On or off only. `macos-glass-regular` and `macos-glass-clear` put real Liquid Glass (macOS 26) under each terminal card, tinted with the theme background at `background-opacity`; below 1 only, else a plain blur |
-| `window-padding-x`, `window-padding-y` | Points |
-| `cursor-style`, `cursor-style-blink`, `cursor-opacity` | `block_hollow` draws as `block` |
-| `copy-on-select` | `true` and `clipboard` both copy to the clipboard: macOS has no primary selection |
-| `clipboard-write` | OSC 52; `ask` means `deny` (no prompt yet) |
-| `clipboard-paste-protection` | A multi-line paste without bracketed paste waits for Paste or Cancel |
-| `scrollback-limit` | Ghostty counts bytes; sh1ft keeps `bytes / 100` lines, 1 000 to 100 000 |
-| `keybind` | Triggers and actions from the list below; others are Ghostty's and skipped silently |
+| `settings.json` | Every setting, grouped by key (below) |
+| `keymap.json` | Bindings, in blocks by context |
+| `themes/<name>.json` | A theme, terminal colors only; wins over a built-in theme of the same name |
+| `schemas/*.json` | Written by sh1ft for editors: `settings.json`, `keymap.json`, `theme.json` |
 
-Every other Ghostty key is skipped without a problem: the file is Ghostty's first.
+Built-in themes: `sh1ft-dark`, `sh1ft-light`, `catppuccin-latte`, `catppuccin-frappe`,
+`catppuccin-macchiato`, `catppuccin-mocha` (`crates/sh1ft-config/src/themes`).
 
-## sh1ft keys
+The `config` file sh1ft read before, in Ghostty's syntax, is no longer read: while it exists it is
+a problem that says so. Ghostty's own files are not read at all.
 
-Only read from sh1ft's own file. In that file an unknown action or a bad value is a problem.
+"Open Config File" and "Open Keymap File" in the palette create the file when missing (pointing
+to its schema), write the schemas, then open the file in the default editor. At startup the
+schemas are written again when the folder exists, each one only when its text changed.
+
+The config reloads with `cmd-shift-,` (`reload_config`, `⌘⇧;` on a French Mac) and each time the
+window comes back to the front if a file changed (modification times are kept per file, the
+theme files named in `theme` included).
+
+## Reading one value at a time
+
+The structs in `settings.rs` are the file's only description: their serde shape is the reader and
+their `schemars` derive is the schema, doc comments included. `lenient::read` tries each value
+alone against the struct, inside an otherwise empty tree: a value refused is dropped with its
+path (`font.size: invalid type...`) and an unknown key too (`deny_unknown_fields`). Ranges and
+colors are checked after, field by field. A file that is not JSON at all is one problem and
+applies nothing; the other files still apply.
+
+## settings.json
+
+```jsonc
+{
+  "$schema": "./schemas/settings.json",
+  "font": { "family": "JetBrains Mono", "size": 14, "line_height": 2 },
+  "theme": { "mode": "system", "light": "catppuccin-latte", "dark": "catppuccin-macchiato" },
+  "colors": { "background": "#1e1e2e", "palette": { "1": "#ff5555" } },
+  "window": { "opacity": 0.75, "background": "glass", "padding": [10, 8] },
+  "cursor": { "style": "bar", "blink": true, "opacity": 0.8 },
+  "clipboard": { "copy_on_select": true, "osc52_write": true, "paste_protection": true },
+  "scrollback_lines": 10000,
+  "keymap": { "mode": "prefix", "prefix": "ctrl-a", "repeat_ms": 500 }
+}
+```
 
 | Key | Default | Notes |
 | --- | --- | --- |
-| `keymap` | `default` | `default` (cmd keys) or `prefix` (tmux-style) |
-| `prefix` | `ctrl+a` | The prefix key in `prefix` mode |
-| `prefix-repeat-ms` | `500` | How long a resize bind takes another resize key without the prefix |
-| `prefix-bind` | see below | `key=action`; `prefix-bind = clear` drops the defaults first |
+| `font.family` | system monospace | An installed family; case, spaces, `-` and `_` ignored |
+| `font.size` | `13` | 4 to 200 |
+| `font.line_height` | `0` | Points to add to each line, or a percentage such as `"10%"` |
+| `theme` | `sh1ft-light` / `sh1ft-dark` | A name, or `{ mode, light, dark }`; `mode` is `system` (follows macOS), `light` or `dark` |
+| `colors` | none | `background`, `foreground`, `cursor`, `selection_background`, `selection_foreground`, and `palette` by index (`"0"` to `"255"`), over the theme |
+| `window.opacity` | `1` | 0 to 1 |
+| `window.background` | `opaque` | Under a translucent background: `opaque`, `blur`, `glass`, `glass_clear`. The glass ones put real Liquid Glass (macOS 26) under each terminal card, tinted with the theme background at `window.opacity`; below 1 only |
+| `window.padding` | `[8, 6]` | `[horizontal, vertical]` points, 0 to 200 |
+| `cursor.style` | `block` | `block`, `bar`, `underline` |
+| `cursor.blink`, `cursor.opacity` | `true`, `1` | |
+| `clipboard.copy_on_select` | `false` | Copies the selection to the clipboard |
+| `clipboard.osc52_write` | `true` | Programs may write the clipboard |
+| `clipboard.paste_protection` | `true` | A multi-line paste without bracketed paste waits for Paste or Cancel |
+| `scrollback_lines` | `10000` | 1 000 to 100 000 |
+| `keymap.mode` | `default` | `default` (cmd keys) or `prefix` (tmux-style, cmd keys kept) |
+| `keymap.prefix` | `ctrl-a` | The prefix key, in keymap syntax |
+| `keymap.repeat_ms` | `500` | How long a resize key repeats without the prefix again |
+
+## keymap.json
+
+```jsonc
+// Schema: ./schemas/keymap.json
+[
+  { "context": "Workspace", "bindings": { "cmd-k": "zoom", "cmd-d": null } },
+  { "context": "Prefix", "bindings": { "y": ["send_text", "yes\n"], "-": "split_down" } }
+]
+```
+
+- `Workspace` binds direct keys, `Prefix` the keys after the prefix. Each binding goes over the
+  defaults: `null` removes the default of that key.
+- A key is GPUI's syntax: modifiers (`cmd`, `ctrl`, `alt`, `shift`) and the key joined by `-`
+  (`cmd-shift-p`, `alt-enter`); `cmd--` is cmd and minus, `-` alone is minus. A key is one
+  character (case kept: `H` is shift-h) or `enter`, `escape`, `tab`, `space`, `backspace`,
+  `delete`, `insert`, the arrows, `home`, `end`, `pageup`, `pagedown`, `f1` to `f12`.
+- A top-level array cannot hold `$schema`: the starter file names the schema in a comment, and
+  an editor needs it set once by hand for completion.
 
 ## Actions
 
 `new_tab`, `close_pane`, `close_tab`, `split_right`, `split_down`, `focus_left|down|up|right`,
-`resize_left|down|up|right`, `zoom`, `next_tab`, `prev_tab`, `goto_tab:N` (1 to 10),
-`copy_mode`, `search`, `palette`, `copy`, `paste`, `reload_config`, `open_config`, `settings`,
-`quit`, `next_waiting`, `toggle_sidebar_view`, `toggle_pin`, `keep_awake`, plus `text:<string>` (Zig escapes, as in Ghostty) and `unbind`.
+`resize_left|down|up|right`, `zoom`, `next_tab`, `prev_tab`, `copy_mode`, `search`, `palette`,
+`copy`, `paste`, `reload_config`, `open_config`, `open_keymap`, `settings`, `quit`,
+`next_waiting`, `toggle_sidebar_view`, `toggle_pin`, `keep_awake`; `["goto_tab", N]` (1 to 10)
+and `["send_text", "..."]` (JSON escapes).
+
+## Themes
+
+```json
+{
+  "$schema": "../schemas/theme.json",
+  "name": "Nord",
+  "appearance": "dark",
+  "colors": {
+    "background": "#2e3440", "foreground": "#d8dee9", "cursor": "#d8dee9",
+    "selection_background": "#4c566a", "selection_foreground": "#eceff4",
+    "palette": ["#3b4252", "#bf616a", "..."]
+  }
+}
+```
+
+The file name without `.json` is the name settings use. A color a theme lacks or gets wrong is
+the default theme's for that appearance; a theme not found is the default with a problem.
 
 ## Default mode
 
@@ -82,7 +139,7 @@ Only read from sh1ft's own file. In that file an unknown action or a bad value i
 
 These default keys sit where Ghostty's do on a US keyboard, and move with the key on another
 layout: on a French Mac `cmd-1` is `⌘&`, `cmd-shift-]` is `⌘⇧$` and `cmd-shift-,` is `⌘⇧;`
-(GPUI's key equivalents, `keymap::key_bindings`). A `keybind` from a config file stays the
+(GPUI's key equivalents, `keymap::key_bindings`). A binding from `keymap.json` stays the
 character it names. The bindings are installed again when the keyboard layout changes.
 
 ## Prefix mode
@@ -112,6 +169,6 @@ while it waits.
 
 ## Problems
 
-Problems carry a file and a line. The header shows "N config problems" on the right while there
+Problems carry their file and, inside it, the path of the value (`font.size: ...`). The header shows "N config problems" on the right while there
 are any (the core reconnecting notice takes its place meanwhile); a click on it, or "Show Config
 Problems (N)" in the palette, lists them. The config keeps every other value.

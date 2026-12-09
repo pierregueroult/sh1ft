@@ -1,31 +1,67 @@
-//! Theme files: colors only, looked up in folders, then among the built-in themes.
+//! Themes: `themes/<name>.json` files, then the built-in ones. Terminal colors only.
 
 use std::path::{Path, PathBuf};
 
-use crate::parse::{entries, read_bounded};
-use crate::{Colors, Problem, Rgb};
+use schemars::JsonSchema;
+use serde::Deserialize;
+
+use crate::settings::{ColorOverrides, ColorText};
+use crate::{Colors, Problem, Rgb, lenient, read_bounded};
 
 /// The themes sh1ft ships, by name.
 pub const BUILT_IN: &[(&str, &str)] = &[
-    ("sh1ft-dark", include_str!("themes/sh1ft-dark.conf")),
-    ("sh1ft-light", include_str!("themes/sh1ft-light.conf")),
+    ("sh1ft-dark", include_str!("themes/sh1ft-dark.json")),
+    ("sh1ft-light", include_str!("themes/sh1ft-light.json")),
     (
         "catppuccin-latte",
-        include_str!("themes/catppuccin-latte.conf"),
+        include_str!("themes/catppuccin-latte.json"),
     ),
     (
         "catppuccin-frappe",
-        include_str!("themes/catppuccin-frappe.conf"),
+        include_str!("themes/catppuccin-frappe.json"),
     ),
     (
         "catppuccin-macchiato",
-        include_str!("themes/catppuccin-macchiato.conf"),
+        include_str!("themes/catppuccin-macchiato.json"),
     ),
     (
         "catppuccin-mocha",
-        include_str!("themes/catppuccin-mocha.conf"),
+        include_str!("themes/catppuccin-mocha.json"),
     ),
 ];
+
+/// A theme file.
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct ThemeFile {
+    /// The schema this file follows, for editors.
+    #[serde(rename = "$schema")]
+    pub schema: Option<String>,
+    /// The name to show. The file name, without `.json`, is the one settings use.
+    pub name: Option<String>,
+    /// Whether the theme is light or dark.
+    pub appearance: Option<Appearance>,
+    pub colors: ThemeColors,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum Appearance {
+    Light,
+    Dark,
+}
+
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct ThemeColors {
+    pub background: Option<ColorText>,
+    pub foreground: Option<ColorText>,
+    pub cursor: Option<ColorText>,
+    pub selection_background: Option<ColorText>,
+    pub selection_foreground: Option<ColorText>,
+    /// The palette from slot 0: 16 colors usually, up to 256.
+    pub palette: Vec<ColorText>,
+}
 
 /// `#rrggbb`, `rrggbb`, `#rgb`.
 pub fn parse_color(text: &str) -> Result<Rgb, String> {
@@ -42,93 +78,157 @@ pub fn parse_color(text: &str) -> Result<Rgb, String> {
     }
 }
 
-/// Applies one color key to `colors`; `Ok(false)` when the key is not a color key.
-pub fn apply_color(colors: &mut Colors, key: &str, value: &str) -> Result<bool, String> {
-    let slot = match key {
-        "background" => &mut colors.background,
-        "foreground" => &mut colors.foreground,
-        "cursor-color" => &mut colors.cursor,
-        "selection-background" => &mut colors.selection_background,
-        "selection-foreground" => &mut colors.selection_foreground,
-        "palette" => {
-            let (index, color) = value
-                .split_once('=')
-                .ok_or_else(|| format!("palette takes N=#rrggbb, got {value:?}"))?;
-            let index: u8 = index
-                .trim()
-                .parse()
-                .map_err(|_| format!("palette index 0 to 255, got {index:?}"))?;
-            colors.palette[usize::from(index)] = Some(parse_color(color)?);
-            return Ok(true);
+/// Sets `slot` from `text`, or tells why not.
+fn set(slot: &mut Option<Rgb>, text: Option<&ColorText>, path: &str, problems: &mut Vec<String>) {
+    if let Some(ColorText(text)) = text {
+        match parse_color(text) {
+            Ok(color) => *slot = Some(color),
+            Err(error) => problems.push(format!("{path}: {error}")),
         }
-        _ => return Ok(false),
-    };
-    *slot = if value.is_empty() {
-        None
-    } else {
-        Some(parse_color(value)?)
-    };
-    Ok(true)
+    }
 }
 
-/// A theme file's colors; other keys and bad lines are ignored.
-pub fn colors_of(text: &str) -> Colors {
+/// The five named colors, the same in settings and theme files.
+struct Named<'a> {
+    background: Option<&'a ColorText>,
+    foreground: Option<&'a ColorText>,
+    cursor: Option<&'a ColorText>,
+    selection_background: Option<&'a ColorText>,
+    selection_foreground: Option<&'a ColorText>,
+}
+
+impl Named<'_> {
+    fn apply(&self, into: &mut Colors, problems: &mut Vec<String>) {
+        set(
+            &mut into.background,
+            self.background,
+            "colors.background",
+            problems,
+        );
+        set(
+            &mut into.foreground,
+            self.foreground,
+            "colors.foreground",
+            problems,
+        );
+        set(&mut into.cursor, self.cursor, "colors.cursor", problems);
+        set(
+            &mut into.selection_background,
+            self.selection_background,
+            "colors.selection_background",
+            problems,
+        );
+        set(
+            &mut into.selection_foreground,
+            self.selection_foreground,
+            "colors.selection_foreground",
+            problems,
+        );
+    }
+}
+
+/// The settings' `colors` into `overrides`; the palette by index.
+pub(crate) fn apply_overrides(
+    from: &ColorOverrides,
+    overrides: &mut Colors,
+    problems: &mut Vec<String>,
+) {
+    Named {
+        background: from.background.as_ref(),
+        foreground: from.foreground.as_ref(),
+        cursor: from.cursor.as_ref(),
+        selection_background: from.selection_background.as_ref(),
+        selection_foreground: from.selection_foreground.as_ref(),
+    }
+    .apply(overrides, problems);
+    for (index, color) in &from.palette {
+        let path = format!("colors.palette.{index}");
+        match index.parse::<u8>() {
+            Ok(slot) => set(
+                &mut overrides.palette[usize::from(slot)],
+                Some(color),
+                &path,
+                problems,
+            ),
+            Err(_) => problems.push(format!("{path}: a palette index is 0 to 255")),
+        }
+    }
+}
+
+/// A theme file's colors, and what in it could not be used.
+fn colors_of(text: &str) -> Result<(Colors, Vec<String>), String> {
+    let (file, mut problems) = lenient::read::<ThemeFile>(lenient::parse(text)?);
     let mut colors = Colors::default();
-    for entry in entries(text, Path::new("theme")).0 {
-        let _ = apply_color(&mut colors, &entry.key, &entry.value);
+    let c = &file.colors;
+    Named {
+        background: c.background.as_ref(),
+        foreground: c.foreground.as_ref(),
+        cursor: c.cursor.as_ref(),
+        selection_background: c.selection_background.as_ref(),
+        selection_foreground: c.selection_foreground.as_ref(),
     }
-    colors
+    .apply(&mut colors, &mut problems);
+    if c.palette.len() > 256 {
+        problems.push("colors.palette: 256 colors at most".into());
+    }
+    for (slot, color) in c.palette.iter().take(256).enumerate() {
+        let path = format!("colors.palette.{slot}");
+        set(&mut colors.palette[slot], Some(color), &path, &mut problems);
+    }
+    Ok((colors, problems))
 }
 
-/// The names tried for `name`: as written, then with `.conf` added or removed.
-fn candidates(name: &str) -> Vec<String> {
-    let mut names = vec![name.to_owned()];
-    match name.strip_suffix(".conf") {
-        Some(bare) => names.push(bare.to_owned()),
-        None => names.push(format!("{name}.conf")),
-    }
-    names
+/// The file a theme name reads in `dir`.
+pub(crate) fn file_of(name: &str, dir: &Path) -> PathBuf {
+    dir.join(format!(
+        "{}.json",
+        name.strip_suffix(".json").unwrap_or(name)
+    ))
 }
 
-/// The theme named `name`: a path when it holds a `/`, else from the folders in order, then the
-/// built-in ones.
-pub fn find(name: &str, dirs: &[PathBuf]) -> Option<Colors> {
-    if name.contains('/') {
-        return read_bounded(Path::new(name)).ok().map(|t| colors_of(&t));
-    }
-    let names = candidates(name);
-    for dir in dirs {
-        for candidate in &names {
-            if let Ok(text) = read_bounded(&dir.join(candidate)) {
-                return Some(colors_of(&text));
-            }
-        }
-    }
-    names.iter().find_map(|candidate| {
-        BUILT_IN
-            .iter()
-            .find(|(builtin, _)| builtin == candidate)
-            .map(|(_, text)| colors_of(text))
-    })
+fn built_in(name: &str) -> Option<Colors> {
+    let name = name.strip_suffix(".json").unwrap_or(name);
+    BUILT_IN
+        .iter()
+        .find(|(builtin, _)| *builtin == name)
+        .and_then(|(_, text)| colors_of(text).ok())
+        .map(|(colors, _)| colors)
 }
 
 /// The built-in default for an appearance.
 pub fn default_theme(dark: bool) -> Colors {
-    let name = if dark { "sh1ft-dark" } else { "sh1ft-light" };
-    find(name, &[]).expect("built-in theme")
+    built_in(if dark { "sh1ft-dark" } else { "sh1ft-light" }).expect("built-in theme")
 }
 
-/// `find`, or the default for that appearance with a problem.
-pub fn find_or_default(name: &str, dark: bool, dirs: &[PathBuf]) -> (Colors, Option<Problem>) {
-    match find(name, dirs) {
-        Some(colors) => (colors, None),
-        None => (
-            default_theme(dark),
-            Some(Problem {
-                file: None,
-                line: None,
-                message: format!("theme not found: {name}"),
-            }),
-        ),
+/// The theme named `name` from `dir`, then the built-in ones; else the default for that
+/// appearance. A file's problems come back with it; a color it lacks or got wrong is the
+/// default theme's.
+pub fn find_or_default(name: &str, dark: bool, dir: &Path) -> (Colors, Vec<Problem>) {
+    let path = file_of(name, dir);
+    let problem = |message: String| Problem {
+        file: Some(path.clone()),
+        message,
+    };
+    match read_bounded(&path) {
+        Ok(text) => match colors_of(&text) {
+            Ok((colors, problems)) => (
+                default_theme(dark).layered(&colors),
+                problems.into_iter().map(problem).collect(),
+            ),
+            Err(error) => (
+                default_theme(dark),
+                vec![problem(format!("theme {name:?} is not JSON: {error}"))],
+            ),
+        },
+        Err(_) => match built_in(name) {
+            Some(colors) => (colors, Vec::new()),
+            None => (
+                default_theme(dark),
+                vec![Problem {
+                    file: None,
+                    message: format!("theme not found: {name}"),
+                }],
+            ),
+        },
     }
 }

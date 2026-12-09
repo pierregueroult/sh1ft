@@ -10,9 +10,9 @@ use sh1ft_term::{Copy, Paste};
 
 use crate::window::{
     ClosePane, CloseTab, CopyMode, FocusDown, FocusLeft, FocusRight, FocusUp, GotoTab, KeepAwake,
-    NewTab, NextTab, NextWaiting, OpenConfig, OpenSettings, Palette, PrevTab, Quit, ReloadConfig,
-    ResizeDown, ResizeLeft, ResizeRight, ResizeUp, Search, SendText, SplitDown, SplitRight,
-    TogglePin, ToggleSidebarView, Zoom,
+    NewTab, NextTab, NextWaiting, OpenConfig, OpenKeymap, OpenSettings, Palette, PrevTab, Quit,
+    ReloadConfig, ResizeDown, ResizeLeft, ResizeRight, ResizeUp, Search, SendText, SplitDown,
+    SplitRight, TogglePin, ToggleSidebarView, Zoom,
 };
 
 /// What a key does.
@@ -86,6 +86,7 @@ fn action(name: &str, arg: Option<u32>) -> Option<Box<dyn Action>> {
         "paste" => Box::new(Paste),
         "reload_config" => Box::new(ReloadConfig),
         "open_config" => Box::new(OpenConfig),
+        "open_keymap" => Box::new(OpenKeymap),
         "settings" => Box::new(OpenSettings),
         "quit" => Box::new(Quit),
         "next_waiting" => Box::new(NextWaiting),
@@ -96,12 +97,12 @@ fn action(name: &str, arg: Option<u32>) -> Option<Box<dyn Action>> {
     })
 }
 
-/// The command a binding runs; None for `unbind` and the Ghostty actions sh1ft does not do.
+/// The command a binding runs; None for `null`, which only removes a default.
 pub fn command(bind: &BindAction) -> Option<Command> {
     match bind {
         BindAction::Action(name, arg) => action(name, *arg).map(Command::Action),
         BindAction::Text(text) => Some(Command::Text(text.clone())),
-        BindAction::Unbind | BindAction::Ignored(_) => None,
+        BindAction::Unbind => None,
     }
 }
 
@@ -217,9 +218,6 @@ pub fn bindings_for(config: &Config) -> Vec<(String, Command)> {
         .map(|(key, command)| (key.to_owned(), command))
         .collect();
     for (trigger, bind) in &config.keybinds {
-        if matches!(bind, BindAction::Ignored(_)) {
-            continue;
-        }
         let keystroke = trigger.to_gpui();
         let Ok(parsed) = Keystroke::parse(&keystroke) else {
             continue;
@@ -415,10 +413,8 @@ impl Prefix {
 
     pub fn from_config(config: &Config) -> Prefix {
         let mut binds = HashMap::new();
-        if !config.clear_prefix_defaults {
-            for (key, command, repeat) in prefix_defaults() {
-                binds.insert(key.to_owned(), (command, repeat));
-            }
+        for (key, command, repeat) in prefix_defaults() {
+            binds.insert(key.to_owned(), (command, repeat));
         }
         for (trigger, bind) in &config.prefix_binds {
             let key = trigger_key(trigger);
@@ -606,7 +602,7 @@ mod tests {
         // A bind on the alt key itself still wins over the character it types.
         let mut config = Config::default();
         config.prefix_binds.push((
-            sh1ft_config::Trigger::parse("alt+x").unwrap(),
+            sh1ft_config::Trigger::parse("alt-x").unwrap(),
             sh1ft_config::BindAction::Action("zoom".into(), None),
         ));
         let mut p = Prefix::from_config(&config);
@@ -724,9 +720,9 @@ mod tests {
     }
 
     #[test]
-    fn user_prefix_bind_overrides_and_clear_drops_defaults() {
-        let mut config = Config {
-            prefix: Trigger::parse("ctrl+b").unwrap(),
+    fn user_prefix_bind_overrides_a_default() {
+        let config = Config {
+            prefix: Trigger::parse("ctrl-b").unwrap(),
             prefix_binds: vec![
                 (
                     Trigger::parse("c").unwrap(),
@@ -757,13 +753,6 @@ mod tests {
             runs(p.on_key(&typed("-", "-"), now), &SplitRight),
             "other defaults stay"
         );
-
-        config.clear_prefix_defaults = true;
-        let mut p = Prefix::from_config(&config);
-        p.on_key(&key("ctrl-b"), now);
-        assert_eq!(p.on_key(&typed("-", "-"), now), PrefixOutcome::Consumed);
-        p.on_key(&key("ctrl-b"), now);
-        assert!(runs(p.on_key(&typed("c", "c"), now), &Zoom));
     }
 
     /// The spec's default shortcuts, each bound exactly once.
@@ -851,14 +840,10 @@ mod tests {
     fn user_keybind_unbind_removes_a_default() {
         let config = Config {
             keybinds: vec![
-                (Trigger::parse("cmd+d").unwrap(), BindAction::Unbind),
+                (Trigger::parse("cmd-d").unwrap(), BindAction::Unbind),
                 (
-                    Trigger::parse("shift+enter").unwrap(),
+                    Trigger::parse("shift-enter").unwrap(),
                     BindAction::Text("\\\n".into()),
-                ),
-                (
-                    Trigger::parse("cmd+t").unwrap(),
-                    BindAction::Ignored("new_window".into()),
                 ),
             ],
             ..Config::default()
@@ -868,12 +853,6 @@ mod tests {
         assert!(!has("cmd-d"));
         assert!(has("cmd-shift-d"));
         assert!(has("shift-enter"));
-        assert!(
-            bindings
-                .iter()
-                .any(|(s, c)| key(s) == key("cmd-t") && runs_command(c, &NewTab)),
-            "an ignored Ghostty action leaves the default"
-        );
     }
 
     /// The French layout's key equivalents GPUI reads on macOS, for the keys sh1ft binds.
@@ -907,9 +886,5 @@ mod tests {
         assert!(fires(&fr, "cmd-.", &ReloadConfig));
         assert!(fires(&fr, "cmd-t", &NewTab));
         assert!(fires(&fr, "cmd-,", &crate::window::OpenSettings));
-    }
-
-    fn runs_command(command: &Command, action: &dyn gpui::Action) -> bool {
-        matches!(command, Command::Action(a) if a.partial_eq(action))
     }
 }

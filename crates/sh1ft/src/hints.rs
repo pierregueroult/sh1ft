@@ -182,16 +182,12 @@ mod tests {
     fn a_text_says_what_it_types() {
         let config = Config {
             keymap: KeymapMode::Prefix,
-            clear_prefix_defaults: true,
             prefix_binds: vec![(
                 Trigger::parse("t").unwrap(),
                 BindAction::Text("make\r".into()),
             )],
             ..Config::default()
         };
-        assert_eq!(
-            hints(&Prefix::from_config(&config)),
-            [hint("t", "Type \"make\\r\"")]
-        );
+        assert!(hints(&Prefix::from_config(&config)).contains(&hint("t", "Type \"make\\r\"")));
     }
 }

@@ -1,0 +1,30 @@
+{
+  "$schema": "../schemas/theme.json",
+  "name": "sh1ft Light",
+  "appearance": "light",
+  "colors": {
+    "background": "#f7f7f5",
+    "foreground": "#2b2f37",
+    "cursor": "#2b2f37",
+    "selection_background": "#d9e2f2",
+    "selection_foreground": "#2b2f37",
+    "palette": [
+      "#3a3f4b",
+      "#c8414f",
+      "#3f8f3a",
+      "#a8730f",
+      "#2f6fd1",
+      "#9341b8",
+      "#1f8a99",
+      "#d5d7dc",
+      "#7b8290",
+      "#d9535f",
+      "#4fa14a",
+      "#b9841f",
+      "#4283e2",
+      "#a453c9",
+      "#2f9baa",
+      "#f0f1f3"
+    ]
+  }
+}

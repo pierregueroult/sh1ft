@@ -43,13 +43,13 @@ fn main() {
         });
 }
 
-/// Reads the Ghostty config and sh1ft's for the user's home, for the system's appearance.
+/// Reads sh1ft's config for the user, for the system's appearance.
 fn load_config(cx: &mut App) {
-    let home = std::env::var_os("HOME")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_default();
-    let xdg = std::env::var_os("XDG_CONFIG_HOME").map(std::path::PathBuf::from);
-    let sources = sh1ft_config::Sources::for_home(&home, xdg.as_deref());
+    let sources = sh1ft::appearance::sources_from_env();
+    // Keeps the editor's completion in step with this version, for a user who has a config.
+    if sources.dir.is_dir() {
+        let _ = sh1ft_config::schema::write(&sources.schemas());
+    }
     let config = sh1ft_config::load(&sources);
     let dark = sh1ft::appearance::is_dark(cx.window_appearance());
     sh1ft::appearance::install(cx, config, sources, dark);

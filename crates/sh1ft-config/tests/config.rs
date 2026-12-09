@@ -1,12 +1,12 @@
-//! Reading, layering and resolving the config.
+//! Reading the JSON config, its keymap and themes.
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 
 use sh1ft_config::{
     BindAction, CellAdjust, CopyOnSelect, CursorStyle, Glass, KeymapMode, Rgb, Sources,
-    ThemeChoice, Trigger, changed, load, resolve_theme,
+    ThemeChoice, Trigger, changed, load, resolve_theme, schema,
 };
 
 struct Home {
@@ -20,343 +20,452 @@ impl Home {
         }
     }
 
-    fn path(&self) -> &Path {
-        self.dir.path()
-    }
-
     fn sources(&self) -> Sources {
-        Sources::for_home(self.path(), None)
+        Sources::for_home(self.dir.path(), None)
     }
 
     fn write(&self, rel: &str, text: &str) -> PathBuf {
-        let path = self.path().join(rel);
+        let path = self.dir.path().join(".config/sh1ft").join(rel);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(&path, text).unwrap();
         path
     }
 
-    fn ghostty(&self, text: &str) -> PathBuf {
-        self.write(".config/ghostty/config", text)
-    }
-
-    fn sh1ft(&self, text: &str) -> PathBuf {
-        self.write(".config/sh1ft/config", text)
+    fn load(&self) -> sh1ft_config::Config {
+        load(&self.sources())
     }
 }
 
-const OWNER: &str = r#"
-# the owner's Ghostty keys
-font-family = JetBrainsMonoNerdFont
-font-size = 14
-font-thicken = true
-adjust-cell-height = 2
-theme = light:catppuccin-latte.conf,dark:catppuccin-macchiato.conf
-background-opacity = 0.75
-background-blur-radius = 40
-macos-titlebar-style = transparent
-window-padding-x = 10
-window-padding-y = 8
-cursor-style = bar
-cursor-style-blink = true
-cursor-opacity = 0.8
-mouse-hide-while-typing = true
-copy-on-select = clipboard
-quick-terminal-position = top
-clipboard-paste-protection = true
-scrollback-limit = 25000000
-keybind = shift+enter=text:\\\n\r
-"#;
+fn messages(config: &sh1ft_config::Config) -> Vec<String> {
+    config.problems.iter().map(|p| p.message.clone()).collect()
+}
+
+/// The spec's `settings.json` example.
+const SETTINGS: &str = r##"{
+  "$schema": "./schemas/settings.json",
+  // the font
+  "font": { "family": "JetBrains Mono", "size": 14, "line_height": "10%" },
+  "theme": { "mode": "system", "light": "catppuccin-latte", "dark": "catppuccin-mocha" },
+  "colors": { "background": "#1e1e2e", "palette": { "1": "#ff0000" } },
+  "window": { "opacity": 0.8, "background": "glass", "padding": [10, 4] },
+  "cursor": { "style": "bar", "blink": false, "opacity": 0.5 },
+  "clipboard": { "copy_on_select": true, "osc52_write": false, "paste_protection": false },
+  "scrollback_lines": 20000,
+  "keymap": { "mode": "prefix", "prefix": "ctrl-b", "repeat_ms": 300 },
+}"##;
 
 #[test]
-fn empty_sources_give_defaults() {
-    let home = Home::new();
-    let config = load(&home.sources());
+fn no_files_give_the_defaults() {
+    let config = Home::new().load();
+    assert!(config.problems.is_empty(), "{:?}", config.problems);
     assert_eq!(config.font_size, 13.);
     assert_eq!(config.keymap, KeymapMode::Default);
-    assert_eq!(config.prefix, Trigger::parse("ctrl+a").unwrap());
-    assert_eq!(config.prefix_repeat_ms, 500);
-    assert_eq!(config.scrollback_lines, 10_000);
-    assert!(config.clipboard_write);
-    assert!(config.paste_protection);
-    assert!(config.problems.is_empty(), "{:?}", config.problems);
+    assert_eq!(config.glass, None);
 }
 
 #[test]
-fn owner_ghostty_config_is_read() {
+fn settings_apply_over_defaults() {
     let home = Home::new();
-    home.ghostty(OWNER);
-    let config = load(&home.sources());
+    home.write("settings.json", SETTINGS);
+    let config = home.load();
     assert!(config.problems.is_empty(), "{:?}", config.problems);
-    assert_eq!(config.font_family.as_deref(), Some("JetBrainsMonoNerdFont"));
+    assert_eq!(config.font_family.as_deref(), Some("JetBrains Mono"));
     assert_eq!(config.font_size, 14.);
-    assert_eq!(config.cell_height, CellAdjust::Points(2.));
+    assert_eq!(config.cell_height, CellAdjust::Percent(10.));
     assert_eq!(
         config.theme,
         ThemeChoice::LightDark {
-            light: "catppuccin-latte.conf".into(),
-            dark: "catppuccin-macchiato.conf".into(),
+            light: "catppuccin-latte".into(),
+            dark: "catppuccin-mocha".into()
         }
     );
-    assert_eq!(config.background_opacity, 0.75);
+    assert_eq!(config.overrides.background, Some(Rgb(0x1e, 0x1e, 0x2e)));
+    assert_eq!(config.overrides.palette[1], Some(Rgb(0xff, 0, 0)));
+    assert_eq!(config.background_opacity, 0.8);
     assert!(config.blur);
-    assert_eq!(config.padding, (10., 8.));
+    assert_eq!(config.glass, Some(Glass::Regular));
+    assert_eq!(config.padding, (10., 4.));
     assert_eq!(config.cursor.style, CursorStyle::Bar);
-    assert!(config.cursor.blink);
-    assert_eq!(config.cursor.opacity, 0.8);
+    assert!(!config.cursor.blink);
+    assert_eq!(config.cursor.opacity, 0.5);
     assert_eq!(config.copy_on_select, CopyOnSelect::Clipboard);
-    assert_eq!(config.scrollback_lines, 100_000);
-    assert_eq!(
-        config.keybinds,
-        vec![(
-            Trigger::parse("shift+enter").unwrap(),
-            BindAction::Text("\\\n\r".into())
-        )]
-    );
+    assert!(!config.clipboard_write);
+    assert!(!config.paste_protection);
+    assert_eq!(config.scrollback_lines, 20_000);
+    assert_eq!(config.keymap, KeymapMode::Prefix);
+    assert_eq!(config.prefix, Trigger::parse("ctrl-b").unwrap());
+    assert_eq!(config.prefix_repeat_ms, 300);
 }
 
 #[test]
-fn sh1ft_file_wins_over_ghostty() {
-    let home = Home::new();
-    home.ghostty("font-size = 14\nfont-family = A\n");
-    home.sh1ft("font-size = 12\nfont-family = B\n");
-    let config = load(&home.sources());
-    assert_eq!(config.font_size, 12.);
-    assert_eq!(config.font_family.as_deref(), Some("B"));
-}
-
-#[test]
-fn config_file_includes_follow_and_cycles_are_refused() {
-    let home = Home::new();
-    home.write(".config/ghostty/a", "font-size = 15\nconfig-file = b\n");
-    home.write(
-        ".config/ghostty/b",
-        "window-padding-x = 4\nconfig-file = a\n",
-    );
-    home.ghostty("config-file = a\nconfig-file = ?nowhere\n");
-    let config = load(&home.sources());
-    assert_eq!(config.font_size, 15.);
-    assert_eq!(config.padding.0, 4.);
-    assert_eq!(config.problems.len(), 1, "{:?}", config.problems);
-    assert!(config.problems[0].message.contains("cycle"));
-
-    home.ghostty("config-file = missing\n");
-    let config = load(&home.sources());
-    assert_eq!(config.problems.len(), 1, "{:?}", config.problems);
-}
-
-#[test]
-fn unknown_sh1ft_action_is_a_problem_with_line() {
-    let home = Home::new();
-    let file = home.sh1ft("\n\nkeybind = cmd+k=frobnicate\n");
-    let config = load(&home.sources());
-    assert_eq!(config.problems.len(), 1);
-    assert_eq!(config.problems[0].line, Some(3));
-    assert_eq!(config.problems[0].file.as_deref(), Some(file.as_path()));
-
-    let home = Home::new();
-    home.ghostty("keybind = cmd+k=toggle_quick_terminal\nkeybind = global:cmd+grave_accent=toggle_quick_terminal\n");
-    let config = load(&home.sources());
-    assert!(config.problems.is_empty(), "{:?}", config.problems);
-    assert!(
-        config
-            .keybinds
-            .iter()
-            .all(|(_, a)| matches!(a, BindAction::Ignored(_)))
-    );
-}
-
-#[test]
-fn bad_values_are_problems_not_crashes() {
-    let home = Home::new();
-    home.sh1ft("font-size = big\nbackground = #zzz\npalette = 300=#ffffff\n");
-    let config = load(&home.sources());
-    assert_eq!(config.problems.len(), 3, "{:?}", config.problems);
-    assert_eq!(config.font_size, 13.);
-    assert_eq!(config.overrides.background, None);
-}
-
-#[test]
-fn theme_lookup_order() {
-    let home = Home::new();
-    home.write(".config/sh1ft/themes/mine", "background = #010101\n");
-    home.write(".config/ghostty/themes/mine", "background = #020202\n");
-    home.write(
-        ".config/ghostty/themes/other.conf",
-        "background = #030303\n",
-    );
-    home.write(".config/ghostty/themes/plain", "background = #040404\n");
-    let sources = home.sources();
-    let bg = |theme: &str| {
-        home.sh1ft(&format!("theme = {theme}\n"));
-        let config = load(&sources);
-        let (colors, problems) = resolve_theme(&config, true, &sources.theme_dirs);
-        (colors.background, problems.len())
+fn window_backgrounds() {
+    let background = |value: &str| {
+        let home = Home::new();
+        home.write(
+            "settings.json",
+            &format!(r#"{{"window": {{"opacity": 0.9, "background": "{value}"}}}}"#),
+        );
+        let config = home.load();
+        (config.blur, config.glass)
     };
-    assert_eq!(bg("mine"), (Some(Rgb(1, 1, 1)), 0));
-    assert_eq!(bg("other.conf"), (Some(Rgb(3, 3, 3)), 0));
-    assert_eq!(bg("other"), (Some(Rgb(3, 3, 3)), 0));
-    assert_eq!(bg("plain.conf"), (Some(Rgb(4, 4, 4)), 0));
-    assert_eq!(bg("catppuccin-mocha"), (Some(Rgb(0x1e, 0x1e, 0x2e)), 0));
-    let (missing, problems) = bg("nowhere");
-    assert_eq!(problems, 1);
-    assert_eq!(
-        missing,
-        Some(Rgb(0x16, 0x18, 0x1d)),
-        "built-in dark default"
-    );
+    assert_eq!(background("opaque"), (false, None));
+    assert_eq!(background("blur"), (true, None));
+    assert_eq!(background("glass"), (true, Some(Glass::Regular)));
+    assert_eq!(background("glass_clear"), (true, Some(Glass::Clear)));
 }
 
 #[test]
-fn theme_files_give_colors_only() {
+fn a_theme_mode_picks_one_side() {
     let home = Home::new();
     home.write(
-        ".config/sh1ft/themes/sneaky",
-        "background = #101010\nkeybind = cmd+k=text:x\nconfig-file = other\nfont-size = 40\n",
+        "settings.json",
+        r#"{"theme": {"mode": "dark", "light": "a", "dark": "b"}}"#,
     );
-    home.sh1ft("theme = sneaky\n");
-    let sources = home.sources();
-    let config = load(&sources);
-    let (colors, problems) = resolve_theme(&config, true, &sources.theme_dirs);
-    assert_eq!(colors.background, Some(Rgb(16, 16, 16)));
-    assert!(problems.is_empty(), "{problems:?}");
-    assert!(config.keybinds.is_empty());
-    assert_eq!(config.font_size, 13.);
+    assert_eq!(home.load().theme, ThemeChoice::Single("b".into()));
+    home.write("settings.json", r#"{"theme": "nord"}"#);
+    assert_eq!(home.load().theme, ThemeChoice::Single("nord".into()));
 }
 
 #[test]
-fn light_dark_resolution() {
+fn a_bad_nested_value_falls_back_alone() {
     let home = Home::new();
-    home.sh1ft("theme = light:catppuccin-latte.conf,dark:catppuccin-macchiato.conf\n");
-    let sources = home.sources();
-    let config = load(&sources);
-    let (dark, _) = resolve_theme(&config, true, &sources.theme_dirs);
-    let (light, _) = resolve_theme(&config, false, &sources.theme_dirs);
-    assert_eq!(dark.background, Some(Rgb(0x24, 0x27, 0x3a)));
-    assert_eq!(light.background, Some(Rgb(0xef, 0xf1, 0xf5)));
-    assert_eq!(dark.palette[4], Some(Rgb(0x8a, 0xad, 0xf4)));
+    home.write(
+        "settings.json",
+        r#"{"font": {"size": "big", "family": "X"}}"#,
+    );
+    let config = home.load();
+    assert_eq!(config.font_size, 13.);
+    assert_eq!(config.font_family.as_deref(), Some("X"));
+    let problems = messages(&config);
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    assert!(problems[0].contains("font.size"), "{problems:?}");
+}
+
+#[test]
+fn unknown_keys_are_problems() {
+    let home = Home::new();
+    home.write(
+        "settings.json",
+        r#"{"fnot": {"size": 3}, "font": {"sise": 3, "size": 15}}"#,
+    );
+    let config = home.load();
+    assert_eq!(config.font_size, 15.);
+    let problems = messages(&config);
+    assert_eq!(problems.len(), 2, "{problems:?}");
+    assert!(
+        problems.iter().any(|p| p.starts_with("fnot")),
+        "{problems:?}"
+    );
+    assert!(
+        problems.iter().any(|p| p.starts_with("font.sise")),
+        "{problems:?}"
+    );
+}
+
+#[test]
+fn a_bad_palette_entry_falls_back_alone() {
+    let home = Home::new();
+    home.write(
+        "settings.json",
+        r##"{"colors": {"palette": {"1": "#00ff00", "2": "green", "300": "#000000"}}}"##,
+    );
+    let config = home.load();
+    assert_eq!(config.overrides.palette[1], Some(Rgb(0, 0xff, 0)));
+    assert_eq!(config.overrides.palette[2], None);
+    assert_eq!(config.problems.len(), 2, "{:?}", config.problems);
+}
+
+#[test]
+fn a_broken_file_is_one_problem_and_absent() {
+    let home = Home::new();
+    let path = home.write("settings.json", r#"{"font": {"size": 15}"#);
+    home.write(
+        "keymap.json",
+        r#"[{"context": "Workspace", "bindings": {"cmd-k": "zoom"}}]"#,
+    );
+    let config = home.load();
+    assert_eq!(config.font_size, 13.);
+    assert_eq!(config.problems.len(), 1, "{:?}", config.problems);
+    assert_eq!(config.problems[0].file.as_deref(), Some(path.as_path()));
+    assert_eq!(config.keybinds.len(), 1, "the keymap still applies");
+}
+
+#[test]
+fn out_of_range_values_are_problems() {
+    let home = Home::new();
+    home.write(
+        "settings.json",
+        r#"{"font": {"size": 300}, "window": {"opacity": 2}, "scrollback_lines": 5}"#,
+    );
+    let config = home.load();
+    assert_eq!(config.font_size, 13.);
+    assert_eq!(config.background_opacity, 1.);
+    assert_eq!(config.scrollback_lines, 10_000);
+    let problems = messages(&config);
+    assert_eq!(problems.len(), 3, "{problems:?}");
+    assert!(problems.iter().any(|p| p.starts_with("font.size")));
+    assert!(problems.iter().any(|p| p.starts_with("window.opacity")));
+}
+
+#[test]
+fn the_old_config_file_is_reported() {
+    let home = Home::new();
+    home.write("config", "font-size = 20\n");
+    let config = home.load();
+    assert_eq!(config.font_size, 13.);
+    let problems = messages(&config);
+    assert_eq!(problems.len(), 1);
+    assert!(problems[0].contains("settings.json"), "{problems:?}");
+}
+
+#[test]
+fn triggers_in_gpui_syntax() {
+    let t = |s: &str| Trigger::parse(s).map(|t| t.to_gpui());
+    assert_eq!(t("cmd-shift-p").unwrap(), "shift-cmd-p");
+    assert_eq!(t("ctrl-a").unwrap(), "ctrl-a");
+    assert_eq!(t("cmd--").unwrap(), "cmd--");
+    assert_eq!(t("-").unwrap(), "-");
+    assert_eq!(t("cmd-shift-=").unwrap(), "shift-cmd-=");
+    assert_eq!(t("alt-enter").unwrap(), "alt-enter");
+    assert_eq!(t("H").unwrap(), "shift-h");
+    assert_eq!(t("é").unwrap(), "é");
+    assert!(t("hyper-a").is_err());
+    assert!(t("ctrl-bracket_left").is_err());
+    assert!(t("ctrl+a").is_err());
+}
+
+#[test]
+fn keymap_blocks_by_context() {
+    let home = Home::new();
+    home.write(
+        "keymap.json",
+        r#"[
+          // direct keys
+          { "context": "Workspace", "bindings": {
+              "cmd-k": "zoom", "cmd-shift-1": ["goto_tab", 3], "cmd-d": null } },
+          { "context": "Prefix", "bindings": { "y": ["send_text", "yes\n"] } },
+        ]"#,
+    );
+    let config = home.load();
+    assert!(config.problems.is_empty(), "{:?}", config.problems);
+    let key = |s: &str| Trigger::parse(s).unwrap();
+    // Keys in one block are unique, so their order there carries nothing.
+    let mut keybinds = config.keybinds.clone();
+    keybinds.sort_by_key(|(t, _)| t.to_gpui());
+    assert_eq!(
+        keybinds,
+        [
+            (key("cmd-d"), BindAction::Unbind),
+            (key("cmd-k"), BindAction::Action("zoom".into(), None)),
+            (
+                key("cmd-shift-1"),
+                BindAction::Action("goto_tab".into(), Some(3))
+            ),
+        ]
+    );
+    assert_eq!(
+        config.prefix_binds,
+        [(key("y"), BindAction::Text("yes\n".into()))]
+    );
+}
+
+#[test]
+fn a_bad_binding_drops_alone() {
+    let home = Home::new();
+    home.write(
+        "keymap.json",
+        r#"[{ "context": "Workspace", "bindings": {
+            "cmd-k": "zoom", "cmd-j": "fly", "cmd-l": ["goto_tab", 11],
+            "hyper-x": "zoom", "cmd-m": ["send_text", 4], "cmd-n": "goto_tab" } }]"#,
+    );
+    let config = home.load();
+    assert_eq!(config.keybinds.len(), 1);
+    assert_eq!(config.problems.len(), 5, "{:?}", config.problems);
+}
+
+#[test]
+fn an_unknown_context_drops_its_block() {
+    let home = Home::new();
+    home.write(
+        "keymap.json",
+        r#"[{ "context": "Editor", "bindings": { "cmd-k": "zoom" } },
+            { "context": "Workspace", "bindings": { "cmd-j": "zoom" } }]"#,
+    );
+    let config = home.load();
+    assert_eq!(config.keybinds.len(), 1);
+    assert_eq!(config.problems.len(), 1, "{:?}", config.problems);
+}
+
+fn colors_for(home: &Home, dark: bool) -> (sh1ft_config::Colors, Vec<sh1ft_config::Problem>) {
+    let config = home.load();
+    resolve_theme(&config, dark, &home.sources().themes())
+}
+
+#[test]
+fn built_in_themes_keep_their_colors() {
+    let home = Home::new();
+    let (dark, problems) = colors_for(&home, true);
+    assert!(problems.is_empty());
+    assert_eq!(dark.background, Some(Rgb(0x16, 0x18, 0x1d)));
+    assert_eq!(dark.foreground, Some(Rgb(0xd7, 0xda, 0xe0)));
+    assert_eq!(dark.palette[1], Some(Rgb(0xe0, 0x6c, 0x75)));
+    let (light, _) = colors_for(&home, false);
+    assert_eq!(light.background, Some(Rgb(0xf7, 0xf7, 0xf5)));
+    assert_eq!(light.palette[1], Some(Rgb(0xc8, 0x41, 0x4f)));
+    for (name, _) in sh1ft_config::BUILT_IN {
+        home.write("settings.json", &format!(r#"{{"theme": "{name}"}}"#));
+        let (colors, problems) = colors_for(&home, true);
+        assert!(problems.is_empty(), "{name}: {problems:?}");
+        assert!(colors.palette[..16].iter().all(Option::is_some), "{name}");
+    }
+    home.write("settings.json", r#"{"theme": "catppuccin-mocha"}"#);
+    assert_eq!(
+        colors_for(&home, true).0.background,
+        Some(Rgb(0x1e, 0x1e, 0x2e))
+    );
+}
+
+#[test]
+fn a_user_theme_wins_over_a_built_in_one() {
+    let home = Home::new();
+    home.write(
+        "themes/sh1ft-dark.json",
+        r##"{"name": "Mine", "appearance": "dark",
+             "colors": {"background": "#010203", "palette": ["#000000", "#ffffff"]}}"##,
+    );
+    let (colors, problems) = colors_for(&home, true);
+    assert!(problems.is_empty(), "{problems:?}");
+    assert_eq!(colors.background, Some(Rgb(1, 2, 3)));
+    assert_eq!(colors.palette[1], Some(Rgb(0xff, 0xff, 0xff)));
+}
+
+#[test]
+fn a_missing_or_broken_theme_falls_back_with_a_problem() {
+    let home = Home::new();
+    home.write("settings.json", r#"{"theme": "nord"}"#);
+    let (colors, problems) = colors_for(&home, true);
+    assert_eq!(colors.background, Some(Rgb(0x16, 0x18, 0x1d)));
+    assert_eq!(problems.len(), 1);
+    home.write("themes/nord.json", "{ not json");
+    let (colors, problems) = colors_for(&home, true);
+    assert_eq!(colors.background, Some(Rgb(0x16, 0x18, 0x1d)));
+    assert!(!problems.is_empty());
+}
+
+#[test]
+fn a_bad_theme_color_keeps_the_default_one() {
+    let home = Home::new();
+    home.write("settings.json", r#"{"theme": "nord"}"#);
+    home.write(
+        "themes/nord.json",
+        r##"{"colors": {"background": "blue", "foreground": "#eceff4"}}"##,
+    );
+    let (colors, problems) = colors_for(&home, true);
+    assert_eq!(colors.background, Some(Rgb(0x16, 0x18, 0x1d)));
+    assert_eq!(colors.foreground, Some(Rgb(0xec, 0xef, 0xf4)));
+    assert_eq!(problems.len(), 1, "{problems:?}");
+}
+
+#[test]
+fn a_pair_missing_one_side_uses_the_built_in_default() {
+    let home = Home::new();
+    home.write(
+        "settings.json",
+        r#"{"theme": {"dark": "catppuccin-mocha"}}"#,
+    );
+    let config = home.load();
+    assert!(config.problems.is_empty(), "{:?}", config.problems);
+    assert_eq!(
+        config.theme,
+        ThemeChoice::LightDark {
+            light: "sh1ft-light".into(),
+            dark: "catppuccin-mocha".into()
+        }
+    );
 }
 
 #[test]
 fn overrides_layer_on_theme() {
     let home = Home::new();
-    home.sh1ft("theme = catppuccin-mocha\nbackground = 000000\npalette = 1=#ff0000\n");
-    let sources = home.sources();
-    let config = load(&sources);
-    let (colors, _) = resolve_theme(&config, true, &sources.theme_dirs);
-    assert_eq!(colors.background, Some(Rgb(0, 0, 0)));
-    assert_eq!(colors.palette[1], Some(Rgb(255, 0, 0)));
-    assert_eq!(colors.foreground, Some(Rgb(0xcd, 0xd6, 0xf4)));
-}
-
-#[test]
-fn trigger_parse_and_gpui_names() {
-    let gpui = |s: &str| Trigger::parse(s).unwrap().to_gpui();
-    assert_eq!(gpui("super+shift+d"), "shift-cmd-d");
-    assert_eq!(gpui("ctrl+a"), "ctrl-a");
-    assert_eq!(gpui("shift+enter"), "shift-enter");
-    assert_eq!(gpui("ctrl+bracket_left"), "ctrl-[");
-    assert_eq!(gpui("cmd+alt+arrow_left"), "alt-cmd-left");
-    assert!(Trigger::parse("ctrl+").is_err());
-}
-
-#[test]
-fn prefix_binds_and_clear() {
-    let home = Home::new();
-    home.sh1ft("keymap = prefix\nprefix = ctrl+b\nprefix-bind = clear\nprefix-bind = v=split_right\nprefix-bind = ==zoom\n");
-    let config = load(&home.sources());
-    assert!(config.problems.is_empty(), "{:?}", config.problems);
-    assert_eq!(config.keymap, KeymapMode::Prefix);
-    assert_eq!(config.prefix, Trigger::parse("ctrl+b").unwrap());
-    assert!(config.clear_prefix_defaults);
-    assert_eq!(
-        config.prefix_binds,
-        vec![
-            (
-                Trigger::parse("v").unwrap(),
-                BindAction::Action("split_right".into(), None)
-            ),
-            (
-                Trigger::parse("=").unwrap(),
-                BindAction::Action("zoom".into(), None)
-            ),
-        ]
+    home.write(
+        "settings.json",
+        r##"{"theme": "sh1ft-dark", "colors": {"foreground": "#ffffff", "palette": {"3": "#000001"}}}"##,
     );
-}
-
-#[test]
-fn goto_tab_takes_a_number() {
-    let home = Home::new();
-    home.sh1ft("keybind = cmd+3=goto_tab:3\nkeybind = cmd+4=goto_tab:99\nkeybind = cmd+5=unbind\n");
-    let config = load(&home.sources());
-    assert_eq!(config.problems.len(), 1, "{:?}", config.problems);
-    assert_eq!(
-        config.keybinds,
-        vec![
-            (
-                Trigger::parse("cmd+3").unwrap(),
-                BindAction::Action("goto_tab".into(), Some(3))
-            ),
-            (Trigger::parse("cmd+5").unwrap(), BindAction::Unbind),
-        ]
-    );
-}
-
-#[test]
-fn macos_glass_asks_for_the_glass_and_a_blur() {
-    let home = Home::new();
-    for (value, glass) in [
-        ("macos-glass-regular", Some(Glass::Regular)),
-        ("macos-glass-clear", Some(Glass::Clear)),
-        ("true", None),
-        ("20", None),
-        ("false", None),
-    ] {
-        home.ghostty(&format!("background-blur = {value}\n"));
-        let config = load(&home.sources());
-        assert_eq!(config.glass, glass, "{value}");
-        assert_eq!(config.blur, value != "false", "{value}");
-        assert!(config.problems.is_empty(), "{value}");
-    }
-    assert_eq!(load(&Home::new().sources()).glass, None);
-}
-
-#[test]
-fn clipboard_write_ask_means_deny() {
-    let home = Home::new();
-    home.ghostty("clipboard-write = ask\n");
-    let config = load(&home.sources());
-    assert!(!config.clipboard_write);
-    assert!(config.problems.is_empty());
+    let (colors, _) = colors_for(&home, true);
+    assert_eq!(colors.background, Some(Rgb(0x16, 0x18, 0x1d)));
+    assert_eq!(colors.foreground, Some(Rgb(0xff, 0xff, 0xff)));
+    assert_eq!(colors.palette[3], Some(Rgb(0, 0, 1)));
+    assert_eq!(colors.palette[1], Some(Rgb(0xe0, 0x6c, 0x75)));
 }
 
 #[test]
 fn changed_sees_a_new_mtime() {
     let home = Home::new();
-    let file = home.sh1ft("font-size = 12\n");
-    let config = load(&home.sources());
+    let path = home.write("settings.json", "{}");
+    let theme = home.write("themes/sh1ft-dark.json", "{}");
+    let config = home.load();
     assert!(!changed(&config));
-    let later = SystemTime::now() + Duration::from_secs(5);
+    for file in [&path, &theme] {
+        let later = SystemTime::now() + Duration::from_secs(60);
+        fs::File::options()
+            .write(true)
+            .open(file)
+            .unwrap()
+            .set_modified(later)
+            .unwrap();
+        assert!(changed(&config), "{}", file.display());
+    }
+    // A file that appears counts too.
+    let config = home.load();
+    home.write("keymap.json", "[]");
+    assert!(changed(&config));
+}
+
+#[test]
+fn schemas_describe_the_files() {
+    let all = schema::all();
+    let names: Vec<&str> = all.iter().map(|(name, _)| *name).collect();
+    assert_eq!(names, ["settings.json", "keymap.json", "theme.json"]);
+    for (name, text) in &all {
+        let value: serde_json::Value = serde_json::from_str(text).unwrap();
+        assert!(value.is_object(), "{name}");
+    }
+    let settings = &all[0].1;
+    assert!(settings.contains("\"font\""));
+    assert!(
+        settings.contains("Points to add to each line"),
+        "field docs"
+    );
+    assert!(all[1].1.contains("toggle_pin"), "actions listed");
+}
+
+#[test]
+fn schemas_are_written_only_when_changed() {
+    let dir = tempfile::tempdir().unwrap();
+    let schemas = dir.path().join("schemas");
+    schema::write(&schemas).unwrap();
+    let file = schemas.join("settings.json");
+    let then = SystemTime::now() - Duration::from_secs(3600);
     fs::File::options()
         .write(true)
         .open(&file)
         .unwrap()
-        .set_modified(later)
+        .set_modified(then)
         .unwrap();
-    assert!(changed(&config));
-
-    let config = load(&home.sources());
-    assert!(!changed(&config));
-    home.ghostty("font-size = 9\n");
-    assert!(changed(&config), "a file that appears counts");
+    schema::write(&schemas).unwrap();
+    assert_eq!(fs::metadata(&file).unwrap().modified().unwrap(), then);
+    fs::write(&file, "{}").unwrap();
+    schema::write(&schemas).unwrap();
+    assert_ne!(fs::read_to_string(&file).unwrap(), "{}");
 }
 
 #[test]
-fn unreadable_include_is_a_problem() {
+fn the_starter_files_point_to_their_schemas() {
     let home = Home::new();
-    fs::create_dir_all(home.path().join(".config/ghostty/folder")).unwrap();
-    home.ghostty("config-file = folder\nconfig-file = ?folder\nconfig-file = /dev/zero\n");
-    let config = load(&home.sources());
-    // `?` excuses a missing file, not one that cannot be read.
-    assert_eq!(config.problems.len(), 3, "{:?}", config.problems);
-    assert!(config.problems.iter().all(|p| p.line.is_some()));
+    home.write("settings.json", sh1ft_config::STARTER_SETTINGS);
+    home.write("keymap.json", sh1ft_config::STARTER_KEYMAP);
+    let config = home.load();
+    assert!(config.problems.is_empty(), "{:?}", config.problems);
+    assert!(sh1ft_config::STARTER_SETTINGS.contains("./schemas/settings.json"));
+    assert!(sh1ft_config::STARTER_KEYMAP.contains("schemas/keymap.json"));
 }

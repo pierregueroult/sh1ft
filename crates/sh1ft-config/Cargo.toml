@@ -3,9 +3,13 @@ name = "sh1ft-config"
 version = "0.0.0"
 edition.workspace = true
 publish.workspace = true
-description = "Reads the Ghostty config and sh1ft's own file on top"
+description = "Reads sh1ft's JSON settings, keymap and themes"
 
 [dependencies]
+schemars = "1.2.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_json_lenient = "0.2.4"
 
 [dev-dependencies]
 tempfile = "3"

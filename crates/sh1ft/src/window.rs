@@ -67,6 +67,7 @@ actions!(
         Search,
         CopyMode,
         OpenConfig,
+        OpenKeymap,
         Quit,
         NextWaiting,
         ToggleSidebarView,
@@ -1464,6 +1465,7 @@ impl Render for WorkspaceWindow {
                 w.set_sidebar_mode(mode, window, cx);
             }))
             .on_action(cx.listener(|_, _: &OpenConfig, _, cx| open_config(cx)))
+            .on_action(cx.listener(|_, _: &OpenKeymap, _, cx| open_keymap(cx)))
             .on_mouse_move(cx.listener(|w, e: &MouseMoveEvent, window, cx| {
                 w.drag_to(e.position, e.dragging(), window, cx)
             }))
@@ -1518,19 +1520,33 @@ impl Render for WorkspaceWindow {
     }
 }
 
-/// Opens sh1ft's config file in the default editor, created first when missing.
+/// Opens `settings.json` in the default editor, created first when missing.
 fn open_config(cx: &mut App) {
-    let path = cx.try_global::<ConfigState>().map_or_else(
-        || {
-            let home = std::env::var_os("HOME")
-                .map(PathBuf::from)
-                .unwrap_or_default();
-            let xdg = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from);
-            sh1ft_config::Sources::for_home(&home, xdg.as_deref()).sh1ft
-        },
-        |s| s.sources.sh1ft.clone(),
+    open_config_file(
+        cx,
+        sh1ft_config::Sources::settings,
+        sh1ft_config::STARTER_SETTINGS,
     );
-    if palette::ensure_config_file(&path).is_ok() {
+}
+
+/// Opens `keymap.json` in the default editor, created first when missing.
+fn open_keymap(cx: &mut App) {
+    open_config_file(
+        cx,
+        sh1ft_config::Sources::keymap,
+        sh1ft_config::STARTER_KEYMAP,
+    );
+}
+
+/// Writes the schemas the file points to, creates the file with `starter` when missing, then
+/// opens it.
+fn open_config_file(cx: &mut App, file: fn(&sh1ft_config::Sources) -> PathBuf, starter: &str) {
+    let sources = cx
+        .try_global::<ConfigState>()
+        .map_or_else(crate::appearance::sources_from_env, |s| s.sources.clone());
+    let path = file(&sources);
+    let _ = sh1ft_config::schema::write(&sources.schemas());
+    if palette::ensure_config_file(&path, starter).is_ok() {
         cx.open_url(&palette::file_url(&path));
     }
 }

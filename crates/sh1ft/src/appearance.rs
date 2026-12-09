@@ -107,9 +107,18 @@ pub fn match_family(wanted: &str, installed: &[String]) -> Option<String> {
     installed.iter().find(|name| key(name) == wanted).cloned()
 }
 
+/// Where the config lives for this user: `$XDG_CONFIG_HOME/sh1ft`, else `~/.config/sh1ft`.
+pub fn sources_from_env() -> Sources {
+    let home = std::env::var_os("HOME")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_default();
+    let xdg = std::env::var_os("XDG_CONFIG_HOME").map(std::path::PathBuf::from);
+    Sources::for_home(&home, xdg.as_deref())
+}
+
 /// Resolves the theme for `dark` and the font family, and sets both globals.
 pub fn install(cx: &mut App, config: Config, sources: Sources, dark: bool) {
-    let (colors, theme_problems) = resolve_theme(&config, dark, &sources.theme_dirs);
+    let (colors, theme_problems) = resolve_theme(&config, dark, &sources.themes());
     let mut problems = config.problems.clone();
     problems.extend(theme_problems);
     let mut appearance = appearance_from(&config, &colors);
@@ -120,7 +129,6 @@ pub fn install(cx: &mut App, config: Config, sources: Sources, dark: bool) {
                 appearance.font_family = Appearance::default().font_family;
                 problems.push(Problem {
                     file: None,
-                    line: None,
                     message: format!("font not installed: {wanted}"),
                 });
             }

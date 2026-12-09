@@ -9,7 +9,7 @@ use sh1ft_term::{Appearance, CursorShape, Rgb};
 
 fn home_with(config: &str) -> (tempfile::TempDir, Sources) {
     let dir = tempfile::tempdir().unwrap();
-    let file = dir.path().join(".config/sh1ft/config");
+    let file = dir.path().join(".config/sh1ft/settings.json");
     fs::create_dir_all(file.parent().unwrap()).unwrap();
     fs::write(&file, config).unwrap();
     let sources = Sources::for_home(dir.path(), None);
@@ -19,11 +19,12 @@ fn home_with(config: &str) -> (tempfile::TempDir, Sources) {
 #[test]
 fn light_and_dark_follow_the_system() {
     let (_dir, sources) = home_with(
-        "theme = light:catppuccin-latte,dark:catppuccin-macchiato\ncursor-style = bar\nfont-size = 14\n",
+        r#"{"theme": {"light": "catppuccin-latte", "dark": "catppuccin-macchiato"},
+            "cursor": {"style": "bar"}, "font": {"size": 14}}"#,
     );
     let config = load(&sources);
-    let (dark, _) = resolve_theme(&config, true, &sources.theme_dirs);
-    let (light, _) = resolve_theme(&config, false, &sources.theme_dirs);
+    let (dark, _) = resolve_theme(&config, true, &sources.themes());
+    let (light, _) = resolve_theme(&config, false, &sources.themes());
     let dark = appearance_from(&config, &dark);
     let light = appearance_from(&config, &light);
     assert_eq!(
@@ -63,12 +64,12 @@ fn line_height_matches_the_old_default_and_adjusts() {
 
 #[gpui::test]
 fn reload_applies_new_font_size(cx: &mut TestAppContext) {
-    let (dir, sources) = home_with("font-size = 12\n");
+    let (_dir, sources) = home_with(r#"{"font": {"size": 12}}"#);
     cx.update(|cx| install(cx, load(&sources), sources.clone(), true));
     let size = |cx: &mut TestAppContext| cx.update(|cx| cx.global::<Appearance>().font_size);
     assert_eq!(size(cx), 12.);
-    let file = dir.path().join(".config/sh1ft/config");
-    fs::write(&file, "font-size = 18\n").unwrap();
+    let file = sources.settings();
+    fs::write(&file, r#"{"font": {"size": 18}}"#).unwrap();
     let later = std::time::SystemTime::now() + std::time::Duration::from_secs(5);
     fs::File::options()
         .write(true)
@@ -82,7 +83,7 @@ fn reload_applies_new_font_size(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn unchanged_files_are_not_read_again(cx: &mut TestAppContext) {
-    let (_dir, sources) = home_with("theme = nowhere\n");
+    let (_dir, sources) = home_with(r#"{"theme": "nowhere"}"#);
     cx.update(|cx| install(cx, load(&sources), sources.clone(), true));
     let problems =
         |cx: &mut TestAppContext| cx.update(|cx| cx.global::<ConfigState>().problems.len());

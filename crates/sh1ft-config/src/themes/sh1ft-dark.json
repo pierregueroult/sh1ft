@@ -1,0 +1,30 @@
+{
+  "$schema": "../schemas/theme.json",
+  "name": "sh1ft Dark",
+  "appearance": "dark",
+  "colors": {
+    "background": "#16181d",
+    "foreground": "#d7dae0",
+    "cursor": "#e5e9f0",
+    "selection_background": "#2c3340",
+    "selection_foreground": "#d7dae0",
+    "palette": [
+      "#2a2e36",
+      "#e06c75",
+      "#98c379",
+      "#e5c07b",
+      "#61afef",
+      "#c678dd",
+      "#56b6c2",
+      "#abb2bf",
+      "#4b5263",
+      "#ef7f88",
+      "#a9d48a",
+      "#f0cb8a",
+      "#74bdf7",
+      "#d38ae8",
+      "#68c3cf",
+      "#d7dae0"
+    ]
+  }
+}

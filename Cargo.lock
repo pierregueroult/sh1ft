@@ -4963,6 +4963,10 @@ dependencies = [
 name = "sh1ft-config"
 version = "0.0.0"
 dependencies = [
+ "schemars",
+ "serde",
+ "serde_json",
+ "serde_json_lenient",
  "tempfile",
 ]
 

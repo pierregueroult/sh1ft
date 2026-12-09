@@ -30,7 +30,7 @@ sh1ft.app (one .dmg, nothing else to install)
 | Runtime | `herdr-core` (separate process) | PTYs, lifecycle, status (OSC 7501), persistence |
 | Terminal | `libghostty-vt` | VT parsing, screen, scrollback, key encoding |
 | UI | `gpui` | windows, layout, text rendering, input events |
-| Config | `sh1ft-config` | Ghostty's config files then sh1ft's, themes, key bindings ([config](../integrations/config.md)) |
+| Config | `sh1ft-config` | sh1ft's JSON settings, keymap and themes ([config](../integrations/config.md)) |
 | Context engine | not started | indexing and cross-session context |
 
 Crates: `sh1ft` (app, window, panes, palette, keymap), `sh1ft-term` (terminal view, selection,

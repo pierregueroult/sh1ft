@@ -489,14 +489,14 @@ fn prefix_twice_reaches_the_program_under_kitty_keys(cx: &mut TestAppContext) {
     });
 }
 
-/// The owner's `keybind = shift+enter=text:\\\n\r`.
+/// The owner's `"shift-enter": ["send_text", "\\\n\r"]`.
 #[gpui::test]
 fn shift_enter_text_binding_sends_its_text(cx: &mut TestAppContext) {
     let (iso, window, cx) = open(cx);
     let mut config = sh1ft_config::Config::default();
     config.keybinds.push((
-        sh1ft_config::Trigger::parse("shift+enter").unwrap(),
-        sh1ft_config::BindAction::parse("text:\\\\\\n\\r", false).unwrap(),
+        sh1ft_config::Trigger::parse("shift-enter").unwrap(),
+        sh1ft_config::BindAction::Text("\\\n\r".into()),
     ));
     cx.update(|_, cx| sh1ft::keymap::install(cx, &config));
     let address = cat_pane(&iso, cx, &window, "");
@@ -803,7 +803,6 @@ fn config_problems_show_a_notice_with_a_count(cx: &mut TestAppContext) {
     assert_eq!(window.read_with(cx, |w, cx| w.notice(cx)), None);
     let problem = |message: &str| sh1ft_config::Problem {
         file: None,
-        line: None,
         message: message.into(),
     };
     cx.update(|_, cx| {
