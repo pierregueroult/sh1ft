@@ -30,7 +30,13 @@ sh1ft.app (one .dmg, nothing else to install)
 | Runtime | `herdr-core` (separate process) | PTYs, lifecycle, status (OSC 7501), persistence |
 | Terminal | `libghostty-vt` | VT parsing, screen, scrollback, key encoding |
 | UI | `gpui` | windows, layout, text rendering, input events |
+| Config | `sh1ft-config` | Ghostty's config files then sh1ft's, themes, key bindings ([config](../integrations/config.md)) |
 | Context engine | not started | indexing and cross-session context |
+
+Crates: `sh1ft` (app, window, panes, palette, keymap), `sh1ft-term` (terminal view, selection,
+copy mode, search), `sh1ft-hc` (core protocol client), `sh1ft-config`, `sh1ft-agents` (agent
+hooks). A tab is a tree of splits (`layout.rs`); each leaf is one core terminal, and the tab
+order and layouts are kept in `ui.json`.
 
 The layers stay decoupled: the runtime is reached only through its socket protocol, the terminal
 layer only sees bytes in and screen state out, and the UI only talks to the terminal layer.

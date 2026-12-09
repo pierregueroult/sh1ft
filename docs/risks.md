@@ -8,7 +8,7 @@ The risks listed in the project brief, with what is known so far. Updated after 
 | Ownership of PTYs | **Resolved** | herdr-core owns them through its holder process; survival across a core restart not exercised yet |
 | Access to raw terminal streams | **Resolved** | `terminal.attach` gives raw bytes per channel, with flow control |
 | Terminal state after reconnection | **Resolved** | The core repaints on attach ([spike 01](spikes/01-headless-attach.md)) |
-| Accurate TUI rendering | **Partly resolved** | Colors, styles, alternate screen (vim) render right in GPUI ([spike 02](spikes/02-gpui-terminal.md)). Wide characters off by a spacer cell; keyboard modes, IME, mouse untested |
+| Accurate TUI rendering | **Mostly resolved** | Colors, styles, alternate screen, wide characters, kitty keyboard, mouse reporting and bracketed paste work ([spike 02](spikes/02-gpui-terminal.md), [gpui](integrations/gpui.md)). IME and grapheme clusters (mode 2027) not done. libghostty's OSC parser buffers an OSC 52 payload without bound before sh1ft sees it (upstream) |
 | GPUI and libghostty API stability | Open | Both pre-1.0. GPUI standalone repo not published yet ([gpui](integrations/gpui.md)). Build needs the Metal toolchain or `runtime_shaders` |
 | Agent lifecycle detection | **Partly resolved** | Claude Code reports OSC 7501 natively and `events.subscribe` streams it ([agents](integrations/agents.md)). Codex and Mistral Vibe report it natively from known releases, not run here; the settings page tells which installed versions do |
 | Semantic context from terminal output | Open | `terminal.read` gives text; native agent history adapters may still be needed |

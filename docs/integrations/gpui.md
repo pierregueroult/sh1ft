@@ -65,16 +65,15 @@ Spike shortcuts, not to copy into the product:
 - `#[gpui::test]` with the `test-support` feature drives a view without a window (about 12 s for
   the flood test in a debug build).
 
-Not covered yet: IME, mouse reporting to programs, focus reports, wide-character selection by
-half cell.
+Not covered yet: IME, grapheme clusters under mode 2027.
 
 ## Workspace window (`crates/sh1ft`)
 
 - The window opens at once on a "starting the terminal core" screen; `login_env` and
   `ensure_core` block, so they run on `background_spawn`, and the workspace replaces the screen
   when the core answers (or the error is shown).
-- Tab actions are plain `actions!` (`SelectTab1`..`SelectTab9`): an action carrying a number
-  needs serde and schemars derives, for nine keys that is not worth it.
+- `GotoTab(usize)` and `SendText(String)` derive `gpui::Action` with `no_json`: an action
+  carrying data needs no serde or schemars derives when it is never read from a JSON keymap.
 - A `#[gpui::test]` that talks to a real core needs `cx.executor().allow_parking()`, then a loop
   of `run_until_parked` and short sleeps until the condition holds: the core's replies arrive on
   other threads (test `new_terminal_appears_selected_and_attached`).
@@ -93,6 +92,45 @@ half cell.
   it started in.
 - A window manager may resize the window at launch; zsh redraws its prompt on resize and may
   overwrite the lines just above it, as in any terminal.
+
+## Keyboard modes, palette and modal keys (`crates/sh1ft/src/window.rs`, `keymap.rs`)
+
+- GPUI runs a bound key's action before any key listener. The prefix machine is a
+  `capture_key_down` on the workspace div: it sees every key the keymap did not bind, before the
+  focused pane's `on_key_down`, and `stop_propagation` keeps the key from the program.
+- The keymap is rebuilt from the config (`keymap::install`, `cx.clear_key_bindings` then
+  `cx.bind_keys`); a reload can switch modes without a restart.
+- While the palette is open, a `cx.intercept_keystrokes` handler stops every key before the
+  keymap. GPUI still calls the first capture listener on the path after an interceptor stops a
+  key (`dispatch_key_down_up_event` checks propagation after the call), and that listener is the
+  workspace's, which hands the key to the palette. A GPUI update that changes this breaks palette
+  typing: the palette window tests guard it.
+- The paste dialog takes keys through the same capture listener, but bound keys still run behind
+  it (deferred).
+
+## Window look
+
+- `window.set_background_appearance` follows the config: `Opaque`, `Transparent` with
+  `background-opacity` below 1, `Blurred` with `background-blur` as well.
+- Agent dots pulse on a `background_executor().timer` loop that runs only while the window is
+  active and an agent works; no GPUI animation element is used.
+- Hiding the pointer while typing is not done: GPUI 0.2.2 has `CursorStyle::None`
+  (`setHiddenUntilMouseMoves` on macOS) but sh1ft does not use it yet.
+- In tests, GPUI timers wait on the test clock: a test that waits on one moves it with
+  `cx.executor().advance_clock` (test `window_reconnects_after_the_core_stops`).
+
+## Core connection
+
+- `hello` and `server.restart` time out after 10 s (`Client::connect_timeout`, `call_within`).
+  macOS refuses `set_read_timeout` with EINVAL on a socket whose peer already closed: the
+  timeout is cleared after the hello and the error ignored.
+- When the subscribe stream ends or says `Closed`, the window shows "Reconnecting to the terminal
+  core…", runs `ensure_core` again (0.5 s, doubling, capped at 5 s), drops every view and
+  subscribes again; a generation counter drops events and attaches from the older connection.
+- `terminal.run` replies, and the order the core numbers the terminals in, can differ from the
+  order the tabs were asked in (the test dispatcher also runs tasks in a random order): a reply
+  never takes the selection from an adopted new tab further right, so two quick `cmd-t` end on
+  the last tab (test `two_fast_new_tabs_both_get_selected_in_turn`).
 
 ## Settings window (`crates/sh1ft/src/settings.rs`)
 
