@@ -23,15 +23,16 @@ pub const STARTER_SETTINGS: &str = r#"{
 }
 "#;
 
-/// What "Open Keymap File" creates. A top-level array cannot name its schema: point your editor
-/// at ./schemas/keymap.json for completion.
-pub const STARTER_KEYMAP: &str = r#"// Schema: ./schemas/keymap.json
-// Keys are modifiers and a key joined by "-": cmd-shift-p, ctrl-a, alt-enter.
-// An action is a name, ["goto_tab", 3], ["send_text", "ls\n"], or null to remove a default key.
-[
-  { "context": "Workspace", "bindings": {} },
-  { "context": "Prefix", "bindings": {} }
-]
+/// What "Open Keymap File" creates.
+pub const STARTER_KEYMAP: &str = r#"{
+  "$schema": "./schemas/keymap.json",
+  // Keys are modifiers and a key joined by "-": cmd-shift-p, ctrl-a, alt-enter.
+  // An action is a name, ["goto_tab", 3], ["send_text", "ls\n"], or null to remove a default key.
+  "bindings": [
+    { "context": "Workspace", "bindings": {} },
+    { "context": "Prefix", "bindings": {} }
+  ]
+}
 "#;
 
 /// Files larger than this are not read.

@@ -1,10 +1,14 @@
-//! `keymap.json`: blocks of bindings by context, Zed's shape.
+//! `keymap.json`: blocks of bindings by context, as in Zed, inside an object so the file can
+//! name its schema.
 //!
 //! ```json
-//! [
-//!   { "context": "Workspace", "bindings": { "cmd-k": "zoom", "cmd-d": null } },
-//!   { "context": "Prefix", "bindings": { "y": ["send_text", "yes\n"] } }
-//! ]
+//! {
+//!   "$schema": "./schemas/keymap.json",
+//!   "bindings": [
+//!     { "context": "Workspace", "bindings": { "cmd-k": "zoom", "cmd-d": null } },
+//!     { "context": "Prefix", "bindings": { "y": ["send_text", "yes\n"] } }
+//!   ]
+//! }
 //! ```
 
 use serde_json_lenient::Value;
@@ -13,9 +17,27 @@ use crate::{ACTIONS, BindAction, Config, Trigger};
 
 /// Puts the bindings of `value` in `config`; each one sh1ft cannot use is a message.
 pub(crate) fn apply(value: &Value, config: &mut Config, problems: &mut Vec<String>) {
-    let Value::Array(blocks) = value else {
-        problems.push("expected an array of { \"context\", \"bindings\" } blocks".into());
+    let Value::Object(file) = value else {
+        problems.push(
+            "expected { \"bindings\": [...] }: wrap the blocks in an object under \"bindings\""
+                .into(),
+        );
         return;
+    };
+    for key in file
+        .keys()
+        .filter(|k| !["$schema", "bindings"].contains(&k.as_str()))
+    {
+        problems.push(format!("{key}: unknown key, expected $schema or bindings"));
+    }
+    let blocks = match file.get("bindings") {
+        Some(Value::Array(blocks)) => blocks.as_slice(),
+        None => &[],
+        Some(_) => {
+            problems
+                .push("bindings: expected an array of { \"context\", \"bindings\" } blocks".into());
+            return;
+        }
     };
     for (index, block) in blocks.iter().enumerate() {
         let at = format!("[{index}]");

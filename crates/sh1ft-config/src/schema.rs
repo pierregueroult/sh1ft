@@ -28,52 +28,60 @@ fn keymap() -> serde_json::Value {
         .copied()
         .filter(|a| *a != "goto_tab")
         .collect();
+    let block = json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["context", "bindings"],
+        "properties": {
+            "context": {
+                "description": "\"Workspace\": direct keys. \"Prefix\": keys after the prefix (keymap.mode \"prefix\").",
+                "enum": ["Workspace", "Prefix"]
+            },
+            "bindings": {
+                "type": "object",
+                "propertyNames": {
+                    "pattern": format!(
+                        "^((cmd|ctrl|alt|shift)-)*(.|{})$",
+                        KEY_NAMES.join("|")
+                    )
+                },
+                "additionalProperties": {
+                    "anyOf": [
+                        { "description": "An action.", "enum": plain },
+                        {
+                            "description": "Go to a tab, 1 to 10.",
+                            "type": "array",
+                            "prefixItems": [
+                                { "const": "goto_tab" },
+                                { "type": "integer", "minimum": 1, "maximum": 10 }
+                            ],
+                            "minItems": 2,
+                            "maxItems": 2
+                        },
+                        {
+                            "description": "Send text to the program.",
+                            "type": "array",
+                            "prefixItems": [{ "const": "send_text" }, { "type": "string" }],
+                            "minItems": 2,
+                            "maxItems": 2
+                        },
+                        { "description": "Remove the default binding of the key.", "type": "null" }
+                    ]
+                }
+            }
+        }
+    });
     json!({
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "title": "sh1ft keymap",
-        "description": "Blocks of key bindings. A key is modifiers and a key joined by \"-\": cmd-shift-p, ctrl-a, alt-enter.",
-        "type": "array",
-        "items": {
-            "type": "object",
-            "additionalProperties": false,
-            "required": ["context", "bindings"],
-            "properties": {
-                "context": {
-                    "description": "\"Workspace\": direct keys. \"Prefix\": keys after the prefix (keymap.mode \"prefix\").",
-                    "enum": ["Workspace", "Prefix"]
-                },
-                "bindings": {
-                    "type": "object",
-                    "propertyNames": {
-                        "pattern": format!(
-                            "^((cmd|ctrl|alt|shift)-)*(.|{})$",
-                            KEY_NAMES.join("|")
-                        )
-                    },
-                    "additionalProperties": {
-                        "anyOf": [
-                            { "description": "An action.", "enum": plain },
-                            {
-                                "description": "Go to a tab, 1 to 10.",
-                                "type": "array",
-                                "prefixItems": [
-                                    { "const": "goto_tab" },
-                                    { "type": "integer", "minimum": 1, "maximum": 10 }
-                                ],
-                                "minItems": 2,
-                                "maxItems": 2
-                            },
-                            {
-                                "description": "Send text to the program.",
-                                "type": "array",
-                                "prefixItems": [{ "const": "send_text" }, { "type": "string" }],
-                                "minItems": 2,
-                                "maxItems": 2
-                            },
-                            { "description": "Remove the default binding of the key.", "type": "null" }
-                        ]
-                    }
-                }
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+            "$schema": { "description": "The schema this file follows, for editors.", "type": "string" },
+            "bindings": {
+                "description": "Blocks of key bindings. A key is modifiers and a key joined by \"-\": cmd-shift-p, ctrl-a, alt-enter.",
+                "type": "array",
+                "items": block
             }
         }
     })

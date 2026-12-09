@@ -95,13 +95,17 @@ the old Ghostty shape no longer fits):
 
 ### `keymap.json`
 
-Zed's shape: a list of blocks, each a context and its bindings.
+Zed's blocks, each a context and its bindings, inside an object under `bindings` so the file can
+name its `$schema` (a bare array cannot; decided with the owner after the first version).
 
 ```jsonc
-[
-  { "context": "Workspace", "bindings": { "cmd-t": "new_tab", "cmd-shift-1": ["goto_tab", 1] } },
-  { "context": "Prefix", "bindings": { "v": "split_right", "x": null, "y": ["send_text", "yes\n"] } }
-]
+{
+  "$schema": "./schemas/keymap.json",
+  "bindings": [
+    { "context": "Workspace", "bindings": { "cmd-t": "new_tab", "cmd-shift-1": ["goto_tab", 1] } },
+    { "context": "Prefix", "bindings": { "v": "split_right", "x": null, "y": ["send_text", "yes\n"] } }
+  ]
+}
 ```
 
 - `Workspace`: keys bound in both keymap modes (today's `keybind`). `Prefix`: keys after the
@@ -159,7 +163,7 @@ Zed's shape: a list of blocks, each a context and its bindings.
 
 - "Open config file" in the palette opens `settings.json`, creating it if missing with only
   `"$schema"` and an empty body. A palette entry "Open keymap file" does the same for
-  `keymap.json` (an empty list with its `$schema`).
+  `keymap.json` (its `$schema` and two empty blocks).
 - sh1ft never rewrites a user file.
 
 ## Migration

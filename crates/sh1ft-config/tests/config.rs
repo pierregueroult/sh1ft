@@ -181,7 +181,7 @@ fn a_broken_file_is_one_problem_and_absent() {
     let path = home.write("settings.json", r#"{"font": {"size": 15}"#);
     home.write(
         "keymap.json",
-        r#"[{"context": "Workspace", "bindings": {"cmd-k": "zoom"}}]"#,
+        r#"{"bindings": [{"context": "Workspace", "bindings": {"cmd-k": "zoom"}}]}"#,
     );
     let config = home.load();
     assert_eq!(config.font_size, 13.);
@@ -239,12 +239,15 @@ fn keymap_blocks_by_context() {
     let home = Home::new();
     home.write(
         "keymap.json",
-        r#"[
-          // direct keys
-          { "context": "Workspace", "bindings": {
-              "cmd-k": "zoom", "cmd-shift-1": ["goto_tab", 3], "cmd-d": null } },
-          { "context": "Prefix", "bindings": { "y": ["send_text", "yes\n"] } },
-        ]"#,
+        r#"{
+          "$schema": "./schemas/keymap.json",
+          "bindings": [
+            // direct keys
+            { "context": "Workspace", "bindings": {
+                "cmd-k": "zoom", "cmd-shift-1": ["goto_tab", 3], "cmd-d": null } },
+            { "context": "Prefix", "bindings": { "y": ["send_text", "yes\n"] } },
+          ],
+        }"#,
     );
     let config = home.load();
     assert!(config.problems.is_empty(), "{:?}", config.problems);
@@ -274,9 +277,9 @@ fn a_bad_binding_drops_alone() {
     let home = Home::new();
     home.write(
         "keymap.json",
-        r#"[{ "context": "Workspace", "bindings": {
+        r#"{"bindings": [{ "context": "Workspace", "bindings": {
             "cmd-k": "zoom", "cmd-j": "fly", "cmd-l": ["goto_tab", 11],
-            "hyper-x": "zoom", "cmd-m": ["send_text", 4], "cmd-n": "goto_tab" } }]"#,
+            "hyper-x": "zoom", "cmd-m": ["send_text", 4], "cmd-n": "goto_tab" } }]}"#,
     );
     let config = home.load();
     assert_eq!(config.keybinds.len(), 1);
@@ -288,8 +291,29 @@ fn an_unknown_context_drops_its_block() {
     let home = Home::new();
     home.write(
         "keymap.json",
-        r#"[{ "context": "Editor", "bindings": { "cmd-k": "zoom" } },
-            { "context": "Workspace", "bindings": { "cmd-j": "zoom" } }]"#,
+        r#"{"bindings": [{ "context": "Editor", "bindings": { "cmd-k": "zoom" } },
+            { "context": "Workspace", "bindings": { "cmd-j": "zoom" } }]}"#,
+    );
+    let config = home.load();
+    assert_eq!(config.keybinds.len(), 1);
+    assert_eq!(config.problems.len(), 1, "{:?}", config.problems);
+}
+
+#[test]
+fn a_bare_array_or_an_unknown_key_is_a_problem() {
+    let home = Home::new();
+    home.write(
+        "keymap.json",
+        r#"[{ "context": "Workspace", "bindings": { "cmd-k": "zoom" } }]"#,
+    );
+    let config = home.load();
+    assert!(config.keybinds.is_empty());
+    let problems = messages(&config);
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    assert!(problems[0].contains("\"bindings\""), "{problems:?}");
+    home.write(
+        "keymap.json",
+        r#"{"bindigns": [], "bindings": [{ "context": "Workspace", "bindings": { "cmd-k": "zoom" } }]}"#,
     );
     let config = home.load();
     assert_eq!(config.keybinds.len(), 1);
@@ -417,7 +441,7 @@ fn changed_sees_a_new_mtime() {
     }
     // A file that appears counts too.
     let config = home.load();
-    home.write("keymap.json", "[]");
+    home.write("keymap.json", r#"{"bindings": []}"#);
     assert!(changed(&config));
 }
 
@@ -467,5 +491,5 @@ fn the_starter_files_point_to_their_schemas() {
     let config = home.load();
     assert!(config.problems.is_empty(), "{:?}", config.problems);
     assert!(sh1ft_config::STARTER_SETTINGS.contains("./schemas/settings.json"));
-    assert!(sh1ft_config::STARTER_KEYMAP.contains("schemas/keymap.json"));
+    assert!(sh1ft_config::STARTER_KEYMAP.contains(r#""$schema": "./schemas/keymap.json""#));
 }

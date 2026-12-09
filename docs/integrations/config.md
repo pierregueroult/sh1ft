@@ -9,7 +9,7 @@ that keeps its default: the rest of the file still applies.
 | File | What |
 | --- | --- |
 | `settings.json` | Every setting, grouped by key (below) |
-| `keymap.json` | Bindings, in blocks by context |
+| `keymap.json` | Bindings, in blocks by context under `bindings` |
 | `themes/<name>.json` | A theme, terminal colors only; wins over a built-in theme of the same name |
 | `schemas/*.json` | Written by sh1ft for editors: `settings.json`, `keymap.json`, `theme.json` |
 
@@ -75,11 +75,13 @@ applies nothing; the other files still apply.
 ## keymap.json
 
 ```jsonc
-// Schema: ./schemas/keymap.json
-[
-  { "context": "Workspace", "bindings": { "cmd-k": "zoom", "cmd-d": null } },
-  { "context": "Prefix", "bindings": { "y": ["send_text", "yes\n"], "-": "split_down" } }
-]
+{
+  "$schema": "./schemas/keymap.json",
+  "bindings": [
+    { "context": "Workspace", "bindings": { "cmd-k": "zoom", "cmd-d": null } },
+    { "context": "Prefix", "bindings": { "y": ["send_text", "yes\n"], "-": "split_down" } }
+  ]
+}
 ```
 
 - `Workspace` binds direct keys, `Prefix` the keys after the prefix. Each binding goes over the
@@ -88,8 +90,8 @@ applies nothing; the other files still apply.
   (`cmd-shift-p`, `alt-enter`); `cmd--` is cmd and minus, `-` alone is minus. A key is one
   character (case kept: `H` is shift-h) or `enter`, `escape`, `tab`, `space`, `backspace`,
   `delete`, `insert`, the arrows, `home`, `end`, `pageup`, `pagedown`, `f1` to `f12`.
-- A top-level array cannot hold `$schema`: the starter file names the schema in a comment, and
-  an editor needs it set once by hand for completion.
+- The blocks sit in an object under `bindings`, unlike Zed's bare array, so the file can name its
+  schema with `$schema`. A bare array is a problem that says to wrap it.
 
 ## Actions
 
