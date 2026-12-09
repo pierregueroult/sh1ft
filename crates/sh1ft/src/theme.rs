@@ -3,10 +3,7 @@
 
 use std::time::Duration;
 
-use gpui::{
-    App, BoxShadow, Div, Hsla, IntoElement, ParentElement, Rgba, SharedString, Styled, div, point,
-    px,
-};
+use gpui::{App, Div, Hsla, IntoElement, ParentElement, Rgba, SharedString, Styled, div, px};
 use sh1ft_term::{Appearance, Rgb};
 
 /// Corner radius of controls and rows.
@@ -21,11 +18,17 @@ pub const TEXT_BODY: f32 = 13.;
 pub const SIDEBAR_INSET: f32 = 8.;
 /// Inset of a row's content.
 pub const ROW_INSET: f32 = 10.;
-/// Height of the band across the top: traffic lights over the sidebar, the tab's title over
-/// the terminals. The window drags from it.
-pub const HEADER: f32 = 40.;
-/// Where macOS draws the traffic lights, centered in the header.
-pub const TRAFFIC_LIGHTS: (f32, f32) = (14., 14.);
+/// The space around the sidebar and the terminals, and between terminals: the window's own
+/// translucency shows through it.
+pub const GAP: f32 = 8.;
+/// Corner radius of a terminal card (shadcn's `rounded-xl` on the inset content).
+pub const PANE_RADIUS: f32 = 12.;
+/// The band at the top of the sidebar that holds the traffic lights; the window drags from the
+/// native titlebar over it.
+pub const TRAFFIC_BAND: f32 = 40.;
+/// Where macOS draws the traffic lights, in the sidebar's top left corner.
+pub const TRAFFIC_LIGHTS: (f32, f32) = (16., 17.);
+
 /// Overlays come and go in this long, eased by [`ease`].
 pub const OVERLAY_MS: Duration = Duration::from_millis(120);
 /// One step of the working dot's pulse: a few repaints a second, not an animation frame each
@@ -80,6 +83,9 @@ pub struct Chrome {
     pub hairline: Hsla,
     pub hover: Hsla,
     pub selected: Hsla,
+    /// A folder's card in the sidebar, and a selected row on it.
+    pub card: Hsla,
+    pub card_selected: Hsla,
     pub text: Hsla,
     pub muted: Hsla,
     pub accent: Hsla,
@@ -100,6 +106,19 @@ impl Chrome {
     }
 }
 
+impl Chrome {
+    /// A folder's own color, the same for the same key on every launch: one of the palette's
+    /// green, yellow, blue, magenta and cyan (red reads as an error).
+    pub fn tint(&self, key: &str) -> Hsla {
+        // FNV-1a: stable across runs, unlike the std hasher.
+        let hash = key.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
+            (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+        });
+        let slots = [2, 3, 4, 5, 6];
+        self.palette[slots[(hash % slots.len() as u64) as usize]]
+    }
+}
+
 /// The spec's mixes of the foreground into the background.
 pub fn chrome(a: &Appearance) -> Chrome {
     let (bg, fg) = (a.background, a.foreground);
@@ -117,6 +136,8 @@ pub fn chrome(a: &Appearance) -> Chrome {
         hairline: hsla(mix(bg, fg, 0.08)),
         hover: hsla(mix(bg, fg, 0.06)),
         selected: hsla(mix(bg, fg, 0.10)),
+        card: hsla(mix(bg, fg, 0.09)),
+        card_selected: hsla(mix(bg, fg, 0.17)),
         text: hsla(fg),
         muted,
         accent: hsla(a.palette[4]),
@@ -130,7 +151,13 @@ pub fn current(cx: &App) -> Chrome {
     chrome(&cx.try_global::<Appearance>().cloned().unwrap_or_default())
 }
 
-/// A floating panel: glass, radius, hairline, one soft shadow.
+/// The window's own color, under the sidebar and around the terminals (shadcn's
+/// `bg-sidebar`): solid, so only the terminals show the desktop through.
+pub fn backdrop(c: &Chrome) -> Hsla {
+    c.surface
+}
+
+/// A floating panel: glass, radius, hairline. No shadow: sh1ft draws none.
 pub fn overlay(c: &Chrome) -> Div {
     let mut fill = c.surface;
     fill.a = c.glass_alpha.max(0.92);
@@ -139,17 +166,6 @@ pub fn overlay(c: &Chrome) -> Div {
         .rounded(px(RADIUS))
         .border_1()
         .border_color(c.hairline)
-        .shadow(vec![BoxShadow {
-            color: Hsla {
-                h: 0.,
-                s: 0.,
-                l: 0.,
-                a: 0.65,
-            },
-            offset: point(px(0.), px(24.)),
-            blur_radius: px(64.),
-            spread_radius: px(-24.),
-        }])
 }
 
 /// A small label in a color: the color for the text, a tint of it behind.
@@ -208,6 +224,27 @@ mod tests {
         let mut a = appearance(BLACK, WHITE);
         a.background_opacity = 0.75;
         assert_eq!(chrome(&a).glass_alpha, 0.75);
+    }
+
+    #[test]
+    fn a_folder_keeps_its_tint_and_never_takes_red() {
+        let c = chrome(&appearance(BLACK, WHITE));
+        let red = c.palette[1];
+        for key in [
+            "/a",
+            "/b/c",
+            "/Users/me/code/sh1ft",
+            "",
+            "/tmp/one",
+            "/tmp/two",
+        ] {
+            assert_eq!(c.tint(key), c.tint(key));
+            assert_ne!(c.tint(key), red, "{key}");
+        }
+        let distinct: std::collections::HashSet<String> = (0..50)
+            .map(|i| format!("{:?}", c.tint(&format!("/repo/{i}"))))
+            .collect();
+        assert!(distinct.len() > 1);
     }
 
     #[test]

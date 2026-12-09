@@ -2,7 +2,7 @@
 //! tab is selected and which pane has its focus. The core decides which terminals exist;
 //! `ui.json` keeps the rest.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -10,7 +10,15 @@ use serde::{Deserialize, Serialize};
 use sh1ft_hc::{CoreEvent, Status, TerminalInfo};
 
 use crate::layout::{Dir, Direction, Layout, Rect, RemoveResult};
-use crate::sidebar;
+use crate::pins::Recipe;
+use crate::{sections, sidebar};
+
+/// A pinned terminal: its recipe, and the terminal running it while there is one.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Pin {
+    pub recipe: Recipe,
+    pub address: Option<String>,
+}
 
 /// Whether the window holds a terminal view for a pane.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -28,11 +36,20 @@ pub struct Pane {
     pub address: String,
     pub title: String,
     pub cwd: Option<PathBuf>,
+    /// The checkout and repository `cwd` belongs to: the sidebar groups tabs by them.
+    pub project: Option<sections::Project>,
     pub status: Option<Status>,
+    /// Done or failed while on another pane, and not focused since.
+    pub unseen: bool,
+    /// When the state last changed, ms since the epoch: the core's word for it, else when this
+    /// window saw it change.
+    pub since: Option<u64>,
     /// Confirmed by the core; panes loaded from `ui.json` are not until the first snapshot.
     pub live: bool,
     /// Foreground program name.
     pub program: Option<String>,
+    /// The foreground program's argv, when it is not the terminal's own program (the shell).
+    pub command: Option<Vec<String>>,
     /// The program's pid as last seen: a snapshot with another one means a new program, and a
     /// new attach stream.
     pub pid: Option<u32>,
@@ -58,23 +75,110 @@ impl Pane {
             address: address.to_owned(),
             title: String::new(),
             cwd: None,
+            project: None,
             status: None,
+            unseen: false,
+            since: None,
             live: false,
             program: None,
+            command: None,
             pid: None,
             view: ViewState::None,
             owned: false,
         }
     }
 
-    fn update(&mut self, info: &TerminalInfo) {
+    /// `on_screen`: the pane has the focus, so a change of status is seen as it happens.
+    fn update(&mut self, info: &TerminalInfo, on_screen: bool) {
         self.title = info.title.clone();
-        self.cwd = current_cwd(info.cwd.as_ref(), info.foreground.as_ref());
+        self.set_cwd(current_cwd(info.cwd.as_ref(), info.foreground.as_ref()));
         self.owned = info.labels.contains_key(LABEL);
-        self.status = info.status.clone();
-        self.program = info.foreground.as_ref().map(|f| f.name.clone());
+        // What a pane already reports when first seen happened while nobody was watching it,
+        // and was not missed either: it settles.
+        let first_sight = !self.live;
+        self.set_status(info.status.clone(), on_screen || first_sight);
+        if info.status_ms.is_some() {
+            self.since = info.status_ms;
+        }
         self.pid = info.pid;
+        self.set_foreground(info.foreground.as_ref());
         self.live = true;
+    }
+
+    /// The program in front: its name, and its argv unless it is the terminal's own program.
+    fn set_foreground(&mut self, foreground: Option<&sh1ft_hc::Foreground>) {
+        self.program = foreground.map(|f| f.name.clone());
+        let pid = self.pid;
+        self.command = foreground
+            .filter(|f| pid.is_some_and(|pid| i64::from(pid) != i64::from(f.pid)))
+            .map(|f| f.argv.clone());
+    }
+
+    fn set_cwd(&mut self, cwd: Option<PathBuf>) {
+        if cwd != self.cwd || (cwd.is_some() && self.project.is_none()) {
+            self.project = cwd.as_deref().map(sections::project);
+            self.cwd = cwd;
+        } else if let Some(project) = self.project.as_mut() {
+            // Same folder, maybe another branch: one small file to read.
+            project.branch = sections::branch(&project.checkout);
+        }
+    }
+
+    /// A new state ending a turn off screen leaves the pane unseen; any other new state, seen.
+    fn set_status(&mut self, status: Option<Status>, on_screen: bool) {
+        let state = |s: &Option<Status>| s.as_ref().map(|s| s.state.clone());
+        if state(&status) != state(&self.status) {
+            let ended = matches!(state(&status).as_deref(), Some("done" | "error"));
+            self.unseen = ended && !on_screen;
+            self.since = status.as_ref().map(|_| now_ms());
+        }
+        self.status = status;
+    }
+}
+
+/// Now, in ms since the epoch, as the core counts.
+/// The user's home folder: where a recipe without a known folder runs.
+fn home() -> PathBuf {
+    std::env::var_os("HOME").map_or_else(|| PathBuf::from("/"), PathBuf::from)
+}
+
+pub fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
+/// Which list the sidebar shows.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SidebarMode {
+    #[default]
+    Terminals,
+    Agents,
+}
+
+/// What the sidebar remembers between launches.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SidebarPrefs {
+    pub mode: SidebarMode,
+    /// The sections and folders folded or opened against their default, by key.
+    pub open: BTreeMap<String, bool>,
+}
+
+impl SidebarPrefs {
+    pub fn is_open(&self, key: &str, default: bool) -> bool {
+        self.open.get(key).copied().unwrap_or(default)
+    }
+
+    /// Folds or opens `key`; back at its default, it is forgotten.
+    pub fn toggle(&mut self, key: &str, default: bool) {
+        let open = !self.is_open(key, default);
+        if open == default {
+            self.open.remove(key);
+        } else {
+            self.open.insert(key.to_owned(), open);
+        }
     }
 }
 
@@ -89,6 +193,8 @@ pub enum Effect {
     Remove(String),
     Attach(String),
     Detach(String),
+    /// An agent started waiting for the user while the window is in the background: say so.
+    Announce(String),
 }
 
 /// Panes split side by side or stacked, one of them focused.
@@ -120,8 +226,15 @@ pub struct Workspace {
     pub panes: Vec<Pane>,
     pub tabs: Vec<Tab>,
     pub selected: Option<u64>,
+    pub sidebar: SidebarPrefs,
+    pub pins: Vec<Pin>,
+    pub awake: crate::awake::Mode,
+    /// The listed tab selected before a pin: where leaving the pin goes back to.
+    before_pin: Option<u64>,
     next_id: u64,
     pending: Vec<PendingSplit>,
+    /// The window is in the background: the focused pane is not on anyone's screen.
+    away: bool,
 }
 
 const VERSION: u32 = 2;
@@ -133,6 +246,12 @@ pub struct Saved {
     tabs: Vec<SavedTab>,
     /// Index into `tabs`.
     selected: Option<usize>,
+    #[serde(default)]
+    sidebar: SidebarPrefs,
+    #[serde(default)]
+    pins: Vec<Pin>,
+    #[serde(default)]
+    awake: crate::awake::Mode,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -165,15 +284,23 @@ impl Workspace {
         else {
             return Workspace::default();
         };
+        let mut sidebar = SidebarPrefs::default();
+        let mut pins = Vec::new();
+        let mut awake = crate::awake::Mode::default();
         let (tabs, selected) = match saved {
-            AnySaved::V2(saved) if saved.version == VERSION => (
-                saved
-                    .tabs
-                    .into_iter()
-                    .map(|t| (t.layout, t.focused))
-                    .collect::<Vec<_>>(),
-                saved.selected,
-            ),
+            AnySaved::V2(saved) if saved.version == VERSION => {
+                sidebar = saved.sidebar;
+                pins = saved.pins;
+                awake = saved.awake;
+                (
+                    saved
+                        .tabs
+                        .into_iter()
+                        .map(|t| (t.layout, t.focused))
+                        .collect::<Vec<_>>(),
+                    saved.selected,
+                )
+            }
             AnySaved::V2(_) => return Workspace::default(),
             AnySaved::V1(v1) => {
                 let selected = v1
@@ -187,7 +314,12 @@ impl Workspace {
                 (tabs, selected)
             }
         };
-        let mut ws = Workspace::default();
+        let mut ws = Workspace {
+            sidebar,
+            pins,
+            awake,
+            ..Workspace::default()
+        };
         let mut seen = HashSet::new();
         for (i, (mut layout, focused)) in tabs.into_iter().enumerate() {
             layout.sanitize();
@@ -239,6 +371,9 @@ impl Workspace {
                 })
                 .collect(),
             selected: self.selected_index(),
+            sidebar: self.sidebar.clone(),
+            pins: self.pins.clone(),
+            awake: self.awake,
         }
     }
 
@@ -260,10 +395,22 @@ impl Workspace {
                 Vec::new()
             }
             CoreEvent::Status { terminal, status } => {
-                if let Some(pane) = self.pane_mut(terminal) {
-                    pane.status = status.clone();
+                let on_screen = self.on_screen(terminal);
+                let away = self.away;
+                let Some(pane) = self.pane_mut(terminal) else {
+                    return Vec::new();
+                };
+                let waits = |p: &Pane| {
+                    sections::section(p.status.as_ref(), p.unseen)
+                        == Some(sections::Section::Attention)
+                };
+                let before = waits(pane);
+                pane.set_status(status.clone(), on_screen);
+                if away && !before && waits(pane) {
+                    vec![Effect::Announce(terminal.clone())]
+                } else {
+                    Vec::new()
                 }
-                Vec::new()
             }
             CoreEvent::Title { terminal, title } => {
                 if let Some(pane) = self.pane_mut(terminal) {
@@ -276,8 +423,9 @@ impl Workspace {
                 foreground,
             } => {
                 if let Some(pane) = self.pane_mut(terminal) {
-                    pane.program = foreground.as_ref().map(|f| f.name.clone());
-                    pane.cwd = current_cwd(pane.cwd.as_ref(), foreground.as_ref());
+                    pane.set_foreground(foreground.as_ref());
+                    let cwd = current_cwd(pane.cwd.as_ref(), foreground.as_ref());
+                    pane.set_cwd(cwd);
                 }
                 Vec::new()
             }
@@ -359,6 +507,28 @@ impl Workspace {
 
     pub fn focused_pane(&self) -> Option<&Pane> {
         self.pane(&self.selected_tab()?.focused)
+    }
+
+    pub fn set_away(&mut self, away: bool) {
+        self.away = away;
+    }
+
+    /// The pane someone is looking at: the focused one, while the window is in front.
+    fn on_screen(&self, address: &str) -> bool {
+        !self.away && self.focused_address() == Some(address)
+    }
+
+    /// The focused pane has been seen, unless the window is in the background.
+    pub fn mark_seen(&mut self) {
+        if self.away {
+            return;
+        }
+        let Some(address) = self.focused_address().map(str::to_owned) else {
+            return;
+        };
+        if let Some(pane) = self.pane_mut(&address) {
+            pane.unseen = false;
+        }
     }
 
     pub fn focused_address(&self) -> Option<&str> {
@@ -471,21 +641,170 @@ impl Workspace {
             focused: address.to_owned(),
             zoomed: false,
         });
+        // A pin's recipe started this terminal: it shows.
+        if self
+            .pins
+            .iter()
+            .any(|p| p.address.as_deref() == Some(address))
+        {
+            self.selected = Some(id);
+        }
     }
 
-    /// `cmd-1`..`cmd-9`, from 0; past the last tab nothing changes.
+    /// `cmd-1`..`cmd-9`, from 0 among the listed tabs; past the last one nothing changes.
     pub fn select_index(&mut self, i: usize) {
-        if let Some(tab) = self.tabs.get(i) {
-            self.selected = Some(tab.id);
+        let id = self.listed_tabs().nth(i).map(|t| t.id);
+        if id.is_some() {
+            self.selected = id;
+        }
+    }
+
+    /// Selects a tab by its id, pinned or not.
+    pub fn select(&mut self, id: u64) {
+        if self.tabs.iter().any(|t| t.id == id) {
+            self.selected = Some(id);
         }
     }
 
     pub fn select_next(&mut self) {
-        self.step(1);
+        self.step(true);
     }
 
     pub fn select_prev(&mut self) {
-        self.step(self.tabs.len().saturating_sub(1));
+        self.step(false);
+    }
+
+    /// The tabs the sidebar lists and the numbers count: all but the pins'.
+    pub fn listed_tabs(&self) -> impl Iterator<Item = &Tab> {
+        self.tabs.iter().filter(|t| !self.is_pin_tab(t))
+    }
+
+    /// The tab holds a pin's terminal.
+    pub fn is_pin_tab(&self, tab: &Tab) -> bool {
+        self.pins
+            .iter()
+            .filter_map(|p| p.address.as_deref())
+            .any(|a| tab.layout.contains(a))
+    }
+
+    /// Pins the focused pane: its program and folder become a recipe, and the pane, alone in a
+    /// tab of its own, leaves the tab list. False when there is no pane or it is pinned already.
+    pub fn pin_focused(&mut self) -> bool {
+        let Some(pane) = self.focused_pane() else {
+            return false;
+        };
+        let address = pane.address.clone();
+        if self
+            .pins
+            .iter()
+            .any(|p| p.address.as_deref() == Some(&address))
+        {
+            return false;
+        }
+        let recipe = Recipe {
+            argv: pane.command.clone().unwrap_or_default(),
+            cwd: pane.cwd.clone().unwrap_or_else(home),
+        };
+        if self
+            .selected_tab()
+            .is_some_and(|t| t.layout.leaves().len() > 1)
+        {
+            self.take_out(&address);
+        }
+        self.pins.push(Pin {
+            recipe,
+            address: Some(address),
+        });
+        true
+    }
+
+    /// Moves `address` out of its split into a new selected tab right after it.
+    fn take_out(&mut self, address: &str) {
+        let Some(i) = self.tabs.iter().position(|t| t.layout.contains(address)) else {
+            return;
+        };
+        let tab = &mut self.tabs[i];
+        if let RemoveResult::Removed { sibling_focus } = tab.layout.remove(address) {
+            if tab.focused == address {
+                tab.focused = sibling_focus;
+            }
+            tab.zoomed = false;
+        }
+        self.before_pin = Some(tab.id);
+        let id = self.new_id();
+        self.tabs.insert(
+            i + 1,
+            Tab {
+                id,
+                layout: Layout::Leaf(address.to_owned()),
+                focused: address.to_owned(),
+                zoomed: false,
+            },
+        );
+        self.selected = Some(id);
+    }
+
+    /// Unpins: the terminal, if it runs, is an ordinary tab again.
+    pub fn unpin(&mut self, i: usize) {
+        if i < self.pins.len() {
+            self.pins.remove(i);
+        }
+    }
+
+    /// The pin whose tab is selected.
+    pub fn pin_of_selected(&self) -> Option<usize> {
+        let tab = self.selected_tab()?;
+        self.pins
+            .iter()
+            .position(|p| p.address.as_deref().is_some_and(|a| tab.layout.contains(a)))
+    }
+
+    /// The pin's terminal runs in a tab.
+    pub fn pin_running(&self, i: usize) -> bool {
+        self.pin_tab(i).is_some()
+    }
+
+    fn pin_tab(&self, i: usize) -> Option<&Tab> {
+        let address = self.pins.get(i)?.address.as_deref()?;
+        self.tab_of(address)
+    }
+
+    /// Selects a running pin's tab; false when it is stopped (its recipe has to run).
+    pub fn select_pin(&mut self, i: usize) -> bool {
+        let Some(id) = self.pin_tab(i).map(|t| t.id) else {
+            return false;
+        };
+        self.remember_listed();
+        self.selected = Some(id);
+        true
+    }
+
+    /// The pin's recipe started `address`: its tab is the pin's, selected once it shows up.
+    pub fn pin_started(&mut self, i: usize, address: &str) {
+        let Some(pin) = self.pins.get_mut(i) else {
+            return;
+        };
+        pin.address = Some(address.to_owned());
+        self.remember_listed();
+        if let Some(id) = self.tab_of(address).map(|t| t.id) {
+            self.selected = Some(id);
+        }
+    }
+
+    /// Back from a pin to the listed tab selected before, else the first one.
+    pub fn leave_pin(&mut self) {
+        let before = self
+            .before_pin
+            .filter(|id| self.listed_tabs().any(|t| t.id == *id));
+        self.selected = before.or_else(|| self.listed_tabs().next().map(|t| t.id));
+    }
+
+    fn remember_listed(&mut self) {
+        if let Some(tab) = self.selected_tab()
+            && !self.is_pin_tab(tab)
+        {
+            self.before_pin = Some(tab.id);
+        }
     }
 
     pub fn selected_index(&self) -> Option<usize> {
@@ -493,14 +812,23 @@ impl Workspace {
         self.tabs.iter().position(|t| t.id == id)
     }
 
-    fn step(&mut self, by: usize) {
-        if self.tabs.is_empty() {
+    /// Next or previous among the listed tabs; from a pin, the first or the last.
+    fn step(&mut self, forward: bool) {
+        let listed: Vec<u64> = self.listed_tabs().map(|t| t.id).collect();
+        if listed.is_empty() {
             return;
         }
-        let next = self
-            .selected_index()
-            .map_or(0, |i| (i + by) % self.tabs.len());
-        self.selected = Some(self.tabs[next].id);
+        let at = self
+            .selected
+            .and_then(|id| listed.iter().position(|l| *l == id));
+        let n = listed.len();
+        let next = match (at, forward) {
+            (Some(i), true) => (i + 1) % n,
+            (Some(i), false) => (i + n - 1) % n,
+            (None, true) => 0,
+            (None, false) => n - 1,
+        };
+        self.selected = Some(listed[next]);
     }
 
     fn new_id(&mut self) -> u64 {
@@ -546,11 +874,12 @@ impl Workspace {
     }
 
     fn upsert(&mut self, info: &TerminalInfo) {
+        let on_screen = self.on_screen(&info.address);
         match self.pane_mut(&info.address) {
-            Some(pane) => pane.update(info),
+            Some(pane) => pane.update(info, on_screen),
             None => {
                 let mut pane = Pane::new(&info.address);
-                pane.update(info);
+                pane.update(info, on_screen);
                 self.panes.push(pane);
             }
         }
@@ -574,8 +903,14 @@ impl Workspace {
                 }
             }
             RemoveResult::Empty => {
+                let pinned = self
+                    .pins
+                    .iter()
+                    .any(|p| p.address.as_deref() == Some(address));
                 let tab = self.tabs.remove(i);
-                if self.selected == Some(tab.id) {
+                if pinned && self.selected == Some(tab.id) {
+                    self.leave_pin();
+                } else if self.selected == Some(tab.id) {
                     let neighbor = self
                         .tabs
                         .get(i)
@@ -683,6 +1018,33 @@ mod tests {
 
     /// cmd-t opens where the shell is now, not where it started.
     #[test]
+    fn a_pane_knows_the_program_it_runs_unless_it_is_the_shell() {
+        let mut ws = Workspace::default();
+        let mut htop = info("t1", "running");
+        htop.pid = Some(10);
+        htop.foreground = Some(sh1ft_hc::Foreground {
+            pid: 11,
+            name: "htop".into(),
+            argv: vec!["htop".into(), "-d".into(), "10".into()],
+            cwd: "/x".into(),
+        });
+        let mut shell = info("t2", "running");
+        shell.pid = Some(20);
+        shell.foreground = Some(sh1ft_hc::Foreground {
+            pid: 20,
+            name: "zsh".into(),
+            argv: vec!["-zsh".into()],
+            cwd: "/x".into(),
+        });
+        ws.apply(&CoreEvent::Snapshot(vec![htop, shell]));
+        assert_eq!(
+            ws.pane("t1").unwrap().command.as_deref(),
+            Some(&["htop".to_owned(), "-d".into(), "10".into()][..])
+        );
+        assert_eq!(ws.pane("t2").unwrap().command, None);
+    }
+
+    #[test]
     fn cwd_follows_the_foreground() {
         let mut ws = Workspace::default();
         let mut started = info("t1", "live");
@@ -697,6 +1059,31 @@ mod tests {
         started.foreground = Some(foreground("zsh", "/work/other"));
         ws.apply(&CoreEvent::Snapshot(vec![started]));
         assert_eq!(ws.panes[0].cwd.as_deref(), Some(Path::new("/work/other")));
+    }
+
+    #[test]
+    fn a_pane_follows_a_switch_of_branch_in_place() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join(".git")).unwrap();
+        let head = dir.path().join(".git/HEAD");
+        std::fs::write(&head, "ref: refs/heads/main\n").unwrap();
+        let cwd = dir.path().to_str().unwrap().to_owned();
+        let mut ws = Workspace::default();
+        ws.apply(&live(&["t1"]));
+        let moved = |ws: &mut Workspace, program: &str| {
+            ws.apply(&CoreEvent::Foreground {
+                terminal: "t1".into(),
+                foreground: Some(foreground(program, &cwd)),
+            })
+        };
+        moved(&mut ws, "zsh");
+        let branch = |ws: &Workspace| ws.panes[0].project.as_ref().unwrap().branch.clone();
+        assert_eq!(branch(&ws).as_deref(), Some("main"));
+        std::fs::write(&head, "ref: refs/heads/feature\n").unwrap();
+        // `git switch` ran and the shell came back: same folder, new branch.
+        moved(&mut ws, "git");
+        moved(&mut ws, "zsh");
+        assert_eq!(branch(&ws).as_deref(), Some("feature"));
     }
 
     fn live(addresses: &[&str]) -> CoreEvent {
@@ -719,6 +1106,182 @@ mod tests {
         let json = serde_json::json!({"tabs": addresses, "selected": selected});
         std::fs::write(&path, json.to_string()).unwrap();
         Workspace::load(&path)
+    }
+
+    fn listed(ws: &Workspace) -> Vec<&str> {
+        ws.listed_tabs().map(|t| t.focused.as_str()).collect()
+    }
+
+    fn htop(address: &str) -> TerminalInfo {
+        let mut info = info(address, "live");
+        info.pid = Some(10);
+        info.cwd = Some("/x".into());
+        info.foreground = Some(sh1ft_hc::Foreground {
+            pid: 11,
+            name: "htop".into(),
+            argv: vec!["htop".into()],
+            cwd: "/x".into(),
+        });
+        info
+    }
+
+    #[test]
+    fn a_program_started_later_is_the_one_pinned() {
+        let mut ws = Workspace::default();
+        let mut shell = info("t1", "live");
+        shell.pid = Some(10);
+        ws.apply(&CoreEvent::Snapshot(vec![shell]));
+        ws.apply(&CoreEvent::Foreground {
+            terminal: "t1".into(),
+            foreground: Some(sh1ft_hc::Foreground {
+                pid: 11,
+                name: "htop".into(),
+                argv: vec!["htop".into()],
+                cwd: "/x".into(),
+            }),
+        });
+        assert!(ws.pin_focused());
+        assert_eq!(ws.pins[0].recipe.argv, ["htop"]);
+        ws.apply(&CoreEvent::Foreground {
+            terminal: "t1".into(),
+            foreground: Some(sh1ft_hc::Foreground {
+                pid: 10,
+                name: "zsh".into(),
+                argv: vec!["-zsh".into()],
+                cwd: "/x".into(),
+            }),
+        });
+        assert_eq!(ws.pane("t1").unwrap().command, None, "back at the shell");
+    }
+
+    #[test]
+    fn a_pinned_tab_leaves_the_tab_list() {
+        let mut ws = Workspace::default();
+        ws.apply(&CoreEvent::Snapshot(vec![
+            info("a", "live"),
+            htop("h"),
+            info("b", "live"),
+        ]));
+        ws.focus("h");
+        assert!(ws.pin_focused());
+        assert_eq!(ws.pins.len(), 1);
+        assert_eq!(ws.pins[0].recipe.argv, ["htop"]);
+        assert_eq!(ws.pins[0].recipe.cwd, std::path::Path::new("/x"));
+        assert_eq!(listed(&ws), ["a", "b"]);
+        assert!(!ws.pin_focused(), "pinned once");
+        assert_eq!(
+            sections::folder_groups(&ws)
+                .iter()
+                .flat_map(|g| g.checkouts.iter().flat_map(|c| c.tabs.clone()))
+                .count(),
+            2
+        );
+        ws.select_index(1);
+        assert_eq!(sel(&ws), Some("b"));
+        ws.select_next();
+        assert_eq!(sel(&ws), Some("a"));
+        ws.select_prev();
+        assert_eq!(sel(&ws), Some("b"));
+    }
+
+    #[test]
+    fn pinning_a_pane_of_a_split_takes_it_out_of_its_tab() {
+        let mut ws = Workspace::default();
+        ws.apply(&live(&["a"]));
+        ws.split_focused(Dir::Row, "h");
+        ws.apply(&CoreEvent::Snapshot(vec![info("a", "live"), htop("h")]));
+        ws.focus("h");
+        assert!(ws.pin_focused());
+        assert_eq!(listed(&ws), ["a"]);
+        assert_eq!(ws.tabs.len(), 2);
+        assert_eq!(ws.tab_of("a").unwrap().layout, Layout::Leaf("a".into()));
+        assert_eq!(sel(&ws), Some("h"), "the pin stays on screen");
+    }
+
+    #[test]
+    fn a_pin_outlives_its_terminal_and_runs_again() {
+        let mut ws = Workspace::default();
+        ws.apply(&CoreEvent::Snapshot(vec![info("a", "live"), htop("h")]));
+        ws.focus("h");
+        ws.pin_focused();
+        ws.apply(&live(&["a"]));
+        assert_eq!(ws.pins.len(), 1);
+        assert!(!ws.pin_running(0));
+        assert!(!ws.select_pin(0), "a stopped pin runs its recipe instead");
+        assert_eq!(sel(&ws), Some("a"));
+        ws.pin_started(0, "h2");
+        ws.apply(&CoreEvent::Snapshot(vec![info("a", "live"), htop("h2")]));
+        assert!(ws.pin_running(0));
+        assert_eq!(sel(&ws), Some("h2"));
+        assert_eq!(listed(&ws), ["a"]);
+        ws.leave_pin();
+        assert_eq!(sel(&ws), Some("a"));
+    }
+
+    #[test]
+    fn leaving_a_pin_goes_back_to_the_last_tab() {
+        let mut ws = Workspace::default();
+        ws.apply(&CoreEvent::Snapshot(vec![
+            info("a", "live"),
+            info("b", "live"),
+            htop("h"),
+        ]));
+        ws.focus("h");
+        ws.pin_focused();
+        ws.select_index(1);
+        assert!(ws.select_pin(0));
+        assert_eq!(ws.pin_of_selected(), Some(0));
+        ws.leave_pin();
+        assert_eq!(sel(&ws), Some("b"));
+        assert_eq!(ws.pin_of_selected(), None);
+    }
+
+    #[test]
+    fn unpinning_lists_the_tab_again() {
+        let mut ws = Workspace::default();
+        ws.apply(&CoreEvent::Snapshot(vec![info("a", "live"), htop("h")]));
+        ws.focus("h");
+        ws.pin_focused();
+        ws.unpin(0);
+        assert!(ws.pins.is_empty());
+        assert_eq!(listed(&ws), ["a", "h"]);
+    }
+
+    #[test]
+    fn pins_are_saved_and_a_lost_one_loads_stopped() {
+        let mut ws = Workspace::default();
+        ws.apply(&CoreEvent::Snapshot(vec![info("a", "live"), htop("h")]));
+        ws.focus("h");
+        ws.pin_focused();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ui.json");
+        ws.save(&path).unwrap();
+        let mut back = Workspace::load(&path);
+        assert_eq!(back.pins, ws.pins);
+        back.apply(&live(&["a"]));
+        assert!(!back.pin_running(0));
+        assert_eq!(listed(&back), ["a"]);
+        assert_eq!(back.tabs.len(), 1);
+        let (_dir, old) = write(serde_json::json!({"version": 2, "tabs": [], "selected": null}));
+        assert!(Workspace::load(&old).pins.is_empty());
+    }
+
+    #[test]
+    fn keep_awake_is_saved_and_follows_working_agents() {
+        let mut ws = Workspace::default();
+        ws.apply(&live(&["a", "b"]));
+        assert!(!crate::awake::working(&ws));
+        report(&mut ws, "b", "working");
+        assert!(crate::awake::working(&ws));
+        report(&mut ws, "b", "done");
+        assert!(!crate::awake::working(&ws));
+        ws.awake = crate::awake::Mode::Auto;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ui.json");
+        ws.save(&path).unwrap();
+        assert_eq!(Workspace::load(&path).awake, crate::awake::Mode::Auto);
+        let (_dir, old) = write(serde_json::json!({"version": 2, "tabs": [], "selected": null}));
+        assert_eq!(Workspace::load(&old).awake, crate::awake::Mode::Off);
     }
 
     #[test]
@@ -789,6 +1352,182 @@ mod tests {
             status: Some(status.clone()),
         });
         assert_eq!(ws.panes[0].status, Some(status));
+    }
+
+    fn report(ws: &mut Workspace, terminal: &str, state: &str) {
+        ws.apply(&CoreEvent::Status {
+            terminal: terminal.into(),
+            status: Some(Status {
+                state: state.into(),
+                ..Status::default()
+            }),
+        });
+    }
+
+    fn unseen(ws: &Workspace, address: &str) -> bool {
+        ws.pane(address).unwrap().unseen
+    }
+
+    #[test]
+    fn an_agent_done_off_screen_stays_unseen_until_focused() {
+        let mut ws = Workspace::default();
+        ws.apply(&live(&["t1", "t2"]));
+        ws.focus("t1");
+        report(&mut ws, "t2", "working");
+        report(&mut ws, "t2", "done");
+        assert!(unseen(&ws, "t2"));
+        ws.mark_seen();
+        assert!(unseen(&ws, "t2"), "t1 has the focus");
+        ws.focus("t2");
+        ws.mark_seen();
+        assert!(!unseen(&ws, "t2"));
+    }
+
+    #[test]
+    fn an_agent_done_while_the_window_is_away_waits_to_be_seen() {
+        let mut ws = Workspace::default();
+        ws.apply(&live(&["t1"]));
+        ws.focus("t1");
+        ws.set_away(true);
+        report(&mut ws, "t1", "done");
+        ws.mark_seen();
+        assert!(unseen(&ws, "t1"), "nobody looked");
+        ws.set_away(false);
+        ws.mark_seen();
+        assert!(!unseen(&ws, "t1"));
+    }
+
+    #[test]
+    fn an_agent_that_starts_waiting_while_the_window_is_away_is_announced() {
+        let mut ws = Workspace::default();
+        ws.apply(&live(&["t1", "t2"]));
+        let status = |state: &str| CoreEvent::Status {
+            terminal: "t2".into(),
+            status: Some(Status {
+                state: state.into(),
+                ..Status::default()
+            }),
+        };
+        assert_eq!(ws.apply(&status("blocked")), [], "the window is in front");
+        ws.apply(&status("working"));
+        ws.set_away(true);
+        assert_eq!(
+            ws.apply(&status("blocked")),
+            [Effect::Announce("t2".into())]
+        );
+        assert_eq!(ws.apply(&status("blocked")), [], "already said");
+        ws.apply(&status("working"));
+        assert_eq!(ws.apply(&status("done")), [Effect::Announce("t2".into())]);
+    }
+
+    #[test]
+    fn an_agent_done_on_screen_is_seen() {
+        let mut ws = Workspace::default();
+        ws.apply(&live(&["t1"]));
+        ws.focus("t1");
+        report(&mut ws, "t1", "error");
+        assert!(!unseen(&ws, "t1"));
+    }
+
+    #[test]
+    fn working_again_clears_unseen() {
+        let mut ws = Workspace::default();
+        ws.apply(&live(&["t1", "t2"]));
+        ws.focus("t1");
+        report(&mut ws, "t2", "done");
+        report(&mut ws, "t2", "working");
+        assert!(!unseen(&ws, "t2"));
+    }
+
+    #[test]
+    fn an_agent_found_done_at_launch_is_seen() {
+        let mut ws = Workspace::default();
+        let mut done = info("t2", "live");
+        done.status = Some(Status {
+            state: "done".into(),
+            ..Status::default()
+        });
+        ws.apply(&CoreEvent::Snapshot(vec![info("t1", "live"), done.clone()]));
+        assert!(!unseen(&ws, "t2"));
+        // A later snapshot that still says done changes nothing.
+        ws.apply(&CoreEvent::Snapshot(vec![info("t1", "live"), done]));
+        assert!(!unseen(&ws, "t2"));
+    }
+
+    #[test]
+    fn a_pane_knows_when_its_state_last_changed() {
+        let mut ws = Workspace::default();
+        // The core's word for when, found at launch: a pane working since an hour ago says so.
+        let working = TerminalInfo {
+            status: Some(Status {
+                state: "working".into(),
+                ..Status::default()
+            }),
+            status_ms: Some(1_000),
+            ..info("t1", "live")
+        };
+        ws.apply(&CoreEvent::Snapshot(vec![working, info("t2", "live")]));
+        assert_eq!(ws.pane("t1").unwrap().since, Some(1_000));
+        assert_eq!(ws.pane("t2").unwrap().since, None, "never said anything");
+        // A change seen live is timed here.
+        report(&mut ws, "t1", "done");
+        let done = ws.pane("t1").unwrap().since.expect("timed");
+        assert!(done > 1_000);
+        report(&mut ws, "t1", "done");
+        assert_eq!(
+            ws.pane("t1").unwrap().since,
+            Some(done),
+            "same state, same time"
+        );
+    }
+
+    #[test]
+    fn a_pane_knows_its_project_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        let mut ws = Workspace::default();
+        let mut t1 = info("t1", "live");
+        t1.cwd = Some(repo.join("src"));
+        ws.apply(&CoreEvent::Snapshot(vec![t1]));
+        let project = ws.pane("t1").unwrap().project.clone().unwrap();
+        assert_eq!(project.checkout, repo);
+    }
+
+    #[test]
+    fn sidebar_prefs_are_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ui.json");
+        let mut ws = Workspace::default();
+        ws.apply(&live(&["t1"]));
+        ws.sidebar.mode = SidebarMode::Agents;
+        ws.sidebar.toggle("section:working", true);
+        ws.save(&path).unwrap();
+        assert_eq!(Workspace::load(&path).sidebar, ws.sidebar);
+    }
+
+    #[test]
+    fn a_section_keeps_only_what_differs_from_its_default() {
+        let mut prefs = SidebarPrefs::default();
+        assert!(prefs.is_open("folder:/a", true));
+        prefs.toggle("folder:/a", true);
+        assert!(!prefs.is_open("folder:/a", true));
+        prefs.toggle("folder:/a", true);
+        assert!(prefs.is_open("folder:/a", true));
+        assert!(
+            prefs.open.is_empty(),
+            "back to its default, nothing to keep"
+        );
+    }
+
+    #[test]
+    fn a_file_without_sidebar_prefs_gets_the_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ui.json");
+        std::fs::write(&path, r#"{"version":2,"tabs":[],"selected":null}"#).unwrap();
+        assert_eq!(Workspace::load(&path).sidebar, SidebarPrefs::default());
+        assert_eq!(SidebarPrefs::default().mode, SidebarMode::Terminals);
     }
 
     #[test]

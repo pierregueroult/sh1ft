@@ -2,12 +2,19 @@
 
 pub mod app;
 pub mod appearance;
+pub mod assets;
+pub mod awake;
 pub mod core;
 pub mod fuzzy;
+pub mod hints;
 pub mod keymap;
 pub mod layout;
+#[cfg(target_os = "macos")]
+mod macos;
 pub mod palette;
 mod panes;
+pub mod pins;
+mod sections;
 pub mod settings;
 mod sidebar;
 pub mod theme;

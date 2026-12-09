@@ -99,7 +99,8 @@ impl Render for Root {
                 .items_center()
                 .justify_center()
                 .p_8()
-                .bg(c.glass)
+                // No glass behind this screen: under Liquid Glass, `c.glass` is clear.
+                .bg(if c.glass.a > 0. { c.glass } else { c.surface })
                 .text_size(gpui::px(crate::theme::TEXT_BODY))
                 .text_color(c.muted)
                 .child(text)

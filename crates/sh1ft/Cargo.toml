@@ -17,6 +17,13 @@ sh1ft-hc = { path = "../sh1ft-hc" }
 sh1ft-term = { path = "../sh1ft-term" }
 smol = "2"
 
+# Already in the build through GPUI: the Dock badge and the notifications.
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSBundle", "NSGeometry", "NSString"] }
+raw-window-handle = "0.6"
+
 [dev-dependencies]
 gpui = { version = "=0.2.2", features = ["test-support"] }
 tempfile = "3"

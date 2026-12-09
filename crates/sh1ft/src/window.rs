@@ -22,7 +22,7 @@ use crate::palette::{self, Entry, Palette as PaletteState, Shown};
 use crate::panes::{self, DividerDrag};
 use crate::sidebar;
 use crate::theme;
-use crate::workspace::{Effect, LABEL, Saved, ViewState, Workspace};
+use crate::workspace::{self, Effect, LABEL, Saved, ViewState, Workspace};
 
 /// Lines of scrollback kept by a view, and asked back from the core on attach.
 const SCROLLBACK: usize = 10_000;
@@ -68,6 +68,10 @@ actions!(
         CopyMode,
         OpenConfig,
         Quit,
+        NextWaiting,
+        ToggleSidebarView,
+        TogglePin,
+        KeepAwake,
     ]
 );
 
@@ -133,6 +137,20 @@ pub struct WorkspaceWindow {
     /// The working dots' pulse step, and the timer advancing it while it runs.
     pulse_step: usize,
     pulsing: Option<gpui::Task<()>>,
+    /// The prefix has waited long enough for its keys to show; the timer that says so.
+    hints_shown: bool,
+    hints_timer: Option<gpui::Task<()>>,
+    /// The number the Dock badge shows: the agents waiting.
+    badge: usize,
+    /// What sleep Keep Awake holds off now.
+    held: crate::awake::Hold,
+    #[cfg(target_os = "macos")]
+    sleep: crate::macos::SleepHold,
+    /// The Liquid Glass under the terminal cards, when the config asks for it.
+    #[cfg(target_os = "macos")]
+    glass: crate::macos::GlassLayer,
+    /// Redraws the agents' ages now and then, while the agents view shows.
+    clock: Option<gpui::Task<()>>,
     /// The center's size at the last render: where the selected tab's panes are laid out.
     center: Size<Pixels>,
     dragging: Option<DividerDrag>,
@@ -143,6 +161,12 @@ pub struct WorkspaceWindow {
     /// The command palette or the config problems, while open.
     palette: Option<Shown>,
 }
+
+/// How long the prefix waits before it shows its keys: a quick hand never sees them.
+const HINTS_DELAY: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// How often the agents' ages are redrawn: they show minutes.
+const AGE_TICK: std::time::Duration = std::time::Duration::from_secs(20);
 
 /// A pane never gets smaller than this many columns and rows.
 const MIN_COLS: f32 = 10.;
@@ -160,11 +184,64 @@ fn min_pane(window: &Window, cx: &App) -> (f32, f32) {
     )
 }
 
-/// The window minus the sidebar and the header band.
+/// The window filled with `color` but for rounded holes at `holes`: one path filled even-odd,
+/// since GPUI cannot cut a hole in a background.
+fn backdrop(color: gpui::Hsla, holes: Vec<Rect>) -> impl IntoElement {
+    gpui::canvas(
+        |_, _, _| {},
+        move |bounds, _, window, _| {
+            let mut path = gpui::PathBuilder::fill();
+            let (o, s) = (bounds.origin, bounds.size);
+            path.add_polygon(
+                &[
+                    o,
+                    point(o.x + s.width, o.y),
+                    point(o.x + s.width, o.y + s.height),
+                    point(o.x, o.y + s.height),
+                ],
+                true,
+            );
+            for r in &holes {
+                rounded_rect(&mut path, o, r, theme::PANE_RADIUS);
+            }
+            if let Ok(path) = path.build() {
+                window.paint_path(path, color);
+            }
+        },
+    )
+    .absolute()
+    .size_full()
+}
+
+/// Adds a closed rounded rectangle to `path`, `r` from `origin`.
+fn rounded_rect(path: &mut gpui::PathBuilder, origin: Point<Pixels>, r: &Rect, radius: f32) {
+    let radius = radius.min(r.w / 2.).min(r.h / 2.).max(0.);
+    let at = |x: f32, y: f32| point(origin.x + px(x), origin.y + px(y));
+    let arc = |path: &mut gpui::PathBuilder, x: f32, y: f32| {
+        path.arc_to(point(px(radius), px(radius)), px(0.), false, true, at(x, y));
+    };
+    let (l, t, rt, b) = (r.x, r.y, r.x + r.w, r.y + r.h);
+    path.move_to(at(l + radius, t));
+    path.line_to(at(rt - radius, t));
+    arc(path, rt, t + radius);
+    path.line_to(at(rt, b - radius));
+    arc(path, rt - radius, b);
+    path.line_to(at(l + radius, b));
+    arc(path, l, b - radius);
+    path.line_to(at(l, t + radius));
+    arc(path, l + radius, t);
+    path.close();
+}
+
+/// Where the terminals' area starts in the window: right of the sidebar, a gap down.
+pub(crate) const CENTER_ORIGIN: (f32, f32) = (sidebar::WIDTH, theme::GAP);
+
+/// The window minus the sidebar, inset by a gap on its other three sides (shadcn's
+/// `m-2 ml-0`).
 fn center_of(window: &Window) -> Size<Pixels> {
     let mut center = window.viewport_size();
-    center.width -= px(sidebar::WIDTH);
-    center.height -= px(theme::HEADER);
+    center.width -= px(sidebar::WIDTH + theme::GAP);
+    center.height -= px(2. * theme::GAP);
     center
 }
 
@@ -201,6 +278,16 @@ impl WorkspaceWindow {
             }
         })
         .detach();
+        // An agent that ends on the focused pane while the window is in the background was not
+        // seen: it waits for the window to come back.
+        cx.observe_window_activation(window, |w, window, cx| {
+            w.workspace.set_away(!window.is_window_active());
+            w.workspace.mark_seen();
+            cx.notify();
+        })
+        .detach();
+        #[cfg(target_os = "macos")]
+        crate::macos::ask_to_notify();
         let focus = cx.focus_handle();
         focus.focus(window);
         let center = center_of(window);
@@ -219,6 +306,15 @@ impl WorkspaceWindow {
             snapshot_seen: false,
             pulse_step: 0,
             pulsing: None,
+            hints_shown: false,
+            hints_timer: None,
+            badge: 0,
+            held: crate::awake::Hold::default(),
+            #[cfg(target_os = "macos")]
+            sleep: crate::macos::SleepHold::default(),
+            #[cfg(target_os = "macos")]
+            glass: Default::default(),
+            clock: None,
             center,
             dragging: None,
             confirm: None,
@@ -258,6 +354,77 @@ impl WorkspaceWindow {
         Some(self.pulse_step)
     }
 
+    /// Tells macOS an agent waits for the user: a notification while the window is away.
+    fn announce(&self, address: &str) {
+        let Some(pane) = self.workspace.pane(address) else {
+            return;
+        };
+        let Some(status) = pane.status.as_ref() else {
+            return;
+        };
+        let title = Some(status.title.clone())
+            .filter(|t| !t.is_empty())
+            .unwrap_or_else(|| workspace::display_title(pane, None));
+        let folder = pane
+            .project
+            .as_ref()
+            .map(|p| crate::sections::folder_label(Some(&p.checkout), Some(&self.settings.home)));
+        let body = match folder {
+            Some(folder) => format!("{} · {folder}", crate::sections::state_label(status)),
+            None => crate::sections::state_label(status),
+        };
+        #[cfg(target_os = "macos")]
+        crate::macos::notify(address, &title, &body);
+        #[cfg(not(target_os = "macos"))]
+        let _ = (title, body);
+    }
+
+    /// Keep Awake follows its mode and the agents at work.
+    fn update_awake(&mut self) {
+        let hold = crate::awake::hold(self.workspace.awake, crate::awake::working(&self.workspace));
+        if hold != self.held {
+            self.held = hold;
+            #[cfg(target_os = "macos")]
+            self.sleep.set(hold);
+        }
+    }
+
+    /// The next Keep Awake mode: Off, Auto, On.
+    pub(crate) fn cycle_awake(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.select_with(window, cx, |ws| ws.awake = ws.awake.next());
+    }
+
+    /// The Dock badge follows the number of agents waiting.
+    fn update_badge(&mut self) {
+        let waiting = crate::sections::agent_sections(&self.workspace)
+            .into_iter()
+            .find(|(s, _)| *s == crate::sections::Section::Attention)
+            .map_or(0, |(_, panes)| panes.len());
+        if waiting != self.badge {
+            self.badge = waiting;
+            #[cfg(target_os = "macos")]
+            crate::macos::set_badge(waiting);
+        }
+    }
+
+    /// Runs the clock only while the window is active and shows the agents view.
+    fn update_clock(&mut self, active: bool, cx: &mut Context<Self>) {
+        if !(active && self.workspace.sidebar.mode == workspace::SidebarMode::Agents) {
+            self.clock = None;
+            return;
+        }
+        if self.clock.is_none() {
+            self.clock = Some(cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor().timer(AGE_TICK).await;
+                    if this.update(cx, |_, cx| cx.notify()).is_err() {
+                        break;
+                    }
+                }
+            }));
+        }
+    }
+
     /// What the header says while the core is away.
     /// The header's one-line notice: the core reconnecting, else the config's problems.
     pub fn notice(&self, cx: &App) -> Option<gpui::SharedString> {
@@ -275,7 +442,7 @@ impl WorkspaceWindow {
     }
 
     /// Opens the list of the config's problems.
-    fn show_problems(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn show_problems(&mut self, cx: &mut Context<Self>) {
         let list = cx
             .try_global::<ConfigState>()
             .map(|s| s.problems.clone())
@@ -491,10 +658,7 @@ impl WorkspaceWindow {
                 ..
             } => self.send_text(&text, cx),
             Entry::Tab { id, .. } => {
-                let index = self.workspace.tabs.iter().position(|t| t.id == id);
-                if let Some(i) = index {
-                    self.select_index(i, window, cx);
-                }
+                self.select_with(window, cx, |ws| ws.select(id));
             }
             Entry::OpenConfig => open_config(cx),
             Entry::Problems(_) => self.show_problems(cx),
@@ -538,6 +702,16 @@ impl WorkspaceWindow {
             }
         }
         if was_pending != now_pending {
+            self.hints_shown = false;
+            self.hints_timer = now_pending.then(|| {
+                cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(HINTS_DELAY).await;
+                    let _ = this.update(cx, |w, cx| {
+                        w.hints_shown = w.prefix_pending();
+                        cx.notify();
+                    });
+                })
+            });
             cx.notify();
         }
     }
@@ -552,13 +726,16 @@ impl WorkspaceWindow {
         self.views.get(address)
     }
 
-    /// The selected tab's area, from the center's top left corner.
+    /// The selected tab's layout area, from the center's top left corner. It reaches half a gap
+    /// past each edge: every pane gives up half a gap on each side (`panes::card`), so the outer
+    /// cards line up with the center's edges and two neighbors sit a whole gap apart.
     pub(crate) fn center_area(&self) -> Rect {
+        let half = theme::GAP / 2.;
         Rect {
-            x: 0.,
-            y: 0.,
-            w: f32::from(self.center.width),
-            h: f32::from(self.center.height),
+            x: -half,
+            y: -half,
+            w: f32::from(self.center.width) + theme::GAP,
+            h: f32::from(self.center.height) + theme::GAP,
         }
     }
 
@@ -567,20 +744,81 @@ impl WorkspaceWindow {
         let tab = self.workspace.tab_of(address)?;
         let area = self.center_area();
         if tab.zoomed && tab.focused == address {
-            return Some(area);
+            return Some(panes::card(area));
         }
         tab.layout
             .rects(area)
             .into_iter()
             .find(|(a, _)| a == address)
-            .map(|(_, r)| r)
+            .map(|(_, r)| panes::card(r))
+    }
+
+    /// Where the selected tab's cards lie in the window: the backdrop leaves them open.
+    fn holes(&self) -> Vec<Rect> {
+        let area = self.center_area();
+        let cards = match self.workspace.selected_tab() {
+            Some(tab) if tab.zoomed => vec![panes::card(area)],
+            Some(tab) => tab
+                .layout
+                .rects(area)
+                .into_iter()
+                .map(|(_, r)| panes::card(r))
+                .collect(),
+            None => vec![panes::card(area)],
+        };
+        cards
+            .into_iter()
+            .map(|r| Rect {
+                x: r.x + CENTER_ORIGIN.0,
+                y: r.y + CENTER_ORIGIN.1,
+                ..r
+            })
+            .collect()
+    }
+
+    /// Puts the Liquid Glass under the cards, or takes it away when the config has none.
+    #[cfg(target_os = "macos")]
+    fn sync_glass(&mut self, window: &Window, holes: &[Rect], cx: &App) {
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        let config = cx.try_global::<ConfigState>().map(|state| &state.config);
+        let glass = config.and_then(crate::appearance::glass);
+        let (Some(config), Some(glass)) = (config, glass) else {
+            self.glass.clear();
+            return;
+        };
+        let Ok(handle) = HasWindowHandle::window_handle(window) else {
+            return;
+        };
+        let RawWindowHandle::AppKit(handle) = handle.as_raw() else {
+            return;
+        };
+        let style = match glass {
+            sh1ft_config::Glass::Regular => 0,
+            sh1ft_config::Glass::Clear => 1,
+        };
+        let cards: Vec<[f64; 4]> = holes
+            .iter()
+            .map(|r| [r.x, r.y, r.w, r.h].map(f64::from))
+            .collect();
+        let background = cx
+            .try_global::<sh1ft_term::Appearance>()
+            .map(|a| a.background)
+            .unwrap_or_default();
+        self.glass.sync(
+            handle.ns_view.as_ptr().cast(),
+            &cards,
+            style,
+            crate::appearance::glass_tint(config, background),
+            window.is_window_active(),
+            f64::from(theme::PANE_RADIUS),
+        );
     }
 
     /// A pane's bounds in the window, as last laid out.
     pub fn pane_rect(&self, address: &str) -> Option<Bounds<Pixels>> {
         let r = self.pane_area(address)?;
         Some(Bounds::new(
-            point(px(sidebar::WIDTH + r.x), px(theme::HEADER + r.y)),
+            point(px(CENTER_ORIGIN.0 + r.x), px(CENTER_ORIGIN.1 + r.y)),
             size(px(r.w), px(r.h)),
         ))
     }
@@ -619,6 +857,7 @@ impl WorkspaceWindow {
                 Effect::Attach(address) => self.attach(&address, window, cx),
                 // The view keeps its last screen until the new stream repaints it.
                 Effect::Detach(_) => {}
+                Effect::Announce(address) => self.announce(&address),
             }
         }
         // A pane gone for any reason (finished, removed, stale) takes its view along.
@@ -642,6 +881,27 @@ impl WorkspaceWindow {
             self.workspace.focus(&address);
         }
         self.after_change(before, window, cx);
+    }
+
+    pub(crate) fn set_sidebar_mode(
+        &mut self,
+        mode: workspace::SidebarMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let before = self.saved_state();
+        self.workspace.sidebar.mode = mode;
+        self.after_change(before, window, cx);
+    }
+
+    pub(crate) fn toggle_section(&mut self, key: &str, cx: &mut Context<Self>) {
+        self.workspace
+            .sidebar
+            .toggle(key, sidebar::opens_by_default(key));
+        if let Some(path) = &self.settings.ui_path {
+            let _ = self.workspace.save(path);
+        }
+        cx.notify();
     }
 
     /// What `ui.json` keeps.
@@ -672,6 +932,7 @@ impl WorkspaceWindow {
             self.attach(&address, window, cx);
         }
         self.update_dims(cx);
+        self.workspace.mark_seen();
         // Only a change of pane moves the keyboard focus: a core event leaves it where it is. A
         // removed view held the focus: the window takes it so its keys still work.
         let focused = self.workspace.focused_address().map(str::to_owned);
@@ -737,7 +998,11 @@ impl WorkspaceWindow {
             return;
         }
         let io = term_io(stream, cx);
-        let view = cx.new(|cx| TerminalView::new(io, SCROLLBACK, view_options(cx), cx));
+        let view = cx.new(|cx| {
+            let mut view = TerminalView::new(io, SCROLLBACK, view_options(cx), cx);
+            view.set_corner_radius(theme::PANE_RADIUS, cx);
+            view
+        });
         let watched = address.to_owned();
         let subscription = cx.subscribe(&view, move |w, view, event, cx| {
             if let TerminalEvent::ConfirmPaste(text) = event {
@@ -804,6 +1069,26 @@ impl WorkspaceWindow {
             .focused_pane()
             .and_then(|p| p.cwd.clone())
             .unwrap_or_else(|| self.settings.home.clone());
+        self.start_shell(split, cwd, window, cx);
+    }
+
+    /// A new tab with a login shell in `folder`: a sidebar folder's `+`.
+    pub(crate) fn new_tab_in(
+        &mut self,
+        folder: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.start_shell(None, folder, window, cx);
+    }
+
+    fn start_shell(
+        &mut self,
+        split: Option<Dir>,
+        cwd: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let request = RunRequest {
             argv: vec![self.settings.shell.clone(), "-l".into()],
             cwd: Some(cwd),
@@ -829,13 +1114,78 @@ impl WorkspaceWindow {
         .detach();
     }
 
-    fn close_pane(&mut self, _: &ClosePane, _window: &mut Window, cx: &mut Context<Self>) {
+    /// Opens a pin: its tab when its terminal runs, else its recipe in a new terminal.
+    pub(crate) fn open_pin(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let mut running = false;
+        self.select_with(window, cx, |ws| running = ws.select_pin(i));
+        if running {
+            return;
+        }
+        let Some(recipe) = self.workspace.pins.get(i).map(|p| p.recipe.clone()) else {
+            return;
+        };
+        let request = RunRequest {
+            argv: crate::pins::launch_argv(&self.settings.shell, &recipe),
+            cwd: Some(recipe.cwd.clone()),
+            env: BTreeMap::from([("SH1FT_TERMINAL".into(), "1".into())]),
+            labels: BTreeMap::from([(LABEL.into(), "1".into())]),
+            keep: true,
+            ..RunRequest::default()
+        };
+        let client = self.client.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(info) = client.run(request).await else {
+                return;
+            };
+            let _ = this.update_in(cx, |w, window, cx| {
+                // Found again by its recipe: the pins may have moved meanwhile.
+                let Some(i) = w.workspace.pins.iter().position(|p| p.recipe == recipe) else {
+                    return;
+                };
+                w.select_with(window, cx, |ws| ws.pin_started(i, &info.address));
+                w.adopt(&info.address, window, cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Unpins a tile's pin: its terminal, if it runs, is an ordinary tab again.
+    pub(crate) fn unpin(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.select_with(window, cx, |ws| ws.unpin(i));
+    }
+
+    /// Pins the focused terminal, or unpins the selected pin.
+    fn toggle_pin(&mut self, _: &TogglePin, window: &mut Window, cx: &mut Context<Self>) {
+        self.select_with(window, cx, |ws| match ws.pin_of_selected() {
+            Some(i) => ws.unpin(i),
+            None => {
+                ws.pin_focused();
+            }
+        });
+    }
+
+    /// Closing a pin only leaves it: its program keeps running.
+    fn leave_pin(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.workspace.pin_of_selected().is_none() {
+            return false;
+        }
+        self.select_with(window, cx, Workspace::leave_pin);
+        true
+    }
+
+    fn close_pane(&mut self, _: &ClosePane, window: &mut Window, cx: &mut Context<Self>) {
+        if self.leave_pin(window, cx) {
+            return;
+        }
         if let Some(address) = self.workspace.focused_address().map(str::to_owned) {
             self.close_address(&address, cx);
         }
     }
 
-    fn close_tab(&mut self, _: &CloseTab, _window: &mut Window, cx: &mut Context<Self>) {
+    fn close_tab(&mut self, _: &CloseTab, window: &mut Window, cx: &mut Context<Self>) {
+        if self.leave_pin(window, cx) {
+            return;
+        }
         let addresses: Vec<String> = self
             .workspace
             .selected_tab()
@@ -879,8 +1229,8 @@ impl WorkspaceWindow {
             self.end_drag();
             return;
         }
-        let x = f32::from(position.x) - sidebar::WIDTH;
-        let y = f32::from(position.y) - theme::HEADER;
+        let x = f32::from(position.x) - CENTER_ORIGIN.0;
+        let y = f32::from(position.y) - CENTER_ORIGIN.1;
         let area = self.center_area();
         let min = min_pane(window, cx);
         if let Some(tab) = self.workspace.tab_mut(drag.tab)
@@ -996,11 +1346,6 @@ impl Focusable for WorkspaceWindow {
 impl Render for WorkspaceWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let c = theme::current(cx);
-        let title = self
-            .workspace
-            .focused_pane()
-            .map(|pane| crate::workspace::display_title(pane, None))
-            .unwrap_or_default();
         self.center = center_of(window);
         // A held paste belongs to the terminal in front: another tab or a closed pane drops it.
         if let Some((view, _)) = &self.confirm
@@ -1015,6 +1360,7 @@ impl Render for WorkspaceWindow {
                 .id("panes")
                 .flex_1()
                 .bg(c.glass)
+                .rounded(px(theme::PANE_RADIUS))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -1028,38 +1374,17 @@ impl Render for WorkspaceWindow {
             .h_full()
             .flex()
             .flex_col()
-            .child(
-                // The window drags from this band; it names what the terminal shows.
-                div()
-                    .flex_none()
-                    .h(px(theme::HEADER))
-                    .bg(c.glass)
-                    .px(px(theme::ROW_INSET + 4.))
-                    .flex()
-                    .items_center()
-                    .text_size(px(theme::TEXT_BODY))
-                    .text_color(c.muted)
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .text_ellipsis()
-                    .child(title)
-                    .children(self.notice(cx).map(|notice| {
-                        let problems = self.reconnecting.is_none();
-                        div()
-                            .id("notice")
-                            .ml_auto()
-                            .pl(px(12.))
-                            .text_color(c.accent)
-                            .when(problems, |d| {
-                                d.cursor_pointer().on_click(cx.listener(|w, _, _, cx| {
-                                    w.show_problems(cx);
-                                }))
-                            })
-                            .child(notice)
-                    })),
-            )
             .child(body);
+        let notice = self
+            .notice(cx)
+            .map(|text| (text, self.reconnecting.is_none()));
         let pulse = self.update_pulse(window.is_window_active(), cx);
+        self.update_badge();
+        self.update_awake();
+        self.update_clock(window.is_window_active(), cx);
+        let holes = self.holes();
+        #[cfg(target_os = "macos")]
+        self.sync_glass(window, &holes, cx);
         div()
             .id("workspace")
             .track_focus(&self.focus)
@@ -1124,6 +1449,20 @@ impl Render for WorkspaceWindow {
                 cx.listener(|w, goto: &GotoTab, window, cx| w.select_index(goto.0, window, cx)),
             )
             .on_action(cx.listener(|w, _: &Palette, _, cx| w.open_palette(cx)))
+            .on_action(cx.listener(|w, _: &NextWaiting, window, cx| {
+                if let Some(address) = crate::sections::next_waiting(&w.workspace) {
+                    w.select_address(&address, window, cx);
+                }
+            }))
+            .on_action(cx.listener(Self::toggle_pin))
+            .on_action(cx.listener(|w, _: &KeepAwake, window, cx| w.cycle_awake(window, cx)))
+            .on_action(cx.listener(|w, _: &ToggleSidebarView, window, cx| {
+                let mode = match w.workspace.sidebar.mode {
+                    workspace::SidebarMode::Terminals => workspace::SidebarMode::Agents,
+                    workspace::SidebarMode::Agents => workspace::SidebarMode::Terminals,
+                };
+                w.set_sidebar_mode(mode, window, cx);
+            }))
             .on_action(cx.listener(|_, _: &OpenConfig, _, cx| open_config(cx)))
             .on_mouse_move(cx.listener(|w, e: &MouseMoveEvent, window, cx| {
                 w.drag_to(e.position, e.dragging(), window, cx)
@@ -1140,8 +1479,36 @@ impl Render for WorkspaceWindow {
             .flex()
             .flex_row()
             .text_color(c.text)
-            .child(sidebar::sidebar(&self.workspace, pulse, cx))
-            .child(center)
+            // The window's color everywhere but under the terminals, which show the desktop.
+            .child(backdrop(theme::backdrop(&c), holes))
+            .child(sidebar::sidebar(
+                sidebar::SidebarInput {
+                    workspace: &self.workspace,
+                    open: &self.workspace.sidebar,
+                    pulse,
+                    notice,
+                    awake: (self.workspace.awake, self.held.any()),
+                },
+                cx,
+            ))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .flex()
+                    .pt(px(theme::GAP))
+                    .pr(px(theme::GAP))
+                    .pb(px(theme::GAP))
+                    .child(center),
+            )
+            .children(self.prefix_chip().map(|chip| {
+                let hints = self
+                    .hints_shown
+                    .then(|| self.prefix.as_ref().map(crate::hints::hints))
+                    .flatten();
+                crate::hints::corner(chip, hints, &c)
+            }))
             .children(self.palette.as_ref().map(|p| palette::overlay(p, &c, cx)))
             .children(
                 self.confirm

@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use sh1ft_config::{
-    BindAction, CellAdjust, CopyOnSelect, CursorStyle, KeymapMode, Rgb, Sources, ThemeChoice,
-    Trigger, changed, load, resolve_theme,
+    BindAction, CellAdjust, CopyOnSelect, CursorStyle, Glass, KeymapMode, Rgb, Sources,
+    ThemeChoice, Trigger, changed, load, resolve_theme,
 };
 
 struct Home {
@@ -299,6 +299,25 @@ fn goto_tab_takes_a_number() {
             (Trigger::parse("cmd+5").unwrap(), BindAction::Unbind),
         ]
     );
+}
+
+#[test]
+fn macos_glass_asks_for_the_glass_and_a_blur() {
+    let home = Home::new();
+    for (value, glass) in [
+        ("macos-glass-regular", Some(Glass::Regular)),
+        ("macos-glass-clear", Some(Glass::Clear)),
+        ("true", None),
+        ("20", None),
+        ("false", None),
+    ] {
+        home.ghostty(&format!("background-blur = {value}\n"));
+        let config = load(&home.sources());
+        assert_eq!(config.glass, glass, "{value}");
+        assert_eq!(config.blur, value != "false", "{value}");
+        assert!(config.problems.is_empty(), "{value}");
+    }
+    assert_eq!(load(&Home::new().sources()).glass, None);
 }
 
 #[test]

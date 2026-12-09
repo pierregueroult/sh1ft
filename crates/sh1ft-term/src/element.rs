@@ -92,6 +92,7 @@ pub struct Frame {
     background: Rgb,
     focused: bool,
     dimmed: bool,
+    corner_radius: f32,
     /// The cursor is in the visible half of its blink.
     blink_on: bool,
     cell: (Pixels, Pixels),
@@ -167,6 +168,7 @@ impl Element for TerminalElement {
             background: view.cache.background,
             focused: view.focus.is_focused(window),
             dimmed: view.dimmed,
+            corner_radius: view.corner_radius,
             blink_on: view.blink_on,
             cell: (cell_w, line_h),
             appearance,
@@ -193,7 +195,7 @@ impl Element for TerminalElement {
         };
         let mut background = hsla(frame.background);
         background.a = frame.appearance.background_opacity;
-        window.paint_quad(fill(bounds, background));
+        window.paint_quad(fill(bounds, background).corner_radii(px(frame.corner_radius)));
         for (row, line) in frame.rows.iter().enumerate() {
             for run in &line.cells {
                 if let Some(bg) = run.bg {

@@ -31,7 +31,7 @@ the front if a file changed (modification times are kept per file).
 | `theme` | One name, or `light:<name>,dark:<name>`; follows the system appearance |
 | `background`, `foreground`, `cursor-color`, `selection-background`, `selection-foreground`, `palette` | Over the theme |
 | `background-opacity` | 0 to 1 |
-| `background-blur`, `background-blur-radius` | On or off only; `macos-glass*` counts as on |
+| `background-blur`, `background-blur-radius` | On or off only. `macos-glass-regular` and `macos-glass-clear` put real Liquid Glass (macOS 26) under each terminal card, tinted with the theme background at `background-opacity`; below 1 only, else a plain blur |
 | `window-padding-x`, `window-padding-y` | Points |
 | `cursor-style`, `cursor-style-blink`, `cursor-opacity` | `block_hollow` draws as `block` |
 | `copy-on-select` | `true` and `clipboard` both copy to the clipboard: macOS has no primary selection |
@@ -58,7 +58,7 @@ Only read from sh1ft's own file. In that file an unknown action or a bad value i
 `new_tab`, `close_pane`, `close_tab`, `split_right`, `split_down`, `focus_left|down|up|right`,
 `resize_left|down|up|right`, `zoom`, `next_tab`, `prev_tab`, `goto_tab:N` (1 to 10),
 `copy_mode`, `search`, `palette`, `copy`, `paste`, `reload_config`, `open_config`, `settings`,
-`quit`, plus `text:<string>` (Zig escapes, as in Ghostty) and `unbind`.
+`quit`, `next_waiting`, `toggle_sidebar_view`, `toggle_pin`, `keep_awake`, plus `text:<string>` (Zig escapes, as in Ghostty) and `unbind`.
 
 ## Default mode
 
@@ -74,6 +74,11 @@ Only read from sh1ft's own file. In that file an unknown action or a bad value i
 | `cmd-f` / `cmd-shift-c` / `cmd-shift-p` | search / copy mode / palette |
 | `cmd-c` / `cmd-v` | copy / paste |
 | `cmd-,` / `cmd-shift-,` / `cmd-q` | settings / reload config / quit |
+| `cmd-shift-a` | go to the next agent waiting for you |
+| `cmd-shift-e` | switch the sidebar between terminals and agents |
+| `cmd-shift-b` | pin the focused terminal, or unpin the selected pin |
+
+`keep_awake` has no default key: the sidebar's cup and the palette cycle it.
 
 These default keys sit where Ghostty's do on a US keyboard, and move with the key on another
 layout: on a French Mac `cmd-1` is `⌘&`, `cmd-shift-]` is `⌘⇧$` and `cmd-shift-,` is `⌘⇧;`
@@ -92,6 +97,8 @@ The cmd keys above stay bound. After the prefix:
 | `z` | zoom | `n` / `p` | next / previous tab |
 | `[` | copy mode | `/` | search |
 | `:` | palette | `r` | reload config |
+| `a` | next agent waiting | `s` | switch sidebar view |
+| `b` | pin or unpin | | |
 | `1` .. `0` | go to tab 1 .. 10 | `&` `é` `"` `'` `(` `§` `è` `!` `ç` `à` | the same on AZERTY |
 
 The prefix twice sends it to the program; `escape` cancels. The pane shows a chip with the prefix

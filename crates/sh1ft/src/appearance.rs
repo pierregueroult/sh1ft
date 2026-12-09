@@ -70,8 +70,25 @@ pub fn appearance_from(config: &Config, colors: &Colors) -> Appearance {
         },
         cursor_blink: config.cursor.blink,
         cursor_opacity: config.cursor.opacity,
-        background_opacity: config.background_opacity,
+        // Under Liquid Glass the glass takes the background's color (`glass_tint`), as in
+        // Ghostty: the terminal paints none of its own.
+        background_opacity: if glass(config).is_some() {
+            0.
+        } else {
+            config.background_opacity
+        },
     }
+}
+
+/// The glass's tint: the theme's background at the config's opacity, `[r, g, b, a]` from 0 to 1.
+pub fn glass_tint(config: &Config, background: Rgb) -> [f64; 4] {
+    let channel = |c: u8| f64::from(c) / 255.;
+    [
+        channel(background.r),
+        channel(background.g),
+        channel(background.b),
+        f64::from(config.background_opacity),
+    ]
 }
 
 /// The installed family `wanted` names, as Ghostty finds it: exact, else ignoring case, spaces,
@@ -144,8 +161,27 @@ pub fn set_dark(cx: &mut App, dark: bool) {
     install(cx, config, sources, dark);
 }
 
+/// The glass the terminals sit on: only behind translucent terminals, on a macOS that has it.
+pub fn glass(config: &Config) -> Option<sh1ft_config::Glass> {
+    config
+        .glass
+        .filter(|_| config.background_opacity < 1. && glass_available())
+}
+
+/// Liquid Glass came with macOS 26.
+fn glass_available() -> bool {
+    #[cfg(target_os = "macos")]
+    return crate::macos::glass_available();
+    #[cfg(not(target_os = "macos"))]
+    return false;
+}
+
 /// A translucent window when the config asks for one, blurred behind when it says so.
 pub fn window_background(config: &Config) -> WindowBackgroundAppearance {
+    // The glass views blur on their own: no blur of the whole window under them.
+    if glass(config).is_some() {
+        return WindowBackgroundAppearance::Transparent;
+    }
     match (config.background_opacity < 1., config.blur) {
         (false, _) => WindowBackgroundAppearance::Opaque,
         (true, true) => WindowBackgroundAppearance::Blurred,
@@ -163,4 +199,59 @@ pub fn is_dark(appearance: WindowAppearance) -> bool {
 /// Registers `ReloadConfig`.
 pub fn init(cx: &mut App) {
     cx.on_action(|_: &ReloadConfig, cx| reload(cx, true));
+}
+
+#[cfg(test)]
+mod tests {
+    use sh1ft_config::Glass;
+
+    use super::*;
+
+    fn config(opacity: f32, blur: bool, glass: Option<Glass>) -> Config {
+        Config {
+            background_opacity: opacity,
+            blur,
+            glass,
+            ..Config::default()
+        }
+    }
+
+    #[test]
+    fn glass_needs_translucent_terminals() {
+        assert_eq!(
+            glass(&config(0.8, true, Some(Glass::Clear))),
+            glass_available().then_some(Glass::Clear)
+        );
+        assert_eq!(glass(&config(1., true, Some(Glass::Clear))), None);
+        assert_eq!(glass(&config(0.8, true, None)), None);
+    }
+
+    #[test]
+    fn the_glass_carries_the_terminal_background() {
+        let colors = Colors::default();
+        let glassy = appearance_from(&config(0.75, true, Some(Glass::Regular)), &colors);
+        let expected = if glass_available() { 0. } else { 0.75 };
+        assert_eq!(glassy.background_opacity, expected);
+        let blurred = appearance_from(&config(0.75, true, None), &colors);
+        assert_eq!(blurred.background_opacity, 0.75);
+    }
+
+    #[test]
+    fn the_glass_replaces_the_blur() {
+        let glassy = config(0.8, true, Some(Glass::Regular));
+        let expected = if glass_available() {
+            WindowBackgroundAppearance::Transparent
+        } else {
+            WindowBackgroundAppearance::Blurred
+        };
+        assert_eq!(window_background(&glassy), expected);
+        assert_eq!(
+            window_background(&config(0.8, true, None)),
+            WindowBackgroundAppearance::Blurred
+        );
+        assert_eq!(
+            window_background(&config(1., true, Some(Glass::Regular))),
+            WindowBackgroundAppearance::Opaque
+        );
+    }
 }

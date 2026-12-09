@@ -93,6 +93,23 @@ Not covered yet: IME, grapheme clusters under mode 2027.
 - A window manager may resize the window at launch; zsh redraws its prompt on resize and may
   overwrite the lines just above it, as in any terminal.
 
+## Sidebar (`crates/sh1ft/src/sidebar/`)
+
+- Two views on one switch: terminals by folder (a git checkout groups under its repository) and
+  agents by what they need (`sections::section`: attention, working, settled). A folded folder
+  shows the most urgent dot inside.
+- An agent done or failed while on another pane stays in attention until its pane is focused
+  with the window in front (`Workspace::mark_seen`). While the window is away, macOS gets a
+  notification, and the Dock badge counts the agents waiting.
+- Pins (`pins.rs`, `sidebar/pins.rs`): a pin is a recipe, the focused program's argv (from the
+  core's `foreground`, unless it is the terminal's own shell) and its folder, run as
+  `$SHELL -l -c '<quoted argv>'`. Its terminal leaves the tab list; tiles above the switch share
+  their row, 4 at most. Closing a pin only leaves it; a click on a stopped pin runs the recipe
+  again. Pins are saved in `ui.json`.
+- Keep Awake (`awake.rs`, `macos::SleepHold`): IOKit power assertions named "sh1ft". Auto holds
+  idle system sleep while a pane reports `working`; On also holds the display. macOS drops them
+  when the app ends. The mode is saved in `ui.json`.
+
 ## Keyboard modes, palette and modal keys (`crates/sh1ft/src/window.rs`, `keymap.rs`)
 
 - GPUI runs a bound key's action before any key listener. The prefix machine is a
@@ -112,6 +129,11 @@ Not covered yet: IME, grapheme clusters under mode 2027.
 
 - `window.set_background_appearance` follows the config: `Opaque`, `Transparent` with
   `background-opacity` below 1, `Blurred` with `background-blur` as well.
+- Liquid Glass (`macos::GlassLayer`): one `NSGlassEffectView` per terminal card, added below
+  GPUI's `NSView` (`addSubview:positioned:relativeTo:`, from `raw-window-handle`) and moved to the
+  cards' frames on every render. The glass carries the theme background as its tint, so the
+  terminal paints none. An `NSBox` veil over it while the window is inactive keeps text readable,
+  as Ghostty does.
 - Agent dots pulse on a `background_executor().timer` loop that runs only while the window is
   active and an agent works; no GPUI animation element is used.
 - Hiding the pointer while typing is not done: GPUI 0.2.2 has `CursorStyle::None`

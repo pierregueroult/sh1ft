@@ -4936,8 +4936,12 @@ name = "sh1ft"
 version = "0.0.0"
 dependencies = [
  "anyhow",
+ "block2",
  "futures",
  "gpui",
+ "objc2",
+ "objc2-foundation",
+ "raw-window-handle",
  "serde",
  "serde_json",
  "sh1ft-agents",

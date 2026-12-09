@@ -59,6 +59,8 @@ pub struct TerminalInfo {
     pub cols: u16,
     pub rows: u16,
     pub status: Option<Status>,
+    /// When the status word last changed, ms since the epoch.
+    pub status_ms: Option<u64>,
     pub turn: u64,
     /// The program's pid; none while a kept terminal waits for its new shell.
     pub pid: Option<u32>,

@@ -159,6 +159,14 @@ impl Sources {
     }
 }
 
+/// The two Liquid Glass styles macOS offers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Glass {
+    Regular,
+    /// More transparent.
+    Clear,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Config {
     pub font_family: Option<String>,
@@ -169,6 +177,8 @@ pub struct Config {
     pub overrides: Colors,
     pub background_opacity: f32,
     pub blur: bool,
+    /// macOS 26's Liquid Glass behind the terminals (`background-blur = macos-glass-*`).
+    pub glass: Option<Glass>,
     /// Horizontal and vertical padding around the grid, in points.
     pub padding: (f32, f32),
     pub cursor: CursorConfig,
@@ -200,6 +210,7 @@ impl Default for Config {
             overrides: Colors::default(),
             background_opacity: 1.,
             blur: false,
+            glass: None,
             padding: (8., 6.),
             cursor: CursorConfig {
                 style: CursorStyle::Block,
@@ -315,6 +326,11 @@ fn apply(
             config.background_opacity = number::<f32>(value)?.clamp(0., 1.);
         }
         "background-blur-radius" | "background-blur" => {
+            config.glass = match value {
+                "macos-glass-regular" => Some(Glass::Regular),
+                "macos-glass-clear" => Some(Glass::Clear),
+                _ => None,
+            };
             config.blur = match value {
                 "false" | "0" => false,
                 "true" | "" => true,

@@ -28,6 +28,10 @@ pub const ACTIONS: &[&str] = &[
     "open_config",
     "settings",
     "quit",
+    "next_waiting",
+    "toggle_sidebar_view",
+    "toggle_pin",
+    "keep_awake",
 ];
 
 /// A key with its modifiers. `key` is GPUI's name for named keys (`enter`, `left`, `[`), and the

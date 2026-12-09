@@ -26,8 +26,16 @@ impl DividerDrag {
     }
 }
 
-/// The width of a divider's grip; it shows as a 1 px hairline in its middle.
-const GRIP: f32 = 6.;
+/// A pane's card inside its layout rect: half a gap in on each side.
+pub(crate) fn card(r: Rect) -> Rect {
+    let half = theme::GAP / 2.;
+    Rect {
+        x: r.x + half,
+        y: r.y + half,
+        w: (r.w - theme::GAP).max(0.),
+        h: (r.h - theme::GAP).max(0.),
+    }
+}
 
 pub(crate) fn body(
     w: &WorkspaceWindow,
@@ -41,23 +49,23 @@ pub(crate) fn body(
     } else {
         tab.layout.rects(area)
     };
-    let chip = w.prefix_chip();
+    // With more than one card on screen, the focused one says so with a soft accent edge.
+    let split = rects.len() > 1;
+    let mut focus_edge = c.accent;
+    focus_edge.a = 0.45;
+    let mut edge = c.text;
+    edge.a = 0.07;
     let panes = rects.into_iter().map(|(address, r)| {
         let content = div().size_full().children(w.view(&address).cloned());
-        // While the prefix waits, the focused pane says so in its corner.
-        let chip = chip.clone().filter(|_| address == tab.focused).map(|text| {
-            div()
-                .absolute()
-                .top(px(6.))
-                .right(px(8.))
-                .child(theme::chip(text, c.accent))
-        });
+        let r = card(r);
+        let focused = split && address == tab.focused;
         div()
             .absolute()
             .left(px(r.x))
             .top(px(r.y))
             .w(px(r.w))
             .h(px(r.h))
+            .rounded(px(theme::PANE_RADIUS))
             .overflow_hidden()
             // A click in a pane gives it the focus.
             .on_any_mouse_down(cx.listener(move |w, _, window, cx| {
@@ -66,7 +74,16 @@ pub(crate) fn body(
                 }
             }))
             .child(content)
-            .children(chip)
+            // The edge sits over the terminal: under a border of its own, the desktop would show
+            // through the border's ring.
+            .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .rounded(px(theme::PANE_RADIUS))
+                    .border_1()
+                    .border_color(if focused { focus_edge } else { edge }),
+            )
     });
     let dividers = if tab.zoomed {
         Vec::new()
@@ -74,13 +91,11 @@ pub(crate) fn body(
         tab.layout.dividers(area)
     };
     let dividers = dividers.into_iter().enumerate().map(|(i, d)| {
+        // The grip is the gap between the cards.
+        let grip = theme::GAP;
         let (x, y, width, height) = match d.dir {
-            Dir::Row => (d.at - GRIP / 2., d.split.y, GRIP, d.split.h),
-            Dir::Column => (d.split.x, d.at - GRIP / 2., d.split.w, GRIP),
-        };
-        let line = match d.dir {
-            Dir::Row => div().w(px(1.)).h_full(),
-            Dir::Column => div().h(px(1.)).w_full(),
+            Dir::Row => (d.at - grip / 2., d.split.y, grip, d.split.h),
+            Dir::Column => (d.split.x, d.at - grip / 2., d.split.w, grip),
         };
         let drag = DividerDrag {
             tab: tab.id,
@@ -95,9 +110,6 @@ pub(crate) fn body(
             .top(px(y))
             .w(px(width))
             .h(px(height))
-            .flex()
-            .items_center()
-            .justify_center()
             .map(|grip| match d.dir {
                 Dir::Row => grip.cursor_col_resize(),
                 Dir::Column => grip.cursor_row_resize(),
@@ -109,7 +121,6 @@ pub(crate) fn body(
                     cx.stop_propagation();
                 }),
             )
-            .child(line.bg(c.hairline))
     });
     div()
         .id("panes")

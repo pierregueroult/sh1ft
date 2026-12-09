@@ -9,9 +9,10 @@ use sh1ft_config::{BindAction, Config, KeymapMode, Trigger};
 use sh1ft_term::{Copy, Paste};
 
 use crate::window::{
-    ClosePane, CloseTab, CopyMode, FocusDown, FocusLeft, FocusRight, FocusUp, GotoTab, NewTab,
-    NextTab, OpenConfig, OpenSettings, Palette, PrevTab, Quit, ReloadConfig, ResizeDown,
-    ResizeLeft, ResizeRight, ResizeUp, Search, SendText, SplitDown, SplitRight, Zoom,
+    ClosePane, CloseTab, CopyMode, FocusDown, FocusLeft, FocusRight, FocusUp, GotoTab, KeepAwake,
+    NewTab, NextTab, NextWaiting, OpenConfig, OpenSettings, Palette, PrevTab, Quit, ReloadConfig,
+    ResizeDown, ResizeLeft, ResizeRight, ResizeUp, Search, SendText, SplitDown, SplitRight,
+    TogglePin, ToggleSidebarView, Zoom,
 };
 
 /// What a key does.
@@ -87,6 +88,10 @@ fn action(name: &str, arg: Option<u32>) -> Option<Box<dyn Action>> {
         "open_config" => Box::new(OpenConfig),
         "settings" => Box::new(OpenSettings),
         "quit" => Box::new(Quit),
+        "next_waiting" => Box::new(NextWaiting),
+        "toggle_sidebar_view" => Box::new(ToggleSidebarView),
+        "toggle_pin" => Box::new(TogglePin),
+        "keep_awake" => Box::new(KeepAwake),
         _ => return None,
     })
 }
@@ -110,7 +115,7 @@ fn goto(n: u32) -> Command {
 
 /// The default mode's bindings, as GPUI keystrokes (Ghostty's macOS defaults).
 pub fn default_bindings() -> Vec<(&'static str, Command)> {
-    const NAMED: [(&str, &str); 26] = [
+    const NAMED: [(&str, &str); 29] = [
         ("cmd-t", "new_tab"),
         ("cmd-w", "close_pane"),
         ("cmd-shift-w", "close_tab"),
@@ -138,6 +143,9 @@ pub fn default_bindings() -> Vec<(&'static str, Command)> {
         ("cmd-,", "settings"),
         ("cmd-<", "reload_config"),
         ("cmd-q", "quit"),
+        ("cmd-shift-a", "next_waiting"),
+        ("cmd-shift-e", "toggle_sidebar_view"),
+        ("cmd-shift-b", "toggle_pin"),
     ];
     const TABS: [&str; 9] = [
         "cmd-1", "cmd-2", "cmd-3", "cmd-4", "cmd-5", "cmd-6", "cmd-7", "cmd-8", "cmd-9",
@@ -151,7 +159,7 @@ pub fn default_bindings() -> Vec<(&'static str, Command)> {
 
 /// The prefix mode's keys after the prefix: (key, command, repeatable).
 pub fn prefix_defaults() -> Vec<(&'static str, Command, bool)> {
-    const NAMED: [(&str, &str); 18] = [
+    const NAMED: [(&str, &str); 21] = [
         ("c", "new_tab"),
         ("x", "close_pane"),
         ("-", "split_right"),
@@ -170,6 +178,9 @@ pub fn prefix_defaults() -> Vec<(&'static str, Command, bool)> {
         ("[", "copy_mode"),
         ("/", "search"),
         (":", "palette"),
+        ("a", "next_waiting"),
+        ("s", "toggle_sidebar_view"),
+        ("b", "toggle_pin"),
     ];
     const DIGITS: [&str; 10] = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "0"];
     // The same row on a French AZERTY keyboard, unshifted.
@@ -431,6 +442,13 @@ impl Prefix {
 
     pub fn trigger(&self) -> &Trigger {
         &self.trigger
+    }
+
+    /// The keys after the prefix and what they run, in no order.
+    pub fn binds(&self) -> impl Iterator<Item = (&str, &Command)> {
+        self.binds
+            .iter()
+            .map(|(key, (command, _))| (key.as_str(), command))
     }
 
     pub fn is_pending(&self) -> bool {
@@ -787,6 +805,9 @@ mod tests {
             "cmd-,",
             "cmd-<",
             "cmd-q",
+            "cmd-shift-a",
+            "cmd-shift-e",
+            "cmd-shift-b",
         ];
         let bound: Vec<Keystroke> = default_bindings().iter().map(|(k, _)| key(k)).collect();
         for shortcut in spec {
@@ -794,6 +815,36 @@ mod tests {
             assert_eq!(n, 1, "{shortcut} bound {n} times");
         }
         assert_eq!(bound.len(), spec.len(), "no binding outside the spec");
+    }
+
+    #[test]
+    fn the_config_and_the_app_know_the_same_actions() {
+        for name in sh1ft_config::ACTIONS {
+            let arg = (*name == "goto_tab").then_some(1);
+            assert!(action(name, arg).is_some(), "{name} does nothing here");
+        }
+        for name in [
+            "next_waiting",
+            "toggle_sidebar_view",
+            "toggle_pin",
+            "keep_awake",
+        ] {
+            assert!(
+                sh1ft_config::ACTIONS.contains(&name),
+                "{name} cannot be bound"
+            );
+        }
+    }
+
+    #[test]
+    fn the_sidebar_keys_after_the_prefix() {
+        let keys: HashMap<&str, Command> = prefix_defaults()
+            .into_iter()
+            .map(|(key, command, _)| (key, command))
+            .collect();
+        assert_eq!(keys["a"], named("next_waiting"));
+        assert_eq!(keys["s"], named("toggle_sidebar_view"));
+        assert_eq!(keys["b"], named("toggle_pin"));
     }
 
     #[test]

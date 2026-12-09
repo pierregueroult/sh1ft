@@ -138,6 +138,7 @@ pub struct TerminalView {
     pub(crate) blink_on: bool,
     /// Text drawn lighter: another pane of the tab has the focus.
     pub(crate) dimmed: bool,
+    pub(crate) corner_radius: f32,
     blinking: Option<gpui::Task<()>>,
 }
 
@@ -185,6 +186,7 @@ impl TerminalView {
             closed: false,
             blink_on: true,
             dimmed: false,
+            corner_radius: 0.,
             blinking: None,
         };
         view.model.apply(&crate::element::appearance(cx));
@@ -201,6 +203,14 @@ impl TerminalView {
 
     pub fn set_options(&mut self, options: ViewOptions) {
         self.options = options;
+    }
+
+    /// Rounds the corners of the terminal's background, for a pane drawn as a card.
+    pub fn set_corner_radius(&mut self, radius: f32, cx: &mut Context<Self>) {
+        if self.corner_radius != radius {
+            self.corner_radius = radius;
+            cx.notify();
+        }
     }
 
     pub fn set_dimmed(&mut self, dimmed: bool, cx: &mut Context<Self>) {
