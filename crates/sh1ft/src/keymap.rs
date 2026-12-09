@@ -406,36 +406,48 @@ impl Prefix {
                 if key.key == "escape" {
                     return PrefixOutcome::Consumed;
                 }
-                let name = key_name(key);
-                match self.binds.get(&name) {
-                    Some((command, repeat)) => {
-                        if *repeat {
+                match self.bound(key) {
+                    Some((name, (command, repeat))) => {
+                        let (command, repeat) = (command.clone(), *repeat);
+                        if repeat {
                             self.state = PrefixState::Repeat {
                                 key_until: now + self.repeat,
                                 last: name,
                             };
                         }
-                        PrefixOutcome::Run(command.clone())
+                        PrefixOutcome::Run(command)
                     }
                     // An unbound key cancels and is dropped (tmux).
                     None => PrefixOutcome::Consumed,
                 }
             }
-            PrefixState::Repeat { key_until, .. } => {
-                let name = key_name(key);
-                match self.binds.get(&name) {
-                    Some((command, true)) if now < key_until => {
-                        let command = command.clone();
-                        self.state = PrefixState::Repeat {
-                            key_until: now + self.repeat,
-                            last: name,
-                        };
-                        PrefixOutcome::Run(command)
-                    }
-                    _ => self.idle(key),
+            PrefixState::Repeat { key_until, .. } => match self.bound(key) {
+                Some((name, (command, true))) if now < key_until => {
+                    let command = command.clone();
+                    self.state = PrefixState::Repeat {
+                        key_until: now + self.repeat,
+                        last: name,
+                    };
+                    PrefixOutcome::Run(command)
                 }
-            }
+                _ => self.idle(key),
+            },
         }
+    }
+
+    /// The bind for `key`, and its name: the key as pressed, else the character an option key
+    /// types (`[` is option-shift-5 on a French Mac).
+    fn bound(&self, key: &Keystroke) -> Option<(String, &(Command, bool))> {
+        let name = key_name(key);
+        if let Some(bind) = self.binds.get(&name) {
+            return Some((name, bind));
+        }
+        let m = key.modifiers;
+        let typed = key
+            .key_char
+            .as_deref()
+            .filter(|c| m.alt && !(m.control || m.platform) && printable(c))?;
+        self.binds.get(typed).map(|bind| (typed.to_owned(), bind))
     }
 
     fn idle(&mut self, key: &Keystroke) -> PrefixOutcome {
@@ -517,6 +529,31 @@ mod tests {
 
     fn prefix() -> Prefix {
         Prefix::from_config(&Config::default())
+    }
+
+    /// On a French AZERTY Mac `[` is option-shift-5: GPUI reports key `5` with alt and the
+    /// character `[`. The prefix bind on `[` must still run.
+    #[test]
+    fn an_option_typed_character_runs_its_prefix_bind() {
+        let now = Instant::now();
+        let mut p = prefix();
+        p.on_key(&key("ctrl-a"), now);
+        assert_eq!(
+            p.on_key(&typed("alt-5", "["), now),
+            PrefixOutcome::Run(named("copy_mode"))
+        );
+        // A bind on the alt key itself still wins over the character it types.
+        let mut config = Config::default();
+        config.prefix_binds.push((
+            sh1ft_config::Trigger::parse("alt+x").unwrap(),
+            sh1ft_config::BindAction::Action("zoom".into(), None),
+        ));
+        let mut p = Prefix::from_config(&config);
+        p.on_key(&key("ctrl-a"), now);
+        assert_eq!(
+            p.on_key(&typed("alt-x", "≈"), now),
+            PrefixOutcome::Run(named("zoom"))
+        );
     }
 
     fn runs(outcome: PrefixOutcome, action: &dyn gpui::Action) -> bool {
