@@ -3,9 +3,12 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use gpui::{App, Context, Entity, Window, div, prelude::*};
 
+use crate::api::handlers::{ApiServer, AppHandler, UI_QUEUE, UiRequest};
+use crate::api::server::{ServerHandle, serve};
 use crate::api::shell_env::{ShellEnv, link_cli};
 use crate::api::tokens::{self, ApiTokens, Tokens};
 use crate::core::{CorePaths, ensure_core, hc_binary, login_env, run_dir, take_clean_quit};
@@ -50,7 +53,22 @@ impl Root {
                     .ok()
                     .map(|list| list.into_iter().map(|t| t.address).collect())
             };
-            let api = pane_api(&run_dir(&paths), path.clone(), alive.as_ref());
+            let (shell_env, tokens) = pane_api(&run_dir(&paths), path.clone(), alive.as_ref());
+            let (ui, requests) = smol::channel::bounded(UI_QUEUE);
+            // Without the server the panes' `sh1ft` cannot connect, and says so; the terminals
+            // still work.
+            let server = serve(
+                shell_env.socket.clone(),
+                tokens.0.clone(),
+                Arc::new(AppHandler::new(ui)),
+            )
+            .ok();
+            let api = Api {
+                shell_env,
+                tokens,
+                server,
+                requests,
+            };
             let core = CoreLaunch { bin, paths, env };
             anyhow::Ok((client, core, shell, home, path, clean_quit, api))
         });
@@ -76,13 +94,16 @@ impl Root {
             let result = connecting.await;
             let _ = this.update_in(cx, |root, window, cx| {
                 root.state = match result {
-                    Ok((client, core, shell, home, path, clean_quit, (shell_env, tokens))) => {
+                    Ok((client, core, shell, home, path, clean_quit, api)) => {
                         // Agents are found where the login shell finds them.
                         if let Some(path) = path {
                             cx.set_global(AgentPath(path.into()));
                         }
-                        cx.set_global(shell_env);
-                        cx.set_global(tokens);
+                        cx.set_global(api.shell_env);
+                        cx.set_global(api.tokens);
+                        if let Some(server) = api.server {
+                            cx.set_global(ApiServer(Arc::new(server)));
+                        }
                         let ui_path = core.paths.root.join("ui.json");
                         let mut workspace = Workspace::load(&ui_path);
                         if clean_quit {
@@ -95,8 +116,12 @@ impl Root {
                             first_shell: true,
                             core: Some(core),
                         };
+                        let requests = api.requests;
                         State::Ready(cx.new(|cx| {
-                            WorkspaceWindow::new(client, workspace, settings, window, cx)
+                            let mut w =
+                                WorkspaceWindow::new(client, workspace, settings, window, cx);
+                            w.listen_api(requests, cx);
+                            w
                         }))
                     }
                     Err(error) => State::Failed(format!("{error:#}")),
@@ -109,6 +134,15 @@ impl Root {
             state: State::Connecting,
         }
     }
+}
+
+/// The local API, set up beside the core.
+struct Api {
+    shell_env: ShellEnv,
+    tokens: ApiTokens,
+    server: Option<ServerHandle>,
+    /// What the server asks of the window.
+    requests: smol::channel::Receiver<UiRequest>,
 }
 
 /// What the panes need to reach the API, in the run folder `run` (made private by the core's

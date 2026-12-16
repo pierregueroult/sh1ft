@@ -90,6 +90,14 @@ and others read `XDG_CONFIG_HOME`: to check before setting them.
   a clean quit clears them all after the stop, before `clean-quit`. After a crash the file
   keeps the tokens of the terminals the core still runs (reattached shells still hold theirs);
   the others go at launch, so a new core reusing an address never inherits an old token.
+- The local API's server (`api::server`) starts once the core runs, on `<run folder>/api.sock`:
+  bound under a temporary name, set 0600, then renamed over the path. A stale socket there is
+  replaced; a link, any other file, or a socket another process still answers on is refused (no
+  server, the panes' `sh1ft` cannot connect). One request line per connection, 64 KiB at most,
+  10 s to send it. Checked in order: the `version` (`version_mismatch`), the shape
+  (`bad_request`), the token bound to a terminal, and that terminal in the core's live list
+  (`terminal.list`, asked by the window on its current connection): else `unauthorized`. The
+  word `owner` is just an unknown token: the owner's identity exists only in-process.
 - A test that is killed (a hung mutation run) skips its `Drop` and leaves its isolated core
   running under `/tmp/hc*`: stop it with that folder's `HC_SOCKET`, `HC_SESSION` (the name under
   `state/herdr-core/`) and `XDG_STATE_HOME`, then `herdr-core server stop`.

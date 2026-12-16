@@ -1,3 +1,4 @@
+use std::fmt;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
@@ -9,13 +10,24 @@ pub const ENV_SOCKET: &str = "SH1FT_SOCKET";
 /// Environment variable holding the access token, set in every terminal.
 pub const ENV_TOKEN: &str = "SH1FT_TOKEN";
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub struct Request {
     pub version: u32,
     pub token: String,
     #[serde(flatten)]
     pub call: Call,
+}
+
+/// The token stands for a pane: it never shows in a log or a panic message.
+impl fmt::Debug for Request {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Request")
+            .field("version", &self.version)
+            .field("token", &"<redacted>")
+            .field("call", &self.call)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -41,6 +53,30 @@ pub enum Call {
 pub struct Response {
     pub result: Option<serde_json::Value>,
     pub error: Option<ApiError>,
+}
+
+impl Response {
+    /// A reply carrying `result`; one that does not serialize is an `Internal` error.
+    pub fn success(result: impl Serialize) -> Response {
+        match serde_json::to_value(result) {
+            Ok(value) => Response {
+                result: Some(value),
+                error: None,
+            },
+            Err(error) => Response::failure(ErrorCode::Internal, error.to_string()),
+        }
+    }
+
+    /// A refusal: `message` states the rule that refused.
+    pub fn failure(code: ErrorCode, message: impl Into<String>) -> Response {
+        Response {
+            result: None,
+            error: Some(ApiError {
+                code,
+                message: message.into(),
+            }),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -138,6 +174,35 @@ mod tests {
         let json = serde_json::to_string(&request).unwrap();
         assert_eq!(json, r#"{"version":1,"token":"t","method":"hello"}"#);
         assert_eq!(serde_json::from_str::<Request>(&json).unwrap(), request);
+    }
+
+    #[test]
+    fn debug_hides_the_token() {
+        let request = Request {
+            version: 1,
+            token: "s3cr3t-token".into(),
+            call: Call::Hello,
+        };
+        let shown = format!("{request:?}");
+        assert!(!shown.contains("s3cr3t-token"), "{shown}");
+        assert!(shown.contains("Hello"), "{shown}");
+    }
+
+    #[test]
+    fn success_and_failure_shapes() {
+        let ok = Response::success(HelloResult {
+            version: 1,
+            terminal: "t1".into(),
+        });
+        assert_eq!(
+            serde_json::to_string(&ok).unwrap(),
+            r#"{"result":{"version":1,"terminal":"t1"},"error":null}"#
+        );
+        let refused = Response::failure(ErrorCode::Unauthorized, "unknown token");
+        assert_eq!(
+            serde_json::to_string(&refused).unwrap(),
+            r#"{"result":null,"error":{"code":"unauthorized","message":"unknown token"}}"#
+        );
     }
 
     #[test]

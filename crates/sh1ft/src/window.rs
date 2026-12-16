@@ -15,6 +15,8 @@ use gpui::{
 use sh1ft_hc::{AttachRequest, Client, RunRequest, Stream, StreamEvent, SubscribeFilter};
 use sh1ft_term::{TermInput, TermIo, TerminalEvent, TerminalView, ViewOptions};
 
+use crate::api::handlers::{ApiServer, UiRequest, not_available};
+use crate::api::server::ServerHandle;
 use crate::api::shell_env::ShellEnv;
 use crate::api::tokens::{ApiTokens, Issued};
 use crate::appearance::ConfigState;
@@ -596,6 +598,50 @@ impl WorkspaceWindow {
         self.quit_confirm.is_some()
     }
 
+    /// Answers the local API's requests that need the window, until the server goes.
+    pub fn listen_api(
+        &mut self,
+        requests: smol::channel::Receiver<UiRequest>,
+        cx: &mut Context<Self>,
+    ) {
+        cx.spawn(async move |this, cx| {
+            while let Ok(request) = requests.recv().await {
+                if this
+                    .update(cx, |w, cx| w.on_ui_request(request, cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn on_ui_request(&mut self, request: UiRequest, cx: &mut Context<Self>) {
+        match request {
+            // Asked of the core, not of the panes shown: a terminal that ended is gone from
+            // its live list before its event reaches the workspace. While the core reconnects,
+            // the old connection fails the call: "no".
+            UiRequest::Live { terminal, reply } => {
+                let client = self.client.clone();
+                cx.background_spawn(async move {
+                    let live = client
+                        .list(false)
+                        .await
+                        .is_ok_and(|list| list.iter().any(|t| t.address == terminal));
+                    let _ = reply.send(live);
+                })
+                .detach();
+            }
+            UiRequest::DiffShow { reply, .. } => {
+                let _ = reply.send(Err(not_available()));
+            }
+            UiRequest::MrOpen { reply, .. } => {
+                let _ = reply.send(Err(not_available()));
+            }
+        }
+    }
+
     /// `Quit`, or the window closing: asks first while agents work, else quits.
     pub fn request_quit(&mut self, cx: &mut Context<Self>) {
         if self.quitting || self.quit_confirm.is_some() {
@@ -649,8 +695,9 @@ impl WorkspaceWindow {
         let client = self.client.clone();
         let run = self.settings.core.as_ref().map(|core| run_dir(&core.paths));
         let tokens = cx.try_global::<ApiTokens>().cloned();
+        let server = cx.try_global::<ApiServer>().map(|s| s.0.clone());
         cx.spawn(async move |_, cx| {
-            api_work_settled().await;
+            api_work_settled(server).await;
             let stop = cx.background_spawn(async move { stop_everything(&client).await });
             let timer = cx.background_executor().timer(STOP_TIMEOUT);
             let stopped = matches!(future::select(stop, timer).await, Either::Left((Ok(()), _)));
@@ -1732,9 +1779,16 @@ async fn run_with_token(
     result.ok()
 }
 
+/// The longest the quit waits for the local API's work in flight.
+const API_SETTLE: Duration = Duration::from_secs(10);
+
 /// Waits for the local API's work in flight (a diff, a push) before the terminals stop, at most
-/// 10 s. No API serves requests yet: there is nothing to wait for.
-async fn api_work_settled() {}
+/// [`API_SETTLE`]. Without a server there is nothing to wait for.
+async fn api_work_settled(server: Option<std::sync::Arc<ServerHandle>>) {
+    if let Some(server) = server {
+        server.settled(API_SETTLE).await;
+    }
+}
 
 /// What the quit asks while `busy` agents work.
 pub fn quit_question(busy: usize) -> String {

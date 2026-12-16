@@ -1,7 +1,7 @@
 //! The token each pane's shell holds, and the terminal it stands for.
 
 use std::collections::{BTreeMap, HashSet};
-use std::fmt::Write as _;
+use std::fmt::{self, Write as _};
 use std::io::{self, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
@@ -12,12 +12,22 @@ pub const FILE: &str = "api-tokens.json";
 
 /// Token to terminal. Kept in a 0600 file so the shells reattached after a crash, which still
 /// hold the token the last run issued, keep working.
-#[derive(Debug)]
 pub struct Tokens {
     file: PathBuf,
     bound: BTreeMap<String, String>,
     /// Issued for a terminal being started: not known to callers until bound.
     issued: HashSet<String>,
+}
+
+/// Each token stands for a pane: only their count shows in a log or a panic message.
+impl fmt::Debug for Tokens {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Tokens")
+            .field("file", &self.file)
+            .field("bound", &self.bound.len())
+            .field("issued", &self.issued.len())
+            .finish()
+    }
 }
 
 /// The app's tokens, shared with the API server.
@@ -111,6 +121,8 @@ impl Tokens {
         let before = self.bound.len();
         self.bound.retain(|_, t| t != terminal);
         if self.bound.len() != before {
+            // Best effort: the token is gone from memory, so this run refuses it already; an
+            // unsaved file only keeps it until the next launch drops the terminals not alive.
             let _ = self.save();
         }
     }
@@ -121,6 +133,7 @@ impl Tokens {
         let before = self.bound.len();
         self.bound.retain(|_, t| alive(t));
         if self.bound.len() != before {
+            // Best effort, as in `forget_terminal`: memory is what the server checks.
             let _ = self.save();
         }
     }
@@ -129,6 +142,8 @@ impl Tokens {
     pub fn clear(&mut self) {
         self.bound.clear();
         self.issued.clear();
+        // Best effort: the quit goes on; a file left whole is cleared by the next launch,
+        // which finds the clean-quit marker and keeps no terminal.
         let _ = self.save();
     }
 
@@ -222,6 +237,16 @@ mod tests {
         let token = tokens.issue();
         tokens.bind(&token, "t1").unwrap();
         assert_eq!(tokens.terminal_of(&token), Some("t1"));
+    }
+
+    #[test]
+    fn debug_hides_the_tokens() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut tokens = Tokens::load(tmp.path().join(FILE));
+        let (a, b) = (tokens.issue(), tokens.issue());
+        tokens.bind(&a, "t1").unwrap();
+        let shown = format!("{tokens:?}");
+        assert!(!shown.contains(&a) && !shown.contains(&b), "{shown}");
     }
 
     #[test]

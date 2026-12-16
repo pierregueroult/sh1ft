@@ -26,9 +26,8 @@ them new shells at its next start.
 
 ## Consequences
 
-- The quit waits for the local API's work in flight (10 s at most) before the terminals stop.
-  The API arrives later in lot 1: until then there is nothing to wait for, and the hook stands in
-  its place (`api_work_settled` in `window.rs`).
+- The quit waits for the local API's work in flight (10 s at most) before the terminals stop:
+  `api_work_settled` in `window.rs` waits until the server's `in_flight()` is 0.
 - A core that fails or takes more than 10 s to stop (`STOP_TIMEOUT`) gets no marker: sh1ft quits
   anyway, and the next launch reattaches what still runs.
 - While the quit runs, the window does not start the core again when it goes away.
