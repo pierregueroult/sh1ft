@@ -167,6 +167,12 @@ pub fn backdrop(c: &Chrome) -> Hsla {
     c.surface
 }
 
+/// Text on the accent: the terminal background made opaque, whatever the glass alpha
+/// (`Hsla::opacity` scales the alpha, it never raises it).
+pub fn on_accent(c: &Chrome) -> Hsla {
+    c.glass.alpha(1.)
+}
+
 /// A floating panel: glass, radius, hairline. No shadow: sh1ft draws none.
 pub fn overlay(c: &Chrome) -> Div {
     let mut fill = c.surface;
@@ -234,6 +240,13 @@ mod tests {
         let mut a = appearance(BLACK, WHITE);
         a.background_opacity = 0.75;
         assert_eq!(chrome(&a).glass_alpha, 0.75);
+    }
+
+    #[test]
+    fn text_on_the_accent_stays_opaque_on_clear_glass() {
+        let mut a = appearance(BLACK, WHITE);
+        a.background_opacity = 0.2;
+        assert_eq!(on_accent(&chrome(&a)).a, 1.);
     }
 
     #[test]

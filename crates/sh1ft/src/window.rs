@@ -2313,7 +2313,7 @@ pub(crate) fn dialog_button(
         .py(px(4.))
         .rounded(px(theme::CHIP_RADIUS))
         .text_size(px(theme::TEXT_BODY))
-        .when(primary, |b| b.bg(c.accent).text_color(c.glass.opacity(1.)))
+        .when(primary, |b| b.bg(c.accent).text_color(theme::on_accent(c)))
         .when(!primary, |b| b.bg(c.hover).text_color(c.text))
         .cursor_pointer()
         .child(label)
