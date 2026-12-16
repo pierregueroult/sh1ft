@@ -4960,6 +4960,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "sh1ft-api"
+version = "0.0.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "sh1ft-config"
 version = "0.0.0"
 dependencies = [
