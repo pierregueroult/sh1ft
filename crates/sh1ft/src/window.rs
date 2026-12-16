@@ -1829,9 +1829,14 @@ impl WorkspaceWindow {
         self.select_with(window, cx, |ws| ws.select_index(i));
     }
 
-    /// Selects a task from its sidebar row.
+    /// Selects a task from its sidebar row; one with a pane waiting for the user brings that
+    /// pane in front.
     pub(crate) fn select_tab(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
-        self.select_with(window, cx, |ws| ws.select(id));
+        let waiting = crate::sections::waiting_in(&self.workspace, id);
+        self.select_with(window, cx, |ws| match waiting {
+            Some(leaf) => ws.reveal(&leaf),
+            None => ws.select(id),
+        });
     }
 
     pub(crate) fn select_address(
@@ -2076,8 +2081,8 @@ impl Render for WorkspaceWindow {
                 w.restore_chip(restore.0, window, cx)
             }))
             .on_action(cx.listener(|w, _: &NextWaiting, window, cx| {
-                if let Some(address) = crate::sections::next_waiting(&w.workspace) {
-                    w.select_address(&address, window, cx);
+                if let Some(leaf) = crate::sections::next_waiting(&w.workspace) {
+                    w.select_with(window, cx, |ws| ws.reveal(&leaf));
                 }
             }))
             .on_action(cx.listener(|w, _: &ShowDiff, window, cx| w.show_focused_diff(window, cx)))

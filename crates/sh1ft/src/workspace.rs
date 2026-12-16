@@ -656,6 +656,12 @@ impl Workspace {
         self.selected = Some(tab.id);
     }
 
+    /// Brings `leaf` in front of the user: selects its task and focuses it, back from the shelf
+    /// or out from under another pane's fill. An unknown leaf changes nothing.
+    pub fn reveal(&mut self, leaf: &str) {
+        self.focus(leaf);
+    }
+
     /// Focuses the pane across the focused one's edge, if any.
     pub fn focus_dir(&mut self, dir: Direction, area: Rect) {
         let Some(tab) = self.selected_tab() else {
@@ -2225,5 +2231,51 @@ mod tests {
         ws.close_leaf("diff:t1");
         assert_eq!(order(&ws), ["t2"]);
         assert_eq!(sel(&ws), Some("t2"));
+    }
+
+    #[test]
+    fn next_waiting_brings_a_shelved_agent_back() {
+        let mut ws = two_tasks();
+        let (one, two) = (ws.tabs[0].id, ws.tabs[1].id);
+        ws.focus("b");
+        assert!(ws.minimize_focused());
+        report(&mut ws, "b", "blocked");
+        ws.select(two);
+        let next = sections::next_waiting(&ws).unwrap();
+        assert_eq!(next, "b");
+        ws.reveal(&next);
+        assert_eq!(ws.selected, Some(one));
+        assert_eq!(ws.focused_leaf(), Some("b"));
+        let tab = ws.selected_tab().unwrap();
+        assert!(tab.shelf.is_empty());
+        assert_eq!(tab.layout, split(Dir::Row, "a", "b"));
+    }
+
+    #[test]
+    fn reveal_ends_the_fill_that_hides_the_pane() {
+        let mut ws = two_tasks();
+        let one = ws.tabs[0].id;
+        ws.toggle_zoom();
+        assert_eq!(ws.shelf_chips(), ["b"]);
+        ws.select(ws.tabs[1].id);
+        ws.reveal("b");
+        assert_eq!(ws.selected, Some(one));
+        assert_eq!(ws.focused_leaf(), Some("b"));
+        assert!(!ws.selected_tab().unwrap().zoomed);
+        assert!(ws.shelf_chips().is_empty());
+        ws.reveal("b");
+        assert_eq!(
+            ws.focused_leaf(),
+            Some("b"),
+            "a visible pane only takes the focus"
+        );
+    }
+
+    #[test]
+    fn revealing_an_unknown_leaf_changes_nothing() {
+        let mut ws = two_tasks();
+        let before = ws.saved();
+        ws.reveal("zz");
+        assert_eq!(ws.saved(), before);
     }
 }

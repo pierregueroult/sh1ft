@@ -67,6 +67,15 @@ pub(crate) fn next_waiting(ws: &Workspace) -> Option<String> {
         .map(|a| (*a).to_owned())
 }
 
+/// The pane of task `id` that waits for the user, the most urgent one: a click on its row brings
+/// it in front.
+pub(crate) fn waiting_in(ws: &Workspace, id: u64) -> Option<String> {
+    let tab = ws.tabs.iter().find(|t| t.id == id)?;
+    agent_pane(ws, tab)
+        .filter(|p| section(p.status.as_ref(), p.unseen) == Some(Section::Attention))
+        .map(|p| p.address.clone())
+}
+
 /// The panes that report a status, section by section, in tab order.
 pub(crate) fn agent_sections(ws: &Workspace) -> Vec<(Section, Vec<&Pane>)> {
     let mut sections =
@@ -388,6 +397,8 @@ pub(crate) fn folder_label(root: Option<&Path>, home: Option<&Path>) -> String {
 mod tests {
     use sh1ft_hc::{CoreEvent, TerminalInfo};
 
+    use crate::layout::Dir;
+
     use super::*;
 
     fn status(state: &str) -> Status {
@@ -559,6 +570,22 @@ mod tests {
             Some("working"),
         )]));
         assert_eq!(next_waiting(&calm), None);
+    }
+
+    #[test]
+    fn a_task_row_names_the_pane_that_waits() {
+        let mut ws = Workspace::default();
+        ws.apply(&CoreEvent::Snapshot(vec![
+            terminal("a", None, Some("working")),
+            terminal("b", None, Some("idle")),
+        ]));
+        ws.focus("a");
+        ws.split_focused(Dir::Row, "c");
+        ws.apply(&CoreEvent::Created(terminal("c", None, Some("blocked"))));
+        let (one, two) = (ws.tabs[0].id, ws.tabs[1].id);
+        assert_eq!(waiting_in(&ws, one).as_deref(), Some("c"));
+        assert_eq!(waiting_in(&ws, two), None, "idle waits for nobody");
+        assert_eq!(waiting_in(&ws, 999), None);
     }
 
     #[test]
