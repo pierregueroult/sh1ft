@@ -90,10 +90,6 @@ pub(crate) fn agent_sections(ws: &Workspace) -> Vec<(Section, Vec<&Pane>)> {
 }
 
 /// The tasks the sidebar lists, by id in tab order, section by section.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "Task 5: the sidebar draws the task rows")
-)]
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct TaskSections {
     pub attention: Vec<u64>,
@@ -104,10 +100,6 @@ pub(crate) struct TaskSections {
 }
 
 /// Each task goes where its most urgent agent goes; a task without one is a shell.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "Task 5: the sidebar draws the task rows")
-)]
 pub(crate) fn task_sections(ws: &Workspace) -> TaskSections {
     let mut out = TaskSections::default();
     for tab in &ws.tabs {
@@ -124,11 +116,7 @@ pub(crate) fn task_sections(ws: &Workspace) -> TaskSections {
 
 /// The pane a task's row speaks for: its most urgent pane with a status (Attention, Working,
 /// Settled, then blocked, error, working, done, idle), the first in the task's order on a tie.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "Task 5: the sidebar draws the task rows")
-)]
-fn agent_pane<'a>(ws: &'a Workspace, tab: &Tab) -> Option<&'a Pane> {
+pub(crate) fn agent_pane<'a>(ws: &'a Workspace, tab: &Tab) -> Option<&'a Pane> {
     const SECTIONS: [Section; 3] = [Section::Attention, Section::Working, Section::Settled];
     tab.leaves()
         .into_iter()
@@ -148,10 +136,6 @@ fn agent_pane<'a>(ws: &'a Workspace, tab: &Tab) -> Option<&'a Pane> {
 }
 
 /// How a row's state reads: its color in the sidebar.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "Task 5: the sidebar draws the task rows")
-)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RowState {
     Waiting,
@@ -161,10 +145,6 @@ pub(crate) enum RowState {
 }
 
 /// What the sidebar says about a task, read from the workspace alone: no disk, no git.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "Task 5: the sidebar draws the task rows")
-)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct TaskRow {
     /// The repository folder's name, `No project` without one.
@@ -183,10 +163,6 @@ pub(crate) struct TaskRow {
     pub agent: Option<String>,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "Task 5: the sidebar draws the task rows")
-)]
 pub(crate) fn task_row(ws: &Workspace, tab: &Tab, now_ms: u64, home: Option<&Path>) -> TaskRow {
     let agent = agent_pane(ws, tab);
     let pane = agent.or_else(|| ws.pane(&tab.focused));
@@ -227,10 +203,6 @@ pub(crate) fn task_row(ws: &Workspace, tab: &Tab, now_ms: u64, home: Option<&Pat
 }
 
 /// A repository's name: its folder's, even at home; [`folder_label`] for a folder without one.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "Task 5: the sidebar draws the task rows")
-)]
 fn repo_name(repo: &Path, home: Option<&Path>) -> String {
     let folder = repo_folder(repo);
     folder.file_name().map_or_else(
@@ -240,10 +212,6 @@ fn repo_name(repo: &Path, home: Option<&Path>) -> String {
 }
 
 /// A pane's state as its row says it: blocked waits, an unseen ending shows, else its age.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "Task 5: the sidebar draws the task rows")
-)]
 fn row_state(pane: &Pane, now_ms: u64) -> (String, RowState) {
     let ago = pane
         .since
@@ -260,10 +228,6 @@ fn row_state(pane: &Pane, now_ms: u64) -> (String, RowState) {
 }
 
 /// An agent's name from its OSC 7501 `app`.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "Task 5: the sidebar draws the task rows")
-)]
 pub(crate) fn agent_name(app: &str) -> String {
     if app.starts_with("claude") {
         "Claude Code".into()
@@ -287,24 +251,6 @@ pub(crate) fn age(elapsed: Duration) -> String {
     }
 }
 
-/// A project's badge: the first letters of its name's first two words, else its first two
-/// letters, upper case.
-pub(crate) fn initials(name: &str) -> String {
-    let words: Vec<&str> = name
-        .split(['.', '-', '_', ' '])
-        .filter(|w| !w.is_empty())
-        .collect();
-    let letters: String = match words.as_slice() {
-        [first, second, ..] => first
-            .chars()
-            .take(1)
-            .chain(second.chars().take(1))
-            .collect(),
-        _ => name.chars().take(2).collect(),
-    };
-    letters.to_uppercase()
-}
-
 /// What an agent's card says it is doing.
 pub(crate) fn state_label(status: &Status) -> String {
     match (status.state.as_str(), status.kind.as_deref()) {
@@ -315,17 +261,6 @@ pub(crate) fn state_label(status: &Status) -> String {
         ("error", _) => "Failed".into(),
         ("idle", _) => "Idle".into(),
         (other, _) => other.into(),
-    }
-}
-
-/// The provider icon of an agent's OSC 7501 `app`.
-pub(crate) fn provider_icon(app: &str) -> &'static str {
-    if app.starts_with("claude") {
-        "icons/claude.svg"
-    } else if app.starts_with("codex") {
-        "icons/openai.svg"
-    } else {
-        "icons/bot.svg"
     }
 }
 
@@ -420,10 +355,6 @@ fn lexical(path: &Path) -> PathBuf {
 
 /// The folder that names a repository: the one holding its `.git`, else the repository itself
 /// (a bare repository, or a folder outside git).
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "Task 5: the sidebar draws the task rows")
-)]
 fn repo_folder(repo: &Path) -> PathBuf {
     match (repo.file_name(), repo.parent()) {
         (Some(name), Some(parent)) if name == ".git" => parent.to_path_buf(),
@@ -915,18 +846,6 @@ mod tests {
     }
 
     #[test]
-    fn project_badges() {
-        assert_eq!(initials("sonum.altelis.com"), "SA");
-        assert_eq!(initials("sh1ft"), "SH");
-        assert_eq!(initials("grand-line"), "GL");
-        assert_eq!(initials("my_app"), "MA");
-        assert_eq!(initials("x"), "X");
-        assert_eq!(initials("~"), "~");
-        assert_eq!(initials("été"), "ÉT");
-        assert_eq!(initials(""), "");
-    }
-
-    #[test]
     fn state_labels() {
         let blocked = Status {
             state: "blocked".into(),
@@ -940,15 +859,6 @@ mod tests {
         assert_eq!(state_label(&status("error")), "Failed");
         assert_eq!(state_label(&status("idle")), "Idle");
         assert_eq!(state_label(&status("odd")), "odd");
-    }
-
-    #[test]
-    fn agents_get_their_provider_icon() {
-        assert_eq!(provider_icon("claude-code"), "icons/claude.svg");
-        assert_eq!(provider_icon("codex"), "icons/openai.svg");
-        assert_eq!(provider_icon("codex-cli"), "icons/openai.svg");
-        assert_eq!(provider_icon("mistral-vibe"), "icons/bot.svg");
-        assert_eq!(provider_icon(""), "icons/bot.svg");
     }
 
     #[test]

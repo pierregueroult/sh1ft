@@ -147,9 +147,6 @@ pub struct WorkspaceWindow {
     watches: HashMap<String, Subscription>,
     /// The core's first snapshot was handled (it decides on the first shell).
     snapshot_seen: bool,
-    /// The working dots' pulse step, and the timer advancing it while it runs.
-    pulse_step: usize,
-    pulsing: Option<gpui::Task<()>>,
     /// The prefix has waited long enough for its keys to show; the timer that says so.
     hints_shown: bool,
     hints_timer: Option<gpui::Task<()>>,
@@ -358,8 +355,6 @@ impl WorkspaceWindow {
             focus,
             watches: HashMap::new(),
             snapshot_seen: false,
-            pulse_step: 0,
-            pulsing: None,
             hints_shown: false,
             hints_timer: None,
             badge: 0,
@@ -384,35 +379,6 @@ impl WorkspaceWindow {
                 .try_global::<ConfigState>()
                 .and_then(|state| Prefix::for_config(&state.config)),
         }
-    }
-
-    /// Runs the pulse timer only while the window is active and an agent works.
-    fn update_pulse(&mut self, active: bool, cx: &mut Context<Self>) -> Option<usize> {
-        let working = self
-            .workspace
-            .panes
-            .iter()
-            .any(|p| p.status.as_ref().is_some_and(|s| s.state == "working"));
-        if !(active && working) {
-            self.pulsing = None;
-            self.pulse_step = 0;
-            return None;
-        }
-        if self.pulsing.is_none() {
-            self.pulsing = Some(cx.spawn(async move |this, cx| {
-                loop {
-                    cx.background_executor().timer(theme::PULSE_STEP).await;
-                    let alive = this.update(cx, |w, cx| {
-                        w.pulse_step = w.pulse_step.wrapping_add(1);
-                        cx.notify();
-                    });
-                    if alive.is_err() {
-                        break;
-                    }
-                }
-            }));
-        }
-        Some(self.pulse_step)
     }
 
     /// Tells macOS an agent waits for the user: a notification while the window is away.
@@ -1480,6 +1446,11 @@ impl WorkspaceWindow {
         self.after_change(before, window, cx);
     }
 
+    /// The tasks the sidebar draws, by id, top to bottom.
+    pub fn sidebar_rows(&self) -> Vec<u64> {
+        sidebar::drawn(&self.workspace, &self.workspace.sidebar)
+    }
+
     pub(crate) fn toggle_section(&mut self, key: &str, cx: &mut Context<Self>) {
         self.workspace
             .sidebar
@@ -1814,6 +1785,11 @@ impl WorkspaceWindow {
         self.select_with(window, cx, |ws| ws.select_index(i));
     }
 
+    /// Selects a task from its sidebar row.
+    pub(crate) fn select_tab(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        self.select_with(window, cx, |ws| ws.select(id));
+    }
+
     pub(crate) fn select_address(
         &mut self,
         address: &str,
@@ -1916,7 +1892,6 @@ impl Render for WorkspaceWindow {
         let notice = self
             .notice(cx)
             .map(|text| (text, self.reconnecting.is_none()));
-        let pulse = self.update_pulse(window.is_window_active(), cx);
         self.update_badge();
         self.update_awake();
         self.update_clock(window.is_window_active(), cx);
@@ -2024,7 +1999,6 @@ impl Render for WorkspaceWindow {
                 sidebar::SidebarInput {
                     workspace: &self.workspace,
                     open: &self.workspace.sidebar,
-                    pulse,
                     notice,
                     awake: (self.workspace.awake, self.held.any()),
                 },

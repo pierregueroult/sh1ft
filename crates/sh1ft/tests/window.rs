@@ -329,6 +329,25 @@ fn split_opens_in_the_focused_pane_folder(cx: &mut TestAppContext) {
     assert_eq!(cwd.and_then(|c| c.canonicalize().ok()), Some(work));
 }
 
+/// Three panes in two tasks: the sidebar draws one row per task, in tab order.
+#[gpui::test]
+fn the_sidebar_lists_tasks_not_panes(cx: &mut TestAppContext) {
+    let (_iso, window, cx) = open(cx);
+    tab_split_right(cx, &window);
+    cx.dispatch_action(NewTab);
+    wait_until(cx, &window, "a second task", |w, _| {
+        w.workspace().tabs.len() == 2 && w.selected_view().is_some()
+    });
+    let (rows, tabs, panes) = window.read_with(cx, |w, _| {
+        let ws = w.workspace();
+        let tabs: Vec<u64> = ws.tabs.iter().map(|t| t.id).collect();
+        (w.sidebar_rows(), tabs, ws.panes.len())
+    });
+    assert_eq!(panes, 3);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows, tabs);
+}
+
 #[gpui::test]
 fn close_pane_keeps_the_sibling_focused(cx: &mut TestAppContext) {
     let (_iso, window, cx) = open(cx);

@@ -1,5 +1,5 @@
-//! The tab list: a native GPUI column on the terminal's own glass, one row per tab with its
-//! status, title, and controls that show on hover only.
+//! The task list: a native GPUI column on the window's fill, one row per task, sorted by what
+//! the task needs from you.
 
 use gpui::{Context, Hsla, IntoElement, ParentElement, SharedString, Styled, div, prelude::*, px};
 
@@ -8,7 +8,9 @@ use crate::theme::{self, Chrome};
 use crate::window::WorkspaceWindow;
 use crate::workspace::{SidebarPrefs, Workspace};
 
-mod agents;
+mod tasks;
+
+pub(crate) use tasks::drawn;
 
 pub(crate) const WIDTH: f32 = 220.;
 
@@ -24,30 +26,11 @@ pub(crate) fn urgent<'a>(states: impl Iterator<Item = Option<&'a str>>) -> Optio
         .map(|(_, s)| s)
 }
 
-/// Opacity of the working dot at each pulse step: down and back up.
-pub(crate) const PULSE_STEPS: [f32; 4] = [1., 0.7, 0.4, 0.7];
-
-pub(super) fn dot(c: &Chrome, state: Option<&str>, pulse: Option<usize>) -> impl IntoElement {
-    let color = c.status(state);
-    let mark = div().size(px(8.)).rounded_full().flex_none();
-    let mark = match state {
-        Some(_) => mark.bg(color),
-        // No status reported: a hollow ring.
-        None => mark.border_1().border_color(color),
-    };
-    match pulse {
-        Some(step) => mark.opacity(PULSE_STEPS[step % PULSE_STEPS.len()]),
-        None => mark,
-    }
-}
-
-/// What the sidebar draws from the window: the workspace, which sections and folders are open,
-/// the working dots' step (None when they hold still), and the window's one-line notice with
-/// whether a click opens the config problems.
+/// What the sidebar draws from the window: the workspace, which sections are open, and the
+/// window's one-line notice with whether a click opens the config problems.
 pub(crate) struct SidebarInput<'a> {
     pub workspace: &'a Workspace,
     pub open: &'a SidebarPrefs,
-    pub pulse: Option<usize>,
     pub notice: Option<(SharedString, bool)>,
     /// Keep Awake's mode, and whether it holds sleep off now.
     pub awake: (Mode, bool),
@@ -58,18 +41,19 @@ pub(crate) fn is_open(open: &SidebarPrefs, key: &str, default: bool) -> bool {
     open.is_open(key, default)
 }
 
-/// The settled agents start folded; everything else, open.
+/// The settled tasks start folded; everything else, open.
 pub(crate) fn opens_by_default(key: &str) -> bool {
     key != SETTLED
 }
 
 const ATTENTION: &str = "section:attention";
+const SHELLS: &str = "section:shells";
 const WORKING: &str = "section:working";
 const SETTLED: &str = "section:settled";
 
 /// Every row's height.
 const ROW: f32 = 32.;
-/// The icon column: folder icons, and the status dots, centered in it.
+/// An icon's size in the footer.
 const ICON: f32 = 14.;
 
 pub(crate) fn sidebar(input: SidebarInput, cx: &mut Context<WorkspaceWindow>) -> impl IntoElement {
@@ -77,20 +61,15 @@ pub(crate) fn sidebar(input: SidebarInput, cx: &mut Context<WorkspaceWindow>) ->
     let SidebarInput {
         workspace,
         open,
-        pulse,
         notice,
         awake,
     } = input;
-    let list = div()
-        .id("list")
-        .flex_1()
-        .flex()
-        .flex_col()
-        .gap(px(2.))
-        .px(px(theme::SIDEBAR_INSET))
-        .pb(px(theme::SIDEBAR_INSET))
-        .overflow_y_scroll()
-        .children(agents::agents(workspace, open, pulse, &c, cx));
+    let (top, bottom) = tasks::tasks(workspace, open, &c, cx);
+    let docked = !bottom.is_empty();
+    // What needs you and the shells scroll at the top; what works and has settled is docked at
+    // the bottom, above a hairline, and scrolls on its own when it grows.
+    let top = list("list", top).flex_shrink();
+    let bottom = list("docked", bottom).flex_shrink();
     let notice = notice.map(|(text, problems)| {
         div()
             .id("notice")
@@ -118,9 +97,34 @@ pub(crate) fn sidebar(input: SidebarInput, cx: &mut Context<WorkspaceWindow>) ->
         .text_size(px(theme::TEXT_BODY))
         // The traffic lights sit in this band; the window drags from it.
         .child(div().flex_none().h(px(theme::TRAFFIC_BAND)))
-        .child(list)
+        .child(top)
+        .child(div().flex_1())
+        .when(docked, |s| {
+            s.child(
+                div()
+                    .flex_none()
+                    .h(px(1.))
+                    .mx(px(theme::SIDEBAR_INSET))
+                    .bg(c.hairline),
+            )
+            .child(bottom)
+        })
         .children(notice)
         .child(footer(awake, &c, cx))
+}
+
+/// A column of headers and rows that scrolls when it runs out of room.
+fn list(id: &'static str, items: Vec<gpui::AnyElement>) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .min_h_0()
+        .flex()
+        .flex_col()
+        .gap(px(2.))
+        .px(px(theme::SIDEBAR_INSET))
+        .pb(px(theme::SIDEBAR_INSET))
+        .overflow_y_scroll()
+        .children(items)
 }
 
 /// A foldable header: label, count, chevron.
@@ -182,17 +186,7 @@ pub(super) fn chevron(open: bool, color: Hsla) -> impl IntoElement {
     )
 }
 
-/// A row's leading mark, centered in the icon column.
-pub(super) fn mark(inner: impl IntoElement) -> impl IntoElement {
-    div()
-        .flex_none()
-        .w(px(ICON))
-        .flex()
-        .justify_center()
-        .child(inner)
-}
-
-/// The new tab button, as Dia's: an icon and a label, flush left.
+/// The new task button, as Dia's: an icon and a label, flush left.
 fn footer(awake: (Mode, bool), c: &Chrome, cx: &mut Context<WorkspaceWindow>) -> impl IntoElement {
     div()
         .flex_none()
@@ -277,8 +271,7 @@ fn new_tab(c: &Chrome, cx: &mut Context<WorkspaceWindow>) -> impl IntoElement {
             .hover(|s| s.bg(c.hover).text_color(c.text))
             .cursor_pointer()
             .on_click(cx.listener(|w, _, window, cx| w.run_shell(None, window, cx)))
-            .child(mark(icon("icons/plus.svg", ICON, c.muted)))
-            .child("New Tab"),
+            .child("+ New task"),
     )
 }
 

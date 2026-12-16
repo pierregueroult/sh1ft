@@ -31,9 +31,6 @@ pub const TRAFFIC_LIGHTS: (f32, f32) = (16., 17.);
 
 /// Overlays come and go in this long, eased by [`ease`].
 pub const OVERLAY_MS: Duration = Duration::from_millis(120);
-/// One step of the working dot's pulse: a few repaints a second, not an animation frame each
-/// time, so an agent working for hours costs next to nothing.
-pub const PULSE_STEP: Duration = Duration::from_millis(300);
 
 /// `cubic-bezier(0.32, 0.72, 0, 1)`: quick start, long settle.
 pub fn ease(t: f32) -> f32 {

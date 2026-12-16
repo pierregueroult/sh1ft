@@ -134,8 +134,8 @@ Not covered yet: IME, grapheme clusters under mode 2027.
   cards' frames on every render. The glass carries the theme background as its tint, so the
   terminal paints none. An `NSBox` veil over it while the window is inactive keeps text readable,
   as Ghostty does.
-- Agent dots pulse on a `background_executor().timer` loop that runs only while the window is
-  active and an agent works; no GPUI animation element is used.
+- The sidebar rows' ages move on a `background_executor().timer` loop (`AGE_TICK`) that runs
+  only while the window is active; no GPUI animation element is used.
 - Hiding the pointer while typing is not done: GPUI 0.2.2 has `CursorStyle::None`
   (`setHiddenUntilMouseMoves` on macOS) but sh1ft does not use it yet.
 - In tests, GPUI timers wait on the test clock: a test that waits on one moves it with
