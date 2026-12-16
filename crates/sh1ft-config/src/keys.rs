@@ -30,8 +30,6 @@ pub const ACTIONS: &[&str] = &[
     "settings",
     "quit",
     "next_waiting",
-    "toggle_sidebar_view",
-    "toggle_pin",
     "keep_awake",
     "show_diff",
 ];

@@ -13,7 +13,7 @@ use crate::window::{
     ClosePane, CloseTab, CopyMode, FocusDown, FocusLeft, FocusRight, FocusUp, GotoTab, KeepAwake,
     NewTab, NextTab, NextWaiting, OpenConfig, OpenKeymap, OpenSettings, Palette, PrevTab, Quit,
     ReloadConfig, ResizeDown, ResizeLeft, ResizeRight, ResizeUp, Search, SendText, ShowDiff,
-    SplitDown, SplitRight, TogglePin, ToggleSidebarView, Zoom,
+    SplitDown, SplitRight, Zoom,
 };
 
 /// What a key does.
@@ -91,8 +91,6 @@ fn action(name: &str, arg: Option<u32>) -> Option<Box<dyn Action>> {
         "settings" => Box::new(OpenSettings),
         "quit" => Box::new(Quit),
         "next_waiting" => Box::new(NextWaiting),
-        "toggle_sidebar_view" => Box::new(ToggleSidebarView),
-        "toggle_pin" => Box::new(TogglePin),
         "keep_awake" => Box::new(KeepAwake),
         "show_diff" => Box::new(ShowDiff),
         _ => return None,
@@ -118,7 +116,7 @@ fn goto(n: u32) -> Command {
 
 /// The default mode's bindings, as GPUI keystrokes (Ghostty's macOS defaults).
 pub fn default_bindings() -> Vec<(&'static str, Command)> {
-    const NAMED: [(&str, &str); 29] = [
+    const NAMED: [(&str, &str); 27] = [
         ("cmd-t", "new_tab"),
         ("cmd-w", "close_pane"),
         ("cmd-shift-w", "close_tab"),
@@ -147,8 +145,6 @@ pub fn default_bindings() -> Vec<(&'static str, Command)> {
         ("cmd-<", "reload_config"),
         ("cmd-q", "quit"),
         ("cmd-shift-a", "next_waiting"),
-        ("cmd-shift-e", "toggle_sidebar_view"),
-        ("cmd-shift-b", "toggle_pin"),
     ];
     const TABS: [&str; 9] = [
         "cmd-1", "cmd-2", "cmd-3", "cmd-4", "cmd-5", "cmd-6", "cmd-7", "cmd-8", "cmd-9",
@@ -162,7 +158,7 @@ pub fn default_bindings() -> Vec<(&'static str, Command)> {
 
 /// The prefix mode's keys after the prefix: (key, command, repeatable).
 pub fn prefix_defaults() -> Vec<(&'static str, Command, bool)> {
-    const NAMED: [(&str, &str); 21] = [
+    const NAMED: [(&str, &str); 19] = [
         ("c", "new_tab"),
         ("x", "close_pane"),
         ("-", "split_right"),
@@ -182,8 +178,6 @@ pub fn prefix_defaults() -> Vec<(&'static str, Command, bool)> {
         ("/", "search"),
         (":", "palette"),
         ("a", "next_waiting"),
-        ("s", "toggle_sidebar_view"),
-        ("b", "toggle_pin"),
     ];
     const DIGITS: [&str; 10] = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "0"];
     // The same row on a French AZERTY keyboard, unshifted.
@@ -817,8 +811,6 @@ mod tests {
             "cmd-<",
             "cmd-q",
             "cmd-shift-a",
-            "cmd-shift-e",
-            "cmd-shift-b",
         ];
         let bound: Vec<Keystroke> = default_bindings().iter().map(|(k, _)| key(k)).collect();
         for shortcut in spec {
@@ -834,12 +826,7 @@ mod tests {
             let arg = (*name == "goto_tab").then_some(1);
             assert!(action(name, arg).is_some(), "{name} does nothing here");
         }
-        for name in [
-            "next_waiting",
-            "toggle_sidebar_view",
-            "toggle_pin",
-            "keep_awake",
-        ] {
+        for name in ["next_waiting", "keep_awake"] {
             assert!(
                 sh1ft_config::ACTIONS.contains(&name),
                 "{name} cannot be bound"
@@ -854,8 +841,7 @@ mod tests {
             .map(|(key, command, _)| (key, command))
             .collect();
         assert_eq!(keys["a"], named("next_waiting"));
-        assert_eq!(keys["s"], named("toggle_sidebar_view"));
-        assert_eq!(keys["b"], named("toggle_pin"));
+        assert!(!keys.contains_key("s") && !keys.contains_key("b"));
     }
 
     #[test]

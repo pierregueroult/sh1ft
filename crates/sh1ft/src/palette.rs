@@ -51,7 +51,7 @@ impl Entry {
 }
 
 /// The actions the palette offers, by binding name, with their label.
-pub(crate) const ACTIONS: [(&str, &str); 29] = [
+pub(crate) const ACTIONS: [(&str, &str); 27] = [
     ("new_tab", "New Tab"),
     ("show_diff", "Show diff"),
     ("split_right", "Split Right"),
@@ -78,8 +78,6 @@ pub(crate) const ACTIONS: [(&str, &str); 29] = [
     ("settings", "Settings"),
     ("quit", "Quit sh1ft"),
     ("next_waiting", "Go to Next Agent Waiting"),
-    ("toggle_sidebar_view", "Switch Sidebar View"),
-    ("toggle_pin", "Pin or Unpin Terminal"),
     ("keep_awake", "Keep Awake: Cycle Mode"),
 ];
 

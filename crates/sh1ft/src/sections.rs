@@ -27,7 +27,14 @@ pub(crate) fn section(status: Option<&Status>, unseen: bool) -> Option<Section> 
     })
 }
 
-/// What in these tabs waits for the user, the most urgent first: what a folded folder shows.
+/// What in these tabs waits for the user, the most urgent first.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the task rows use it again once the task view lands"
+    )
+)]
 pub(crate) fn waiting<'a>(ws: &'a Workspace, tabs: &[usize]) -> Option<&'a str> {
     let states = tabs
         .iter()
@@ -224,69 +231,15 @@ fn lexical(path: &Path) -> PathBuf {
 
 /// The folder that names a repository: the one holding its `.git`, else the repository itself
 /// (a bare repository, or a folder outside git).
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the task rows name their repository with it")
+)]
 fn repo_folder(repo: &Path) -> PathBuf {
     match (repo.file_name(), repo.parent()) {
         (Some(name), Some(parent)) if name == ".git" => parent.to_path_buf(),
         _ => repo.to_path_buf(),
     }
-}
-
-/// Tabs that share a repository, in the order the first of them appears.
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) struct FolderGroup {
-    /// None: tabs whose folder is not known; last.
-    pub repo: Option<PathBuf>,
-    /// The folder that names the group.
-    pub folder: Option<PathBuf>,
-    /// The group's checkouts, in order of first appearance: more than one when worktrees of
-    /// the repository are open.
-    pub checkouts: Vec<CheckoutGroup>,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) struct CheckoutGroup {
-    pub checkout: Option<PathBuf>,
-    /// The checkout's branch, as its first tab's pane last read it.
-    pub branch: Option<String>,
-    /// Indexes into the workspace's tabs.
-    pub tabs: Vec<usize>,
-}
-
-/// Groups tabs by their focused pane's repository, then checkout.
-pub(crate) fn folder_groups(ws: &Workspace) -> Vec<FolderGroup> {
-    let mut groups: Vec<FolderGroup> = Vec::new();
-    for (i, tab) in ws.tabs.iter().enumerate() {
-        if ws.is_pin_tab(tab) {
-            continue;
-        }
-        let project = ws.tab_pane(tab).and_then(|p| p.project.as_ref());
-        let repo = project.map(|p| p.repo.clone());
-        let checkout = project.map(|p| p.checkout.clone());
-        let branch = project.and_then(|p| p.branch.clone());
-        let at = match groups.iter().position(|g| g.repo == repo) {
-            Some(at) => at,
-            None => {
-                groups.push(FolderGroup {
-                    folder: repo.as_deref().map(repo_folder),
-                    repo,
-                    checkouts: Vec::new(),
-                });
-                groups.len() - 1
-            }
-        };
-        let checkouts = &mut groups[at].checkouts;
-        match checkouts.iter_mut().find(|c| c.checkout == checkout) {
-            Some(group) => group.tabs.push(i),
-            None => checkouts.push(CheckoutGroup {
-                checkout,
-                branch,
-                tabs: vec![i],
-            }),
-        }
-    }
-    // The tabs with no known folder go last.
-    groups.sort_by_key(|g| g.repo.is_none());
-    groups
 }
 
 /// A group's name: the folder's last component, `~` for the home folder.
@@ -530,66 +483,11 @@ mod tests {
     }
 
     #[test]
-    fn tabs_group_by_folder_in_order_of_first_appearance() {
-        let (one, two) = (Path::new("/tmp/one"), Path::new("/tmp/two"));
-        let mut ws = Workspace::default();
-        ws.apply(&CoreEvent::Snapshot(vec![
-            terminal("a", Some(two), None),
-            terminal("b", Some(one), None),
-            terminal("c", None, None),
-            terminal("d", Some(two), None),
-        ]));
-        let single = |path: Option<&Path>, tabs: Vec<usize>| FolderGroup {
-            repo: path.map(Path::to_path_buf),
-            folder: path.map(Path::to_path_buf),
-            checkouts: vec![CheckoutGroup {
-                checkout: path.map(Path::to_path_buf),
-                branch: None,
-                tabs,
-            }],
-        };
+    fn a_repository_is_named_after_the_folder_holding_its_git() {
+        assert_eq!(repo_folder(Path::new("/x/proj/.git")), Path::new("/x/proj"));
         assert_eq!(
-            folder_groups(&ws),
-            [
-                single(Some(two), vec![0, 3]),
-                single(Some(one), vec![1]),
-                single(None, vec![2]),
-            ]
-        );
-    }
-
-    #[test]
-    fn worktrees_of_a_repository_group_together() {
-        let dir = tempfile::tempdir().unwrap();
-        let (main, tree) = repo_with_worktree(dir.path());
-        std::fs::write(
-            main.join(".git/worktrees/tree/HEAD"),
-            "ref: refs/heads/feature",
-        )
-        .unwrap();
-        let mut ws = Workspace::default();
-        ws.apply(&CoreEvent::Snapshot(vec![
-            terminal("a", Some(&tree), None),
-            terminal("b", Some(&main.join("src")), None),
-            terminal("c", Some(&tree), None),
-        ]));
-        let groups = folder_groups(&ws);
-        assert_eq!(groups.len(), 1);
-        assert_eq!(groups[0].folder, Some(main.canonicalize().unwrap()));
-        assert_eq!(
-            groups[0].checkouts,
-            [
-                CheckoutGroup {
-                    checkout: Some(tree.clone()),
-                    branch: Some("feature".into()),
-                    tabs: vec![0, 2],
-                },
-                CheckoutGroup {
-                    checkout: Some(main.clone()),
-                    branch: None,
-                    tabs: vec![1],
-                },
-            ]
+            repo_folder(Path::new("/x/bare.git")),
+            Path::new("/x/bare.git")
         );
     }
 

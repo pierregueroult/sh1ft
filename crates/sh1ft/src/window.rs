@@ -83,8 +83,6 @@ actions!(
         OpenKeymap,
         Quit,
         NextWaiting,
-        ToggleSidebarView,
-        TogglePin,
         KeepAwake,
         ShowDiff,
     ]
@@ -470,9 +468,9 @@ impl WorkspaceWindow {
         }
     }
 
-    /// Runs the clock only while the window is active and shows the agents view.
+    /// Runs the clock only while the window is active.
     fn update_clock(&mut self, active: bool, cx: &mut Context<Self>) {
-        if !(active && self.workspace.sidebar.mode == workspace::SidebarMode::Agents) {
+        if !active {
             self.clock = None;
             return;
         }
@@ -747,7 +745,7 @@ impl WorkspaceWindow {
         let ws = &self.workspace;
         self.diffs
             .retain(|terminal, _| ws.tab_of(&diff_leaf(terminal)).is_some());
-        // A question about a diff pane that went (its pin's terminal ended) goes with it.
+        // A question about a diff pane that went goes with it.
         let diffs = &self.diffs;
         if self
             .send_confirm
@@ -1482,17 +1480,6 @@ impl WorkspaceWindow {
         self.after_change(before, window, cx);
     }
 
-    pub(crate) fn set_sidebar_mode(
-        &mut self,
-        mode: workspace::SidebarMode,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let before = self.saved_state();
-        self.workspace.sidebar.mode = mode;
-        self.after_change(before, window, cx);
-    }
-
     pub(crate) fn toggle_section(&mut self, key: &str, cx: &mut Context<Self>) {
         self.workspace
             .sidebar
@@ -1672,16 +1659,6 @@ impl WorkspaceWindow {
         self.start_shell(split, cwd, window, cx);
     }
 
-    /// A new tab with a login shell in `folder`: a sidebar folder's `+`.
-    pub(crate) fn new_tab_in(
-        &mut self,
-        folder: PathBuf,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.start_shell(None, folder, window, cx);
-    }
-
     fn start_shell(
         &mut self,
         split: Option<Dir>,
@@ -1719,74 +1696,7 @@ impl WorkspaceWindow {
         .detach();
     }
 
-    /// Opens a pin: its tab when its terminal runs, else its recipe in a new terminal.
-    pub(crate) fn open_pin(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let mut running = false;
-        // Selecting a running pin is fine while quitting; starting its recipe is not.
-        if self.quitting && !self.workspace.pin_running(i) {
-            return;
-        }
-        self.select_with(window, cx, |ws| running = ws.select_pin(i));
-        if running {
-            return;
-        }
-        let Some(recipe) = self.workspace.pins.get(i).map(|p| p.recipe.clone()) else {
-            return;
-        };
-        let (env, issued) = new_shell_env(cx);
-        let request = RunRequest {
-            argv: crate::pins::launch_argv(&self.settings.shell, &recipe),
-            cwd: Some(recipe.cwd.clone()),
-            env,
-            labels: BTreeMap::from([(LABEL.into(), "1".into())]),
-            keep: true,
-            ..RunRequest::default()
-        };
-        let client = self.client.clone();
-        cx.spawn_in(window, async move |this, cx| {
-            let Some(info) = run_with_token(&client, request, issued).await else {
-                return;
-            };
-            let _ = this.update_in(cx, |w, window, cx| {
-                // Found again by its recipe: the pins may have moved meanwhile.
-                let Some(i) = w.workspace.pins.iter().position(|p| p.recipe == recipe) else {
-                    return;
-                };
-                w.select_with(window, cx, |ws| ws.pin_started(i, &info.address));
-                w.adopt(&info.address, window, cx);
-            });
-        })
-        .detach();
-    }
-
-    /// Unpins a tile's pin: its terminal, if it runs, is an ordinary tab again.
-    pub(crate) fn unpin(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
-        self.select_with(window, cx, |ws| ws.unpin(i));
-    }
-
-    /// Pins the focused terminal, or unpins the selected pin.
-    fn toggle_pin(&mut self, _: &TogglePin, window: &mut Window, cx: &mut Context<Self>) {
-        self.select_with(window, cx, |ws| match ws.pin_of_selected() {
-            Some(i) => ws.unpin(i),
-            None => {
-                ws.pin_focused();
-            }
-        });
-    }
-
-    /// Closing a pin only leaves it: its program keeps running.
-    fn leave_pin(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if self.workspace.pin_of_selected().is_none() {
-            return false;
-        }
-        self.select_with(window, cx, Workspace::leave_pin);
-        true
-    }
-
     fn close_pane(&mut self, _: &ClosePane, window: &mut Window, cx: &mut Context<Self>) {
-        if self.leave_pin(window, cx) {
-            return;
-        }
         if self.focused_diff().is_some() {
             return self.close_focused_diff(window, cx);
         }
@@ -1796,9 +1706,6 @@ impl WorkspaceWindow {
     }
 
     fn close_tab(&mut self, _: &CloseTab, window: &mut Window, cx: &mut Context<Self>) {
-        if self.leave_pin(window, cx) {
-            return;
-        }
         let addresses: Vec<String> = self
             .workspace
             .selected_tab()
@@ -2085,7 +1992,6 @@ impl Render for WorkspaceWindow {
                     w.select_address(&address, window, cx);
                 }
             }))
-            .on_action(cx.listener(Self::toggle_pin))
             .on_action(cx.listener(|w, _: &ShowDiff, window, cx| w.show_focused_diff(window, cx)))
             .on_action(cx.listener(|w, _: &diff::Comment, _, cx| w.open_comment(cx)))
             .on_action(cx.listener(|w, _: &diff::Send, _, cx| w.send_focused(cx)))
@@ -2094,13 +2000,6 @@ impl Render for WorkspaceWindow {
                 cx.listener(|w, _: &diff::Close, window, cx| w.close_focused_diff(window, cx)),
             )
             .on_action(cx.listener(|w, _: &KeepAwake, window, cx| w.cycle_awake(window, cx)))
-            .on_action(cx.listener(|w, _: &ToggleSidebarView, window, cx| {
-                let mode = match w.workspace.sidebar.mode {
-                    workspace::SidebarMode::Terminals => workspace::SidebarMode::Agents,
-                    workspace::SidebarMode::Agents => workspace::SidebarMode::Terminals,
-                };
-                w.set_sidebar_mode(mode, window, cx);
-            }))
             .on_action(cx.listener(|w, _: &Quit, _, cx| w.request_quit(cx)))
             .on_action(cx.listener(|_, _: &OpenConfig, _, cx| open_config(cx)))
             .on_action(cx.listener(|_, _: &OpenKeymap, _, cx| open_keymap(cx)))

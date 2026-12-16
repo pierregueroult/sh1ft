@@ -15,7 +15,7 @@ pub mod layout;
 mod macos;
 pub mod palette;
 mod panes;
-pub mod pins;
+pub mod recipe;
 mod sections;
 pub mod settings;
 mod sidebar;

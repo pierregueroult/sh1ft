@@ -11,15 +11,7 @@ use sh1ft_hc::{CoreEvent, Status, TerminalInfo};
 
 use crate::diff::{diff_leaf, diff_target};
 use crate::layout::{Dir, Direction, Layout, Rect, RemoveResult};
-use crate::pins::Recipe;
 use crate::{sections, sidebar};
-
-/// A pinned terminal: its recipe, and the terminal running it while there is one.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct Pin {
-    pub recipe: Recipe,
-    pub address: Option<String>,
-}
 
 /// Whether the window holds a terminal view for a pane.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -138,31 +130,16 @@ impl Pane {
 }
 
 /// Now, in ms since the epoch, as the core counts.
-/// The user's home folder: where a recipe without a known folder runs.
-fn home() -> PathBuf {
-    std::env::var_os("HOME").map_or_else(|| PathBuf::from("/"), PathBuf::from)
-}
-
 pub fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as u64)
 }
 
-/// Which list the sidebar shows.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum SidebarMode {
-    #[default]
-    Terminals,
-    Agents,
-}
-
 /// What the sidebar remembers between launches.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SidebarPrefs {
-    pub mode: SidebarMode,
     /// The sections and folders folded or opened against their default, by key.
     pub open: BTreeMap<String, bool>,
 }
@@ -228,19 +205,16 @@ pub struct Workspace {
     pub tabs: Vec<Tab>,
     pub selected: Option<u64>,
     pub sidebar: SidebarPrefs,
-    pub pins: Vec<Pin>,
     pub awake: crate::awake::Mode,
-    /// The listed tab selected before a pin: where leaving the pin goes back to.
-    before_pin: Option<u64>,
     next_id: u64,
     pending: Vec<PendingSplit>,
     /// The window is in the background: the focused pane is not on anyone's screen.
     away: bool,
 }
 
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
 
-/// `ui.json`, version 2.
+/// `ui.json`, version 3.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Saved {
     version: u32,
@@ -249,8 +223,6 @@ pub struct Saved {
     selected: Option<usize>,
     #[serde(default)]
     sidebar: SidebarPrefs,
-    #[serde(default)]
-    pins: Vec<Pin>,
     #[serde(default)]
     awake: crate::awake::Mode,
 }
@@ -268,11 +240,67 @@ struct SavedV1 {
     selected: Option<String>,
 }
 
+impl SavedV1 {
+    fn upgrade(self) -> Saved {
+        let selected = self
+            .selected
+            .and_then(|s| self.tabs.iter().position(|a| *a == s));
+        let tabs = self
+            .tabs
+            .into_iter()
+            .map(|a| SavedTab {
+                layout: Layout::Leaf(a.clone()),
+                focused: a,
+            })
+            .collect();
+        Saved {
+            version: VERSION,
+            tabs,
+            selected,
+            sidebar: SidebarPrefs::default(),
+            awake: crate::awake::Mode::default(),
+        }
+    }
+}
+
+/// `ui.json` version 2: pinned terminals beside the tabs. A running pin's tab is among `tabs`,
+/// so it loads as a task; the pins themselves (and the sidebar's `mode`) are left unread.
 #[derive(Deserialize)]
-#[serde(untagged)]
-enum AnySaved {
-    V2(Saved),
-    V1(SavedV1),
+struct SavedV2 {
+    tabs: Vec<SavedTab>,
+    selected: Option<usize>,
+    #[serde(default)]
+    sidebar: SidebarPrefs,
+    #[serde(default)]
+    awake: crate::awake::Mode,
+}
+
+impl SavedV2 {
+    fn upgrade(self) -> Saved {
+        Saved {
+            version: VERSION,
+            tabs: self.tabs,
+            selected: self.selected,
+            sidebar: self.sidebar,
+            awake: self.awake,
+        }
+    }
+}
+
+/// `ui.json` in any version this build reads, brought to the current one. `None` for a
+/// broken file or a newer version.
+fn parse_saved(bytes: &[u8]) -> Option<Saved> {
+    let value: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+    match value.get("version").map(serde_json::Value::as_u64) {
+        Some(Some(3)) => serde_json::from_value::<Saved>(value).ok(),
+        Some(Some(2)) => serde_json::from_value::<SavedV2>(value)
+            .ok()
+            .map(SavedV2::upgrade),
+        None => serde_json::from_value::<SavedV1>(value)
+            .ok()
+            .map(SavedV1::upgrade),
+        Some(_) => None,
+    }
 }
 
 impl Workspace {
@@ -281,48 +309,22 @@ impl Workspace {
     pub fn load(path: &Path) -> Workspace {
         let Some(saved) = std::fs::read(path)
             .ok()
-            .and_then(|bytes| serde_json::from_slice::<AnySaved>(&bytes).ok())
+            .and_then(|bytes| parse_saved(&bytes))
         else {
             return Workspace::default();
         };
-        let mut sidebar = SidebarPrefs::default();
-        let mut pins = Vec::new();
-        let mut awake = crate::awake::Mode::default();
-        let (tabs, selected) = match saved {
-            AnySaved::V2(saved) if saved.version == VERSION => {
-                sidebar = saved.sidebar;
-                pins = saved.pins;
-                awake = saved.awake;
-                (
-                    saved
-                        .tabs
-                        .into_iter()
-                        .map(|t| (t.layout, t.focused))
-                        .collect::<Vec<_>>(),
-                    saved.selected,
-                )
-            }
-            AnySaved::V2(_) => return Workspace::default(),
-            AnySaved::V1(v1) => {
-                let selected = v1
-                    .selected
-                    .and_then(|s| v1.tabs.iter().position(|a| *a == s));
-                let tabs = v1
-                    .tabs
-                    .into_iter()
-                    .map(|a| (Layout::Leaf(a.clone()), a))
-                    .collect();
-                (tabs, selected)
-            }
-        };
         let mut ws = Workspace {
-            sidebar,
-            pins,
-            awake,
+            sidebar: saved.sidebar,
+            awake: saved.awake,
             ..Workspace::default()
         };
+        let selected = saved.selected;
         let mut seen = HashSet::new();
-        for (i, (mut layout, focused)) in tabs.into_iter().enumerate() {
+        for (i, tab) in saved.tabs.into_iter().enumerate() {
+            let SavedTab {
+                mut layout,
+                focused,
+            } = tab;
             layout.sanitize();
             let leaves: Vec<String> = layout.leaves().into_iter().map(str::to_owned).collect();
             let mut empty = false;
@@ -360,16 +362,12 @@ impl Workspace {
     }
 
     /// Drops every terminal `ui.json` named, for a launch after a clean quit: they were all
-    /// stopped. Pins keep their recipes, the sidebar and the awake mode stay.
+    /// stopped. The sidebar and the awake mode stay.
     pub fn forget_terminals(&mut self) {
         self.panes.clear();
         self.tabs.clear();
         self.selected = None;
-        self.before_pin = None;
         self.pending.clear();
-        for pin in &mut self.pins {
-            pin.address = None;
-        }
     }
 
     /// What `ui.json` keeps.
@@ -379,7 +377,6 @@ impl Workspace {
             tabs: self.tabs.iter().filter_map(saved_tab).collect(),
             selected: self.saved_selection(),
             sidebar: self.sidebar.clone(),
-            pins: self.pins.clone(),
             awake: self.awake,
         }
     }
@@ -701,25 +698,17 @@ impl Workspace {
             focused: address.to_owned(),
             zoomed: false,
         });
-        // A pin's recipe started this terminal: it shows.
-        if self
-            .pins
-            .iter()
-            .any(|p| p.address.as_deref() == Some(address))
-        {
-            self.selected = Some(id);
-        }
     }
 
-    /// `cmd-1`..`cmd-9`, from 0 among the listed tabs; past the last one nothing changes.
+    /// `cmd-1`..`cmd-9`, from 0; past the last tab nothing changes.
     pub fn select_index(&mut self, i: usize) {
-        let id = self.listed_tabs().nth(i).map(|t| t.id);
+        let id = self.tabs.get(i).map(|t| t.id);
         if id.is_some() {
             self.selected = id;
         }
     }
 
-    /// Selects a tab by its id, pinned or not.
+    /// Selects a tab by its id.
     pub fn select(&mut self, id: u64) {
         if self.tabs.iter().any(|t| t.id == id) {
             self.selected = Some(id);
@@ -734,161 +723,24 @@ impl Workspace {
         self.step(false);
     }
 
-    /// The tabs the sidebar lists and the numbers count: all but the pins'.
-    pub fn listed_tabs(&self) -> impl Iterator<Item = &Tab> {
-        self.tabs.iter().filter(|t| !self.is_pin_tab(t))
-    }
-
-    /// The tab holds a pin's terminal.
-    pub fn is_pin_tab(&self, tab: &Tab) -> bool {
-        self.pins
-            .iter()
-            .filter_map(|p| p.address.as_deref())
-            .any(|a| tab.layout.contains(a))
-    }
-
-    /// Pins the focused pane: its program and folder become a recipe, and the pane, alone in a
-    /// tab of its own, leaves the tab list. False when there is no pane or it is pinned already.
-    pub fn pin_focused(&mut self) -> bool {
-        let Some(pane) = self.focused_pane() else {
-            return false;
-        };
-        let address = pane.address.clone();
-        if self
-            .pins
-            .iter()
-            .any(|p| p.address.as_deref() == Some(&address))
-        {
-            return false;
-        }
-        let recipe = Recipe {
-            argv: pane.command.clone().unwrap_or_default(),
-            cwd: pane.cwd.clone().unwrap_or_else(home),
-        };
-        if self
-            .selected_tab()
-            .is_some_and(|t| t.layout.leaves().len() > 1)
-        {
-            self.take_out(&address);
-        }
-        self.pins.push(Pin {
-            recipe,
-            address: Some(address),
-        });
-        true
-    }
-
-    /// Moves `address` out of its split into a new selected tab right after it.
-    fn take_out(&mut self, address: &str) {
-        let Some(i) = self.tabs.iter().position(|t| t.layout.contains(address)) else {
-            return;
-        };
-        let tab = &mut self.tabs[i];
-        if let RemoveResult::Removed { sibling_focus } = tab.layout.remove(address) {
-            if tab.focused == address {
-                tab.focused = sibling_focus;
-            }
-            tab.zoomed = false;
-        }
-        self.before_pin = Some(tab.id);
-        let id = self.new_id();
-        self.tabs.insert(
-            i + 1,
-            Tab {
-                id,
-                layout: Layout::Leaf(address.to_owned()),
-                focused: address.to_owned(),
-                zoomed: false,
-            },
-        );
-        self.selected = Some(id);
-    }
-
-    /// Unpins: the terminal, if it runs, is an ordinary tab again.
-    pub fn unpin(&mut self, i: usize) {
-        if i < self.pins.len() {
-            self.pins.remove(i);
-        }
-    }
-
-    /// The pin whose tab is selected.
-    pub fn pin_of_selected(&self) -> Option<usize> {
-        let tab = self.selected_tab()?;
-        self.pins
-            .iter()
-            .position(|p| p.address.as_deref().is_some_and(|a| tab.layout.contains(a)))
-    }
-
-    /// The pin's terminal runs in a tab.
-    pub fn pin_running(&self, i: usize) -> bool {
-        self.pin_tab(i).is_some()
-    }
-
-    fn pin_tab(&self, i: usize) -> Option<&Tab> {
-        let address = self.pins.get(i)?.address.as_deref()?;
-        self.tab_of(address)
-    }
-
-    /// Selects a running pin's tab; false when it is stopped (its recipe has to run).
-    pub fn select_pin(&mut self, i: usize) -> bool {
-        let Some(id) = self.pin_tab(i).map(|t| t.id) else {
-            return false;
-        };
-        self.remember_listed();
-        self.selected = Some(id);
-        true
-    }
-
-    /// The pin's recipe started `address`: its tab is the pin's, selected once it shows up.
-    pub fn pin_started(&mut self, i: usize, address: &str) {
-        let Some(pin) = self.pins.get_mut(i) else {
-            return;
-        };
-        pin.address = Some(address.to_owned());
-        self.remember_listed();
-        if let Some(id) = self.tab_of(address).map(|t| t.id) {
-            self.selected = Some(id);
-        }
-    }
-
-    /// Back from a pin to the listed tab selected before, else the first one.
-    pub fn leave_pin(&mut self) {
-        let before = self
-            .before_pin
-            .filter(|id| self.listed_tabs().any(|t| t.id == *id));
-        self.selected = before.or_else(|| self.listed_tabs().next().map(|t| t.id));
-    }
-
-    fn remember_listed(&mut self) {
-        if let Some(tab) = self.selected_tab()
-            && !self.is_pin_tab(tab)
-        {
-            self.before_pin = Some(tab.id);
-        }
-    }
-
     pub fn selected_index(&self) -> Option<usize> {
         let id = self.selected?;
         self.tabs.iter().position(|t| t.id == id)
     }
 
-    /// Next or previous among the listed tabs; from a pin, the first or the last.
+    /// Next or previous tab, wrapping; with none selected, the first or the last.
     fn step(&mut self, forward: bool) {
-        let listed: Vec<u64> = self.listed_tabs().map(|t| t.id).collect();
-        if listed.is_empty() {
+        let n = self.tabs.len();
+        if n == 0 {
             return;
         }
-        let at = self
-            .selected
-            .and_then(|id| listed.iter().position(|l| *l == id));
-        let n = listed.len();
-        let next = match (at, forward) {
+        let next = match (self.selected_index(), forward) {
             (Some(i), true) => (i + 1) % n,
             (Some(i), false) => (i + n - 1) % n,
             (None, true) => 0,
             (None, false) => n - 1,
         };
-        self.selected = Some(listed[next]);
+        self.selected = Some(self.tabs[next].id);
     }
 
     fn new_id(&mut self) -> u64 {
@@ -951,25 +803,6 @@ impl Workspace {
     fn remove_pane(&mut self, address: &str) {
         self.panes.retain(|p| p.address != address);
         self.pending.retain(|p| p.new != address);
-        // A pin's tab left with diff panes only closes them with its terminal: it then goes as
-        // an emptied pin tab does, never listed.
-        let pinned = self
-            .pins
-            .iter()
-            .any(|p| p.address.as_deref() == Some(address));
-        if pinned && let Some(tab) = self.tabs.iter().find(|t| t.layout.contains(address)) {
-            let leaves = tab.layout.leaves();
-            let others: Vec<String> = leaves
-                .into_iter()
-                .filter(|leaf| *leaf != address)
-                .map(str::to_owned)
-                .collect();
-            if others.iter().all(|leaf| diff_target(leaf).is_some()) {
-                for leaf in others {
-                    self.remove_leaf(&leaf);
-                }
-            }
-        }
         self.remove_leaf(address);
     }
 
@@ -987,14 +820,8 @@ impl Workspace {
                 }
             }
             RemoveResult::Empty => {
-                let pinned = self
-                    .pins
-                    .iter()
-                    .any(|p| p.address.as_deref() == Some(address));
                 let tab = self.tabs.remove(i);
-                if pinned && self.selected == Some(tab.id) {
-                    self.leave_pin();
-                } else if self.selected == Some(tab.id) {
+                if self.selected == Some(tab.id) {
                     let neighbor = self
                         .tabs
                         .get(i)
@@ -1209,25 +1036,8 @@ mod tests {
         Workspace::load(&path)
     }
 
-    fn listed(ws: &Workspace) -> Vec<&str> {
-        ws.listed_tabs().map(|t| t.focused.as_str()).collect()
-    }
-
-    fn htop(address: &str) -> TerminalInfo {
-        let mut info = info(address, "live");
-        info.pid = Some(10);
-        info.cwd = Some("/x".into());
-        info.foreground = Some(sh1ft_hc::Foreground {
-            pid: 11,
-            name: "htop".into(),
-            argv: vec!["htop".into()],
-            cwd: "/x".into(),
-        });
-        info
-    }
-
     #[test]
-    fn a_program_started_later_is_the_one_pinned() {
+    fn a_program_started_later_is_the_pane_command() {
         let mut ws = Workspace::default();
         let mut shell = info("t1", "live");
         shell.pid = Some(10);
@@ -1241,8 +1051,10 @@ mod tests {
                 cwd: "/x".into(),
             }),
         });
-        assert!(ws.pin_focused());
-        assert_eq!(ws.pins[0].recipe.argv, ["htop"]);
+        assert_eq!(
+            ws.pane("t1").unwrap().command.as_deref(),
+            Some(&["htop".to_owned()][..])
+        );
         ws.apply(&CoreEvent::Foreground {
             terminal: "t1".into(),
             foreground: Some(sh1ft_hc::Foreground {
@@ -1253,118 +1065,6 @@ mod tests {
             }),
         });
         assert_eq!(ws.pane("t1").unwrap().command, None, "back at the shell");
-    }
-
-    #[test]
-    fn a_pinned_tab_leaves_the_tab_list() {
-        let mut ws = Workspace::default();
-        ws.apply(&CoreEvent::Snapshot(vec![
-            info("a", "live"),
-            htop("h"),
-            info("b", "live"),
-        ]));
-        ws.focus("h");
-        assert!(ws.pin_focused());
-        assert_eq!(ws.pins.len(), 1);
-        assert_eq!(ws.pins[0].recipe.argv, ["htop"]);
-        assert_eq!(ws.pins[0].recipe.cwd, std::path::Path::new("/x"));
-        assert_eq!(listed(&ws), ["a", "b"]);
-        assert!(!ws.pin_focused(), "pinned once");
-        assert_eq!(
-            sections::folder_groups(&ws)
-                .iter()
-                .flat_map(|g| g.checkouts.iter().flat_map(|c| c.tabs.clone()))
-                .count(),
-            2
-        );
-        ws.select_index(1);
-        assert_eq!(sel(&ws), Some("b"));
-        ws.select_next();
-        assert_eq!(sel(&ws), Some("a"));
-        ws.select_prev();
-        assert_eq!(sel(&ws), Some("b"));
-    }
-
-    #[test]
-    fn pinning_a_pane_of_a_split_takes_it_out_of_its_tab() {
-        let mut ws = Workspace::default();
-        ws.apply(&live(&["a"]));
-        ws.split_focused(Dir::Row, "h");
-        ws.apply(&CoreEvent::Snapshot(vec![info("a", "live"), htop("h")]));
-        ws.focus("h");
-        assert!(ws.pin_focused());
-        assert_eq!(listed(&ws), ["a"]);
-        assert_eq!(ws.tabs.len(), 2);
-        assert_eq!(ws.tab_of("a").unwrap().layout, Layout::Leaf("a".into()));
-        assert_eq!(sel(&ws), Some("h"), "the pin stays on screen");
-    }
-
-    #[test]
-    fn a_pin_outlives_its_terminal_and_runs_again() {
-        let mut ws = Workspace::default();
-        ws.apply(&CoreEvent::Snapshot(vec![info("a", "live"), htop("h")]));
-        ws.focus("h");
-        ws.pin_focused();
-        ws.apply(&live(&["a"]));
-        assert_eq!(ws.pins.len(), 1);
-        assert!(!ws.pin_running(0));
-        assert!(!ws.select_pin(0), "a stopped pin runs its recipe instead");
-        assert_eq!(sel(&ws), Some("a"));
-        ws.pin_started(0, "h2");
-        ws.apply(&CoreEvent::Snapshot(vec![info("a", "live"), htop("h2")]));
-        assert!(ws.pin_running(0));
-        assert_eq!(sel(&ws), Some("h2"));
-        assert_eq!(listed(&ws), ["a"]);
-        ws.leave_pin();
-        assert_eq!(sel(&ws), Some("a"));
-    }
-
-    #[test]
-    fn leaving_a_pin_goes_back_to_the_last_tab() {
-        let mut ws = Workspace::default();
-        ws.apply(&CoreEvent::Snapshot(vec![
-            info("a", "live"),
-            info("b", "live"),
-            htop("h"),
-        ]));
-        ws.focus("h");
-        ws.pin_focused();
-        ws.select_index(1);
-        assert!(ws.select_pin(0));
-        assert_eq!(ws.pin_of_selected(), Some(0));
-        ws.leave_pin();
-        assert_eq!(sel(&ws), Some("b"));
-        assert_eq!(ws.pin_of_selected(), None);
-    }
-
-    #[test]
-    fn unpinning_lists_the_tab_again() {
-        let mut ws = Workspace::default();
-        ws.apply(&CoreEvent::Snapshot(vec![info("a", "live"), htop("h")]));
-        ws.focus("h");
-        ws.pin_focused();
-        ws.unpin(0);
-        assert!(ws.pins.is_empty());
-        assert_eq!(listed(&ws), ["a", "h"]);
-    }
-
-    #[test]
-    fn pins_are_saved_and_a_lost_one_loads_stopped() {
-        let mut ws = Workspace::default();
-        ws.apply(&CoreEvent::Snapshot(vec![info("a", "live"), htop("h")]));
-        ws.focus("h");
-        ws.pin_focused();
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("ui.json");
-        ws.save(&path).unwrap();
-        let mut back = Workspace::load(&path);
-        assert_eq!(back.pins, ws.pins);
-        back.apply(&live(&["a"]));
-        assert!(!back.pin_running(0));
-        assert_eq!(listed(&back), ["a"]);
-        assert_eq!(back.tabs.len(), 1);
-        let (_dir, old) = write(serde_json::json!({"version": 2, "tabs": [], "selected": null}));
-        assert!(Workspace::load(&old).pins.is_empty());
     }
 
     #[test]
@@ -1602,7 +1302,6 @@ mod tests {
         let path = dir.path().join("ui.json");
         let mut ws = Workspace::default();
         ws.apply(&live(&["t1"]));
-        ws.sidebar.mode = SidebarMode::Agents;
         ws.sidebar.toggle("section:working", true);
         ws.save(&path).unwrap();
         assert_eq!(Workspace::load(&path).sidebar, ws.sidebar);
@@ -1626,9 +1325,8 @@ mod tests {
     fn a_file_without_sidebar_prefs_gets_the_defaults() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("ui.json");
-        std::fs::write(&path, r#"{"version":2,"tabs":[],"selected":null}"#).unwrap();
+        std::fs::write(&path, r#"{"version":3,"tabs":[],"selected":null}"#).unwrap();
         assert_eq!(Workspace::load(&path).sidebar, SidebarPrefs::default());
-        assert_eq!(SidebarPrefs::default().mode, SidebarMode::Terminals);
     }
 
     #[test]
@@ -1807,7 +1505,7 @@ mod tests {
     }
 
     #[test]
-    fn v2_round_trip_keeps_layout_focus_and_selection() {
+    fn round_trip_keeps_layout_focus_and_selection() {
         let mut ws = Workspace::default();
         ws.apply(&live(&["t1", "t3"]));
         ws.focus("t1");
@@ -1820,7 +1518,7 @@ mod tests {
         ws.save(&path).unwrap();
         let json: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        assert_eq!(json["version"], 2);
+        assert_eq!(json["version"], 3);
         assert_eq!(json["selected"], 0);
         let back = Workspace::load(&path);
         assert_eq!(back.tabs.len(), 2);
@@ -1828,6 +1526,52 @@ mod tests {
         assert_eq!(back.tabs[0].focused, "t2");
         assert_eq!(sel(&back), Some("t2"));
         assert_eq!(back.saved(), ws.saved());
+    }
+
+    #[test]
+    fn a_version_2_file_loads_its_pins_as_tasks() {
+        let (_dir, path) = write(serde_json::json!({
+            "version": 2,
+            "tabs": [
+                {"layout": Layout::Leaf("a".into()), "focused": "a"},
+                {"layout": Layout::Leaf("p".into()), "focused": "p"},
+            ],
+            "selected": 1,
+            "sidebar": {"mode": "agents", "open": {"section:settled": true}},
+            "pins": [
+                {"recipe": {"argv": ["htop"], "cwd": "/x"}, "address": "p"},
+                {"recipe": {"argv": ["vim"], "cwd": "/x"}, "address": null},
+            ],
+        }));
+        let ws = Workspace::load(&path);
+        assert_eq!(order(&ws), ["a", "p"]);
+        assert_eq!(sel(&ws), Some("p"));
+        assert!(ws.sidebar.is_open("section:settled", false));
+        assert_eq!(ws.saved().version, 3);
+    }
+
+    #[test]
+    fn a_version_3_file_round_trips() {
+        let mut ws = Workspace::default();
+        ws.apply(&live(&["t1", "t2"]));
+        ws.focus("t2");
+        ws.sidebar.toggle("section:working", true);
+        ws.awake = crate::awake::Mode::Auto;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ui.json");
+        ws.save(&path).unwrap();
+        let loaded = Workspace::load(&path);
+        assert_eq!(ws.saved(), loaded.saved());
+    }
+
+    #[test]
+    fn a_newer_file_is_an_empty_workspace() {
+        let (_dir, path) = write(serde_json::json!({
+            "version": 4,
+            "tabs": [{"layout": Layout::Leaf("a".into()), "focused": "a"}],
+            "selected": 0,
+        }));
+        assert_eq!(Workspace::load(&path), Workspace::default());
     }
 
     #[test]
@@ -1913,7 +1657,7 @@ mod tests {
     #[test]
     fn snapshot_drops_unknown_panes_from_layouts() {
         let (_dir, path) = write(serde_json::json!({
-            "version": 2,
+            "version": 3,
             "tabs": [{"layout": split(Dir::Row, "t1", "t9"), "focused": "t9"}],
             "selected": 0,
         }));
@@ -1925,19 +1669,18 @@ mod tests {
         assert!(ws.pane("t9").is_none());
     }
 
-    /// After a clean quit the saved terminals are gone: their layout goes, the pins' recipes,
-    /// the sidebar and the awake mode stay, and no pin claims a terminal a new core may reuse.
+    /// After a clean quit the saved terminals are gone: their layout goes, the sidebar and the
+    /// awake mode stay.
     #[test]
     fn forget_terminals_keeps_the_preferences() {
         let (_dir, path) = write(serde_json::json!({
-            "version": 2,
+            "version": 3,
             "tabs": [
                 {"layout": split(Dir::Row, "t1", "t2"), "focused": "t2"},
                 {"layout": Layout::Leaf("t3".into()), "focused": "t3"},
             ],
             "selected": 1,
-            "sidebar": {"mode": "agents", "open": {"work": false}},
-            "pins": [{"recipe": {"argv": ["htop"], "cwd": "/x"}, "address": "t3"}],
+            "sidebar": {"open": {"work": false}},
             "awake": "on",
         }));
         let mut ws = Workspace::load(&path);
@@ -1947,22 +1690,19 @@ mod tests {
         assert_eq!(ws.selected, None);
         assert_eq!(ws.sidebar, sidebar);
         assert_eq!(ws.awake, awake);
-        assert_eq!(ws.pins.len(), 1);
-        assert_eq!(ws.pins[0].recipe.argv, ["htop"]);
-        assert_eq!(ws.pins[0].address, None);
-        assert!(!ws.pin_running(0));
+        assert_eq!(ws.sidebar.open.get("work"), Some(&false));
     }
 
-    /// A hand-edited or corrupt v2 file: a pane in two tabs, a ratio out of range, a focus on no
+    /// A hand-edited or corrupt file: a pane in two tabs, a ratio out of range, a focus on no
     /// pane, a selection past the end.
     #[test]
-    fn v2_file_is_sanitized() {
+    fn a_hand_edited_file_is_sanitized() {
         let mut bad = split(Dir::Row, "t1", "t2");
         if let Layout::Split { ratio, .. } = &mut bad {
             *ratio = 7.;
         }
         let (_dir, path) = write(serde_json::json!({
-            "version": 2,
+            "version": 3,
             "tabs": [
                 {"layout": bad, "focused": "zz"},
                 {"layout": split(Dir::Column, "t2", "t3"), "focused": "t2"},
@@ -1990,25 +1730,6 @@ mod tests {
         ws.focus("t1");
         assert_eq!(ws.open_diff("t1"), Some(true));
         ws
-    }
-
-    #[test]
-    fn a_pin_with_its_diff_goes_when_its_terminal_ends() {
-        let mut ws = Workspace::default();
-        ws.apply(&CoreEvent::Snapshot(vec![info("a", "live"), htop("h")]));
-        ws.focus("h");
-        assert!(ws.pin_focused());
-        assert!(ws.select_pin(0));
-        assert_eq!(ws.open_diff("h"), Some(true));
-        assert_eq!(ws.focused_leaf(), Some("diff:h"));
-        ws.apply(&CoreEvent::Removed {
-            terminal: "h".into(),
-        });
-        assert!(ws.tab_of("diff:h").is_none(), "the diff pane went with it");
-        assert_eq!(ws.tabs.len(), 1);
-        assert_eq!(listed(&ws), ["a"], "no orphan tab listed");
-        assert_eq!(sel(&ws), Some("a"), "back to the listed tab");
-        assert_eq!(ws.pins.len(), 1, "the pin itself stays");
     }
 
     #[test]

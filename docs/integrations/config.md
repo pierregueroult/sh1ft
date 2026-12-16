@@ -98,9 +98,13 @@ applies nothing; the other files still apply.
 `new_tab`, `close_pane`, `close_tab`, `split_right`, `split_down`, `focus_left|down|up|right`,
 `resize_left|down|up|right`, `zoom`, `next_tab`, `prev_tab`, `copy_mode`, `search`, `palette`,
 `copy`, `paste`, `reload_config`, `open_config`, `open_keymap`, `settings`, `quit`,
-`next_waiting`, `toggle_sidebar_view`, `toggle_pin`, `keep_awake`, `show_diff`;
+`next_waiting`, `keep_awake`, `show_diff`;
 `["goto_tab", N]` (1 to 10)
 and `["send_text", "..."]` (JSON escapes).
+
+Pins and the sidebar's Terminals/Agents switch are gone. `ui.json`, where the window keeps its
+tabs, is at version 3; a version 2 file still loads: a pin whose terminal was running is an
+ordinary task, its tab where it was, and the pins and the view switch are dropped.
 
 ## Themes
 
@@ -135,8 +139,6 @@ the default theme's for that appearance; a theme not found is the default with a
 | `cmd-c` / `cmd-v` | copy / paste |
 | `cmd-,` / `cmd-shift-,` / `cmd-q` | settings / reload config / quit |
 | `cmd-shift-a` | go to the next agent waiting for you |
-| `cmd-shift-e` | switch the sidebar between terminals and agents |
-| `cmd-shift-b` | pin the focused terminal, or unpin the selected pin |
 
 `keep_awake` has no default key: the sidebar's cup and the palette cycle it. `show_diff` has
 none either: the palette ("Show diff"), `sh1ft diff` in a pane and the "diff" control on a
@@ -159,8 +161,7 @@ The cmd keys above stay bound. After the prefix:
 | `z` | zoom | `n` / `p` | next / previous tab |
 | `[` | copy mode | `/` | search |
 | `:` | palette | `r` | reload config |
-| `a` | next agent waiting | `s` | switch sidebar view |
-| `b` | pin or unpin | | |
+| `a` | next agent waiting | | |
 | `1` .. `0` | go to tab 1 .. 10 | `&` `é` `"` `'` `(` `§` `è` `!` `ç` `à` | the same on AZERTY |
 
 The prefix twice sends it to the program; `escape` cancels. The pane shows a chip with the prefix
@@ -196,7 +197,7 @@ running), enter kills its terminals and closes its diff panes. One question at a
 asked while another question waits does nothing, everything stays open, ask it again once the
 first is answered (the dialog takes the keys and the clicks, so this matters only to closes
 that do not come from them). Without unsent comments every close is immediate. Quitting folds
-the count into its own question. When a pinned terminal ends, its diff pane closes with it.
+the count into its own question.
 
 ## Copy mode
 

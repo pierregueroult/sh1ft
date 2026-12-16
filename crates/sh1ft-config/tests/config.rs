@@ -460,7 +460,8 @@ fn schemas_describe_the_files() {
         settings.contains("Points to add to each line"),
         "field docs"
     );
-    assert!(all[1].1.contains("toggle_pin"), "actions listed");
+    assert!(all[1].1.contains("keep_awake"), "actions listed");
+    assert!(!all[1].1.contains("toggle_pin"), "no dropped action");
 }
 
 #[test]

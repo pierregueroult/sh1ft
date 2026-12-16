@@ -6,11 +6,9 @@ use gpui::{Context, Hsla, IntoElement, ParentElement, SharedString, Styled, div,
 use crate::awake::Mode;
 use crate::theme::{self, Chrome};
 use crate::window::WorkspaceWindow;
-use crate::workspace::{SidebarMode, SidebarPrefs, Workspace};
+use crate::workspace::{SidebarPrefs, Workspace};
 
 mod agents;
-mod pins;
-mod terminals;
 
 pub(crate) const WIDTH: f32 = 220.;
 
@@ -83,7 +81,6 @@ pub(crate) fn sidebar(input: SidebarInput, cx: &mut Context<WorkspaceWindow>) ->
         notice,
         awake,
     } = input;
-    let mode = workspace.sidebar.mode;
     let list = div()
         .id("list")
         .flex_1()
@@ -92,13 +89,8 @@ pub(crate) fn sidebar(input: SidebarInput, cx: &mut Context<WorkspaceWindow>) ->
         .gap(px(2.))
         .px(px(theme::SIDEBAR_INSET))
         .pb(px(theme::SIDEBAR_INSET))
-        .overflow_y_scroll();
-    let list = match mode {
-        SidebarMode::Terminals => {
-            list.children(terminals::terminals(workspace, open, pulse, &c, cx))
-        }
-        SidebarMode::Agents => list.children(agents::agents(workspace, open, pulse, &c, cx)),
-    };
+        .overflow_y_scroll()
+        .children(agents::agents(workspace, open, pulse, &c, cx));
     let notice = notice.map(|(text, problems)| {
         div()
             .id("notice")
@@ -126,55 +118,9 @@ pub(crate) fn sidebar(input: SidebarInput, cx: &mut Context<WorkspaceWindow>) ->
         .text_size(px(theme::TEXT_BODY))
         // The traffic lights sit in this band; the window drags from it.
         .child(div().flex_none().h(px(theme::TRAFFIC_BAND)))
-        .children(pins::pins(workspace, &c, cx))
-        .child(switch(mode, &c, cx))
         .child(list)
         .children(notice)
         .child(footer(awake, &c, cx))
-}
-
-/// Two segments, as shadcn's tabs: a muted track, the active one raised.
-fn switch(mode: SidebarMode, c: &Chrome, cx: &mut Context<WorkspaceWindow>) -> impl IntoElement {
-    let segment = |id: &'static str, label: &'static str, this: SidebarMode| {
-        let active = mode == this;
-        div()
-            .id(id)
-            .flex_1()
-            .h_full()
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded(px(theme::RADIUS - 2.))
-            .text_size(px(theme::TEXT_XS))
-            .text_color(if active { c.text } else { c.muted })
-            .when(active, |s| s.bg(c.selected))
-            .when(!active, |s| {
-                s.cursor_pointer().hover(|s| s.text_color(c.text)).on_click(
-                    cx.listener(move |w, _, window, cx| w.set_sidebar_mode(this, window, cx)),
-                )
-            })
-            .child(label)
-    };
-    div()
-        .flex_none()
-        .px(px(theme::SIDEBAR_INSET))
-        .pb(px(8.))
-        .child(
-            div()
-                .h(px(28.))
-                .p(px(2.))
-                .flex()
-                .flex_row()
-                .gap(px(2.))
-                .rounded(px(theme::RADIUS))
-                .bg(c.hover)
-                .child(segment(
-                    "mode-terminals",
-                    "Terminals",
-                    SidebarMode::Terminals,
-                ))
-                .child(segment("mode-agents", "Agents", SidebarMode::Agents)),
-        )
 }
 
 /// A foldable header: label, count, chevron.

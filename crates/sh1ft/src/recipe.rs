@@ -1,11 +1,11 @@
-//! Pinned terminals: recipes kept at the top of the sidebar. A recipe outlives its terminal,
-//! a reboot included: a click runs it again.
+//! Recipes: a program and the folder it runs in, kept beyond the terminal running it so it
+//! can run again.
 
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-/// What a pin runs: a program and its folder. No program: a login shell in the folder.
+/// A program and its folder. No program: a login shell in the folder.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Recipe {
     #[serde(default)]
@@ -26,17 +26,6 @@ pub fn launch_argv(shell: &str, recipe: &Recipe) -> Vec<String> {
 /// `arg` in single quotes for a POSIX shell: a quote inside closes, escapes and reopens.
 fn quote(arg: &str) -> String {
     format!("'{}'", arg.replace('\'', r"'\''"))
-}
-
-/// What a tile is named after: the program, else the folder.
-pub fn label(recipe: &Recipe) -> String {
-    let name = |path: &std::path::Path| path.file_name().map(|n| n.to_string_lossy().into_owned());
-    recipe
-        .argv
-        .first()
-        .and_then(|program| name(std::path::Path::new(program)))
-        .or_else(|| name(&recipe.cwd))
-        .unwrap_or_else(|| "/".to_owned())
 }
 
 #[cfg(test)]
@@ -72,11 +61,5 @@ mod tests {
             launch_argv("/bin/zsh", &recipe(&["echo", "it's"], "/x"))[3],
             r"'echo' 'it'\''s'"
         );
-    }
-
-    #[test]
-    fn a_tile_is_named_after_its_program_else_its_folder() {
-        assert_eq!(label(&recipe(&["/opt/homebrew/bin/htop"], "/x")), "htop");
-        assert_eq!(label(&recipe(&[], "/x/proj")), "proj");
     }
 }
