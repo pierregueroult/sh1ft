@@ -165,8 +165,34 @@ fn agent_row(
                     pulse.filter(|_| state == Some("working")),
                 )))
                 .child(text(label))
+                .when(state == Some("done"), |row| {
+                    row.child(diff_control(&pane.address, n, c, cx))
+                })
                 .child(icon(provider, ICON, provider_color)),
         )
+}
+
+/// The "diff" label on a finished agent's row: opens its diff pane.
+fn diff_control(
+    address: &str,
+    n: usize,
+    c: &Chrome,
+    cx: &mut Context<WorkspaceWindow>,
+) -> impl IntoElement {
+    let address = address.to_owned();
+    div()
+        .id(("agent-diff", n))
+        .flex_none()
+        .px(px(5.))
+        .rounded(px(4.))
+        .text_color(c.accent)
+        .hover(|d| d.bg(c.hover))
+        .cursor_pointer()
+        .child("diff")
+        .on_click(cx.listener(move |w, _, window, cx| {
+            cx.stop_propagation();
+            w.show_diff_of(&address, window, cx);
+        }))
 }
 
 /// Claude's own orange.

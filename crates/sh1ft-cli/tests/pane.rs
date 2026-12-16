@@ -16,6 +16,7 @@ use sh1ft::api::server::serve;
 use sh1ft::api::shell_env::ShellEnv;
 use sh1ft::api::tokens::{ApiTokens, FILE, Tokens};
 use sh1ft::core::ensure_core;
+use sh1ft::diff::review::{Comment, format_comments};
 use sh1ft::window::{CoreLaunch, NewTab, WindowSettings, WorkspaceWindow};
 use sh1ft::workspace::Workspace;
 use support::{Isolated, hc_bin};
@@ -156,7 +157,7 @@ fn sh1ft_answers_in_a_pane(cx: &mut TestAppContext) {
     };
     let (window, cx) = cx.add_window_view(|window, cx| {
         let mut w = WorkspaceWindow::new(client, Workspace::default(), settings, window, cx);
-        w.listen_api(requests, cx);
+        w.listen_api(requests, window, cx);
         w
     });
     cx.update(|_, cx| {
@@ -220,4 +221,84 @@ fn sh1ft_answers_in_a_pane(cx: &mut TestAppContext) {
         "clear; sh1ft diff --print --json | grep -q '\"path\":\"rooms.txt\"' && echo json-ok",
         "json-ok",
     );
+
+    // The review loop: `sh1ft diff` opens the diff pane beside this one, two comments go to the
+    // program in this pane (here `cat`, writing them to a file) exactly as formatted.
+    type_and_wait(
+        &iso,
+        cx,
+        &window,
+        &address,
+        "clear; sh1ft diff; echo shown=$?",
+        "shown=0",
+    );
+    wait_until(cx, &window, "the diff pane, read", |w, cx| {
+        w.diff_view(&address).is_some_and(|v| {
+            let v = v.read(cx);
+            !v.loading() && v.state().current_line().is_some()
+        })
+    });
+    type_and_wait(
+        &iso,
+        cx,
+        &window,
+        &address,
+        "clear; sh1ft diff; echo again=$?",
+        "again=0",
+    );
+    let text = window.read_with(cx, |w, cx| screen(w, cx, &address));
+    assert!(
+        text.contains("diff already open beside this pane"),
+        "{text}"
+    );
+    assert!(
+        iso.hc(&["send", &address, "exec cat > received.txt"])
+            .status
+            .success()
+    );
+    wait_until(cx, &window, "cat in the foreground", |w, _| {
+        w.workspace()
+            .pane(&address)
+            .is_some_and(|p| p.program.as_deref() == Some("cat"))
+    });
+    type_comment(cx, "keep 11");
+    cx.dispatch_action(sh1ft::diff::NextLine);
+    type_comment(cx, "number the new room");
+    let expected = format_comments(&[
+        Comment {
+            path: "rooms.txt".into(),
+            line_no: Some(1),
+            quoted: "  Chambre 11".into(),
+            text: "keep 11".into(),
+        },
+        Comment {
+            path: "rooms.txt".into(),
+            line_no: Some(2),
+            quoted: "+ Chambre 12".into(),
+            text: "number the new room".into(),
+        },
+    ]) + "\n";
+    cx.dispatch_action(sh1ft::diff::Send);
+    let received = task.join("received.txt");
+    wait_until(cx, &window, "the comments in received.txt", |_, _| {
+        std::fs::read_to_string(&received).is_ok_and(|text| text == expected)
+    });
+    wait_until(cx, &window, "the sent comments leave the pane", |w, cx| {
+        w.diff_view(&address)
+            .is_some_and(|v| v.read(cx).comments().is_empty())
+    });
+}
+
+/// Types `text` into the comment input the diff pane opens, then adds it.
+fn type_comment(cx: &mut VisualTestContext, text: &str) {
+    cx.dispatch_action(sh1ft::diff::Comment);
+    let keys: Vec<String> = text
+        .chars()
+        .map(|c| match c {
+            ' ' => "space".to_owned(),
+            c => c.to_string(),
+        })
+        .collect();
+    cx.simulate_keystrokes(&keys.join(" "));
+    cx.simulate_keystrokes("enter");
 }

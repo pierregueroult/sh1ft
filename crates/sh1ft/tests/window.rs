@@ -1088,3 +1088,156 @@ fn each_pane_gets_its_api_token(cx: &mut TestAppContext) {
     });
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "{}");
 }
+
+/// A repository named like a client's demo, its one file edited since the commit.
+fn edited_repo(iso: &Isolated) -> std::path::PathBuf {
+    let path = iso.dir.path().join("hotel-vaulnaire-demo");
+    std::fs::create_dir(&path).unwrap();
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&path)
+            .args(["-c", "user.name=Hôtel Vaulnaire"])
+            .args(["-c", "user.email=vaulnaire@example.invalid"])
+            .args(["-c", "commit.gpgsign=false"])
+            .args(args)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+    };
+    git(&["init", "-q", "-b", "main"]);
+    std::fs::write(path.join("rooms.txt"), "Chambre 11\n").unwrap();
+    git(&["add", "-A"]);
+    git(&["commit", "-q", "-m", "list the rooms"]);
+    std::fs::write(path.join("rooms.txt"), "Chambre 11\nChambre 12\n").unwrap();
+    path
+}
+
+/// Types `text` into the open comment input, then adds it.
+fn type_comment(cx: &mut VisualTestContext, text: &str) {
+    cx.dispatch_action(sh1ft::diff::Comment);
+    let keys: Vec<String> = text
+        .chars()
+        .map(|c| match c {
+            ' ' => "space".to_owned(),
+            c => c.to_string(),
+        })
+        .collect();
+    cx.simulate_keystrokes(&keys.join(" "));
+    cx.simulate_keystrokes("enter");
+}
+
+/// A program that waits on a question refuses the comments: the refusal shows in the diff
+/// pane's header and the comments stay, nothing typed into the program.
+#[gpui::test]
+fn blocked_send_keeps_comments(cx: &mut TestAppContext) {
+    let (iso, window, cx) = open(cx);
+    let repo = edited_repo(&iso);
+    let address = cat_pane(
+        &iso,
+        cx,
+        &window,
+        "printf '\\033]7501;state=blocked:kind=question\\033\\\\'; ",
+    );
+    wait_until(cx, &window, "the program reports blocked", |w, _| {
+        w.workspace()
+            .pane(&address)
+            .and_then(|p| p.status.as_ref())
+            .is_some_and(|s| s.state == "blocked")
+    });
+    let opened = cx
+        .update(|win, cx| window.update(cx, |w, cx| w.show_diff(&address, repo.clone(), win, cx)));
+    assert_eq!(opened, Some(true));
+    let diff_leaf = sh1ft::diff::diff_leaf(&address);
+    wait_until(cx, &window, "the diff of rooms.txt", |w, cx| {
+        w.diff_view(&address).is_some_and(|v| {
+            let v = v.read(cx);
+            !v.loading() && v.state().current_line().is_some()
+        })
+    });
+    assert_eq!(
+        window.read_with(cx, |w, _| leaves(w)),
+        vec![address.clone(), diff_leaf.clone()]
+    );
+    assert_eq!(
+        window.read_with(cx, |w, _| w.workspace().focused_leaf().map(str::to_owned)),
+        Some(diff_leaf)
+    );
+    // A second show focuses the one open.
+    let again = cx
+        .update(|win, cx| window.update(cx, |w, cx| w.show_diff(&address, repo.clone(), win, cx)));
+    assert_eq!(again, Some(false));
+
+    type_comment(cx, "keep 11");
+    cx.dispatch_action(sh1ft::diff::NextLine);
+    type_comment(cx, "number the new room");
+    let comments = |w: &WorkspaceWindow, cx: &gpui::App| {
+        w.diff_view(&address)
+            .map(|v| v.read(cx).comments().to_vec())
+            .unwrap_or_default()
+    };
+    let added = window.read_with(cx, |w, cx| comments(w, cx));
+    assert_eq!(added.len(), 2, "{added:?}");
+    assert_eq!(added[1].quoted, "+ Chambre 12");
+    assert_eq!(added[1].line_no, Some(2));
+
+    // A read error stays from an earlier refresh: the refusal still shows, first.
+    std::fs::rename(repo.join(".git"), repo.join("git-away")).unwrap();
+    cx.dispatch_action(sh1ft::diff::Refresh);
+    let notices = |w: &WorkspaceWindow, cx: &gpui::App| {
+        w.diff_view(&address)
+            .map(|v| v.read(cx).notices())
+            .unwrap_or_default()
+    };
+    wait_until(cx, &window, "the read error in the header", |w, cx| {
+        w.diff_view(&address).is_some_and(|v| !v.read(cx).loading()) && !notices(w, cx).is_empty()
+    });
+    assert_eq!(window.read_with(cx, |w, cx| comments(w, cx)), added);
+
+    cx.dispatch_action(sh1ft::diff::Send);
+    wait_until(cx, &window, "the refusal in the header", |w, cx| {
+        notices(w, cx)
+            .first()
+            .is_some_and(|n| n.contains("blocked"))
+    });
+    assert_eq!(window.read_with(cx, |w, cx| notices(w, cx)).len(), 2);
+    assert_eq!(window.read_with(cx, |w, cx| comments(w, cx)), added);
+    let text = window.read_with(cx, |w, cx| screen(w, cx, &address));
+    assert!(!text.contains("Review comments"), "{text}");
+
+    // Escape with unsent comments asks first; escape again keeps the pane and its comments.
+    let leaf = sh1ft::diff::diff_leaf(&address);
+    cx.dispatch_action(sh1ft::diff::Close);
+    assert!(window.read_with(cx, |w, _| w.close_diff_pending()));
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert!(!window.read_with(cx, |w, _| w.close_diff_pending()));
+    assert!(window.read_with(cx, |w, _| leaves(w).contains(&leaf)));
+    assert_eq!(window.read_with(cx, |w, cx| comments(w, cx)), added);
+    // Enter discards them with the pane.
+    cx.dispatch_action(sh1ft::diff::Close);
+    assert!(window.read_with(cx, |w, _| w.close_diff_pending()));
+    cx.simulate_keystrokes("enter");
+    wait_until(cx, &window, "the diff pane closed", |w, _| {
+        leaves(w) == [address.clone()] && w.diff_view(&address).is_none()
+    });
+}
+
+/// A diff pane without comments closes at once.
+#[gpui::test]
+fn closing_a_diff_without_comments_asks_nothing(cx: &mut TestAppContext) {
+    let (iso, window, cx) = open(cx);
+    let repo = edited_repo(&iso);
+    let address = cat_pane(&iso, cx, &window, "");
+    let opened = cx
+        .update(|win, cx| window.update(cx, |w, cx| w.show_diff(&address, repo.clone(), win, cx)));
+    assert_eq!(opened, Some(true));
+    cx.run_until_parked();
+    cx.dispatch_action(sh1ft::diff::Close);
+    assert!(!window.read_with(cx, |w, _| w.close_diff_pending()));
+    wait_until(cx, &window, "the diff pane closed", |w, _| {
+        leaves(w) == [address.clone()]
+    });
+}

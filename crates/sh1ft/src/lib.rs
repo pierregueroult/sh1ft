@@ -6,6 +6,7 @@ pub mod appearance;
 pub mod assets;
 pub mod awake;
 pub mod core;
+pub mod diff;
 pub mod fuzzy;
 pub mod hints;
 pub mod keymap;

@@ -77,7 +77,7 @@ impl Stream {
 
     fn send(&self, kind: u8, payload: &[u8]) {
         // A write on a lost connection shows up as the end of `output`.
-        let _ = self.client.send(self.channel, kind, payload);
+        let _ = self.client.write_frame(self.channel, kind, payload);
     }
 }
 

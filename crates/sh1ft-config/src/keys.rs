@@ -33,6 +33,7 @@ pub const ACTIONS: &[&str] = &[
     "toggle_sidebar_view",
     "toggle_pin",
     "keep_awake",
+    "show_diff",
 ];
 
 /// GPUI's names for the keys that are not one character.

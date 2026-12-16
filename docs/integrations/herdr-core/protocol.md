@@ -69,6 +69,9 @@ active again. Loss of a terminal ends its stream even when it is kept; reattach 
 Keys go as DATA on the stream channel, already encoded by the client (libghostty-vt's key
 encoder follows the program's keyboard modes). `terminal.keys` and `terminal.send` exist for
 agents and scripts: they wait for quiet before typing, so they are not for interactive input.
+sh1ft uses `terminal.send` for the diff pane's review comments (`Client::send`), never with
+`force`: a `blocked` program, which may be showing a permission dialog, refuses it with an error
+of kind `blocked`.
 
 ## Events channel
 

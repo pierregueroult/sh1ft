@@ -98,7 +98,8 @@ applies nothing; the other files still apply.
 `new_tab`, `close_pane`, `close_tab`, `split_right`, `split_down`, `focus_left|down|up|right`,
 `resize_left|down|up|right`, `zoom`, `next_tab`, `prev_tab`, `copy_mode`, `search`, `palette`,
 `copy`, `paste`, `reload_config`, `open_config`, `open_keymap`, `settings`, `quit`,
-`next_waiting`, `toggle_sidebar_view`, `toggle_pin`, `keep_awake`; `["goto_tab", N]` (1 to 10)
+`next_waiting`, `toggle_sidebar_view`, `toggle_pin`, `keep_awake`, `show_diff`;
+`["goto_tab", N]` (1 to 10)
 and `["send_text", "..."]` (JSON escapes).
 
 ## Themes
@@ -137,7 +138,9 @@ the default theme's for that appearance; a theme not found is the default with a
 | `cmd-shift-e` | switch the sidebar between terminals and agents |
 | `cmd-shift-b` | pin the focused terminal, or unpin the selected pin |
 
-`keep_awake` has no default key: the sidebar's cup and the palette cycle it.
+`keep_awake` has no default key: the sidebar's cup and the palette cycle it. `show_diff` has
+none either: the palette ("Show diff"), `sh1ft diff` in a pane and the "diff" control on a
+finished agent's row open the diff pane beside the terminal.
 
 These default keys sit where Ghostty's do on a US keyboard, and move with the key on another
 layout: on a French Mac `cmd-1` is `⌘&`, `cmd-shift-]` is `⌘⇧$` and `cmd-shift-,` is `⌘⇧;`
@@ -162,6 +165,29 @@ The cmd keys above stay bound. After the prefix:
 
 The prefix twice sends it to the program; `escape` cancels. The pane shows a chip with the prefix
 while it waits.
+
+## Diff pane
+
+Fixed keys, the same in both modes, live only while a diff pane has the focus. After the prefix
+a key goes to the prefix, not to the diff pane.
+
+| Key | Action | Key | Action |
+| --- | --- | --- | --- |
+| `j` / `k` | next / previous file | `n` / `p` | next / previous hunk |
+| `down` / `up` | next / previous line | `c` | comment the line under the cursor |
+| `r` | send the comments to the agent | `m` | open the merge request |
+| `g` | read the diff again | `escape` | close the diff pane |
+
+`r` pastes the comments into the terminal with `terminal.send`, never forced: an agent that is
+`blocked` refuses them, the refusal shows in the pane's header and the comments stay. To an
+agent that is `working` the pane asks first. A terminal gone leaves the pane open with
+"terminal closed"; `r` and `m` then do nothing. The diff is read again when the agent's status
+moves to `done`. Diff panes are never saved in `ui.json`.
+
+The header counts the comments waiting to be sent. A comment whose line a refresh no longer
+shows is still sent and listed under "Earlier comments" at the end. Closing a diff pane that
+holds unsent comments (`escape` or close pane) asks "Discard N unsent comments?" first. When a
+pinned terminal ends, its diff pane closes with it.
 
 ## Copy mode
 

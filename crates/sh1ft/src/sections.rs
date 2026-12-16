@@ -259,7 +259,7 @@ pub(crate) fn folder_groups(ws: &Workspace) -> Vec<FolderGroup> {
         if ws.is_pin_tab(tab) {
             continue;
         }
-        let project = ws.pane(&tab.focused).and_then(|p| p.project.as_ref());
+        let project = ws.tab_pane(tab).and_then(|p| p.project.as_ref());
         let repo = project.map(|p| p.repo.clone());
         let checkout = project.map(|p| p.checkout.clone());
         let branch = project.and_then(|p| p.branch.clone());

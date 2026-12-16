@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use sh1ft_hc::{CoreEvent, Status, TerminalInfo};
 
+use crate::diff::{diff_leaf, diff_target};
 use crate::layout::{Dir, Direction, Layout, Rect, RemoveResult};
 use crate::pins::Recipe;
 use crate::{sections, sidebar};
@@ -375,19 +376,27 @@ impl Workspace {
     pub fn saved(&self) -> Saved {
         Saved {
             version: VERSION,
-            tabs: self
-                .tabs
-                .iter()
-                .map(|t| SavedTab {
-                    layout: t.layout.clone(),
-                    focused: t.focused.clone(),
-                })
-                .collect(),
-            selected: self.selected_index(),
+            tabs: self.tabs.iter().filter_map(saved_tab).collect(),
+            selected: self.saved_selection(),
             sidebar: self.sidebar.clone(),
             pins: self.pins.clone(),
             awake: self.awake,
         }
+    }
+
+    /// The selected tab's index among the saved ones: tabs holding only diff panes are not
+    /// saved.
+    fn saved_selection(&self) -> Option<usize> {
+        let id = self.selected?;
+        let kept: Vec<u64> = self
+            .tabs
+            .iter()
+            .filter(|t| saved_tab(t).is_some())
+            .map(|t| t.id)
+            .collect();
+        kept.iter()
+            .position(|k| *k == id)
+            .or_else(|| (!kept.is_empty()).then_some(0))
     }
 
     /// Writes a temporary file beside `path`, then renames it over.
@@ -546,6 +555,44 @@ impl Workspace {
 
     pub fn focused_address(&self) -> Option<&str> {
         self.focused_pane().map(|p| p.address.as_str())
+    }
+
+    /// The selected tab's focused leaf: a terminal's address, or a diff pane's leaf.
+    pub fn focused_leaf(&self) -> Option<&str> {
+        self.selected_tab().map(|t| t.focused.as_str())
+    }
+
+    /// The pane a tab stands for in lists: its focused terminal, else the terminal of its
+    /// focused diff pane, else its first terminal.
+    pub fn tab_pane(&self, tab: &Tab) -> Option<&Pane> {
+        self.pane(&tab.focused)
+            .or_else(|| diff_target(&tab.focused).and_then(|t| self.pane(t)))
+            .or_else(|| tab.layout.leaves().into_iter().find_map(|a| self.pane(a)))
+    }
+
+    /// Opens the diff pane of `terminal` right of it and focuses it: `Some(true)`. One open
+    /// already is focused: `Some(false)`. `None` when no tab holds `terminal`.
+    pub fn open_diff(&mut self, terminal: &str) -> Option<bool> {
+        let leaf = diff_leaf(terminal);
+        if self.tab_of(&leaf).is_some() {
+            self.focus(&leaf);
+            return Some(false);
+        }
+        // Only a running terminal gets a diff pane.
+        self.pane(terminal)?;
+        let tab = self.tabs.iter_mut().find(|t| t.layout.contains(terminal))?;
+        tab.layout.split(terminal, Dir::Row, &leaf);
+        tab.focused = leaf;
+        tab.zoomed = false;
+        self.selected = Some(tab.id);
+        Some(true)
+    }
+
+    /// Closes a leaf that is no terminal (a diff pane): its sibling takes its place.
+    pub fn close_leaf(&mut self, leaf: &str) {
+        if self.pane(leaf).is_none() {
+            self.remove_leaf(leaf);
+        }
     }
 
     /// The most urgent status among a tab's panes.
@@ -904,6 +951,30 @@ impl Workspace {
     fn remove_pane(&mut self, address: &str) {
         self.panes.retain(|p| p.address != address);
         self.pending.retain(|p| p.new != address);
+        // A pin's tab left with diff panes only closes them with its terminal: it then goes as
+        // an emptied pin tab does, never listed.
+        let pinned = self
+            .pins
+            .iter()
+            .any(|p| p.address.as_deref() == Some(address));
+        if pinned && let Some(tab) = self.tabs.iter().find(|t| t.layout.contains(address)) {
+            let leaves = tab.layout.leaves();
+            let others: Vec<String> = leaves
+                .into_iter()
+                .filter(|leaf| *leaf != address)
+                .map(str::to_owned)
+                .collect();
+            if others.iter().all(|leaf| diff_target(leaf).is_some()) {
+                for leaf in others {
+                    self.remove_leaf(&leaf);
+                }
+            }
+        }
+        self.remove_leaf(address);
+    }
+
+    /// Takes a leaf out of its tab's layout, as [`Workspace::remove_pane`] says.
+    fn remove_leaf(&mut self, address: &str) {
         let Some(i) = self.tabs.iter().position(|t| t.layout.contains(address)) else {
             return;
         };
@@ -934,6 +1005,23 @@ impl Workspace {
             RemoveResult::Absent => {}
         }
     }
+}
+
+/// A tab as `ui.json` keeps it: without its diff panes, never restored; `None` when nothing
+/// else is left.
+fn saved_tab(tab: &Tab) -> Option<SavedTab> {
+    let mut layout = tab.layout.clone();
+    for leaf in tab.layout.leaves() {
+        if diff_target(leaf).is_some() && layout.remove(leaf) == RemoveResult::Empty {
+            return None;
+        }
+    }
+    let focused = match diff_target(&tab.focused) {
+        Some(terminal) if layout.contains(terminal) => terminal.to_owned(),
+        Some(_) => layout.leaves().first()?.to_string(),
+        None => tab.focused.clone(),
+    };
+    Some(SavedTab { layout, focused })
 }
 
 /// Lost and Restarted may both fall in a `missed` window: the snapshot's pid tells what happened.
@@ -1893,5 +1981,103 @@ mod tests {
         assert_eq!(ws.tabs[1].layout, Layout::Leaf("t3".into()));
         assert_eq!(ws.tabs[1].focused, "t3");
         assert_eq!(sel(&ws), Some("t1"));
+    }
+
+    /// A workspace with `t1` and `t2` in tabs of their own, the diff of `t1` open beside it.
+    fn with_diff() -> Workspace {
+        let mut ws = Workspace::default();
+        ws.apply(&live(&["t1", "t2"]));
+        ws.focus("t1");
+        assert_eq!(ws.open_diff("t1"), Some(true));
+        ws
+    }
+
+    #[test]
+    fn a_pin_with_its_diff_goes_when_its_terminal_ends() {
+        let mut ws = Workspace::default();
+        ws.apply(&CoreEvent::Snapshot(vec![info("a", "live"), htop("h")]));
+        ws.focus("h");
+        assert!(ws.pin_focused());
+        assert!(ws.select_pin(0));
+        assert_eq!(ws.open_diff("h"), Some(true));
+        assert_eq!(ws.focused_leaf(), Some("diff:h"));
+        ws.apply(&CoreEvent::Removed {
+            terminal: "h".into(),
+        });
+        assert!(ws.tab_of("diff:h").is_none(), "the diff pane went with it");
+        assert_eq!(ws.tabs.len(), 1);
+        assert_eq!(listed(&ws), ["a"], "no orphan tab listed");
+        assert_eq!(sel(&ws), Some("a"), "back to the listed tab");
+        assert_eq!(ws.pins.len(), 1, "the pin itself stays");
+    }
+
+    #[test]
+    fn second_show_focuses_existing() {
+        let mut ws = with_diff();
+        assert_eq!(ws.tabs[0].layout, split(Dir::Row, "t1", "diff:t1"));
+        assert_eq!(ws.focused_leaf(), Some("diff:t1"));
+        ws.focus("t2");
+        assert_eq!(
+            ws.open_diff("t1"),
+            Some(false),
+            "a second open finds the first"
+        );
+        assert_eq!(ws.tabs[0].layout, split(Dir::Row, "t1", "diff:t1"));
+        assert_eq!(ws.focused_leaf(), Some("diff:t1"));
+        assert_eq!(ws.open_diff("t9"), None, "no pane, no diff");
+    }
+
+    #[test]
+    fn diff_leaf_not_saved() {
+        let ws = with_diff();
+        let mut plain = Workspace::default();
+        plain.apply(&live(&["t1", "t2"]));
+        plain.focus("t1");
+        assert_eq!(ws.saved(), plain.saved(), "the diff pane leaves no trace");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ui.json");
+        ws.save(&path).unwrap();
+        let back = Workspace::load(&path);
+        assert_eq!(order(&back), ["t1", "t2"]);
+        assert_eq!(back.tabs[0].focused, "t1");
+        // Its terminal gone, a diff pane alone in its tab: the tab is not saved either.
+        let mut ws = with_diff();
+        ws.apply(&CoreEvent::Removed {
+            terminal: "t1".into(),
+        });
+        assert_eq!(order(&ws), ["diff:t1", "t2"]);
+        let saved = serde_json::to_value(ws.saved()).unwrap();
+        assert_eq!(saved["tabs"].as_array().unwrap().len(), 1, "{saved}");
+        assert_eq!(saved["selected"], 0, "{saved}");
+    }
+
+    #[test]
+    fn diff_leaf_skipped_by_pane_lookup() {
+        let mut ws = with_diff();
+        assert_eq!(ws.focused_pane(), None, "a diff pane is no terminal");
+        assert_eq!(ws.focused_address(), None);
+        let tab = ws.selected_tab().unwrap();
+        assert_eq!(ws.tab_pane(tab).map(|p| p.address.as_str()), Some("t1"));
+        // A new snapshot keeps the diff pane and makes no terminal of it.
+        ws.apply(&live(&["t1", "t2"]));
+        assert_eq!(order(&ws), ["t1", "diff:t1", "t2"]);
+        assert!(ws.pane("diff:t1").is_none());
+        assert_eq!(ws.panes.len(), 2);
+        report(&mut ws, "t1", "done");
+        let agents: Vec<&str> = sections::agent_sections(&ws)
+            .into_iter()
+            .flat_map(|(_, panes)| panes)
+            .map(|p| p.address.as_str())
+            .collect();
+        assert_eq!(agents, ["t1"]);
+        // Its terminal gone, the diff pane stays and still names it; closing it drops the tab.
+        ws.apply(&CoreEvent::Removed {
+            terminal: "t1".into(),
+        });
+        assert_eq!(ws.focused_leaf(), Some("diff:t1"));
+        assert_eq!(ws.tab_pane(ws.selected_tab().unwrap()), None);
+        ws.close_leaf("diff:t1");
+        assert_eq!(order(&ws), ["t2"]);
+        assert_eq!(sel(&ws), Some("t2"));
     }
 }

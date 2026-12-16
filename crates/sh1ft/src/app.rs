@@ -120,7 +120,7 @@ impl Root {
                         State::Ready(cx.new(|cx| {
                             let mut w =
                                 WorkspaceWindow::new(client, workspace, settings, window, cx);
-                            w.listen_api(requests, cx);
+                            w.listen_api(requests, window, cx);
                             w
                         }))
                     }

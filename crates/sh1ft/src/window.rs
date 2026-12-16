@@ -8,10 +8,12 @@ use futures::StreamExt;
 use futures::channel::mpsc;
 use futures::future::{self, Either};
 use gpui::{
-    App, Bounds, Context, Div, Entity, FocusHandle, Focusable, KeyDownEvent, MouseButton,
+    AnyView, App, Bounds, Context, Div, Entity, FocusHandle, Focusable, KeyDownEvent, MouseButton,
     MouseMoveEvent, Pixels, Point, Render, Size, Subscription, Window, actions, div, point,
     prelude::*, px, size,
 };
+use sh1ft_api::{ApiError, DiffShowResult, ErrorCode};
+use sh1ft_hc::HcError;
 use sh1ft_hc::{AttachRequest, Client, RunRequest, Stream, StreamEvent, SubscribeFilter};
 use sh1ft_term::{TermInput, TermIo, TerminalEvent, TerminalView, ViewOptions};
 
@@ -23,6 +25,8 @@ use crate::appearance::ConfigState;
 use crate::core::{
     CorePaths, STOP_TIMEOUT, ensure_core, mark_clean_quit, run_dir, stop_everything,
 };
+use crate::diff::view::DiffView;
+use crate::diff::{self, diff_leaf, diff_target};
 use crate::keymap::{Command, KeymapView, Prefix, PrefixOutcome};
 use crate::layout::{Dir, Direction, Rect};
 use crate::palette::{self, Entry, Palette as PaletteState, Shown};
@@ -80,6 +84,7 @@ actions!(
         ToggleSidebarView,
         TogglePin,
         KeepAwake,
+        ShowDiff,
     ]
 );
 
@@ -172,6 +177,13 @@ pub struct WorkspaceWindow {
     quit_confirm: Option<usize>,
     /// The terminals and the core are being stopped: the app quits next.
     quitting: bool,
+    /// The diff panes, by the terminal each follows.
+    diffs: HashMap<String, Entity<DiffView>>,
+    /// Comments held for the user's answer while their agent works: its terminal.
+    send_confirm: Option<String>,
+    /// A diff pane's close held for the user's answer, its unsent comments at stake: its
+    /// terminal and the question.
+    close_confirm: Option<(String, String)>,
 }
 
 /// How long the prefix waits before it shows its keys: a quick hand never sees them.
@@ -277,14 +289,15 @@ impl WorkspaceWindow {
             cx.notify();
         })
         .detach();
-        // GPUI runs a bound key's action before any key listener: while the palette is open,
-        // this stops every key before the keymap. The window's capture listener, the first on
+        // GPUI runs a bound key's action before any key listener: while the palette or a
+        // question is open, or the prefix waits on a diff pane (whose keys are bound), this
+        // stops every key before the keymap. The window's capture listener, the first on
         // the path, still gets the key and hands it to the palette.
         let this = cx.entity().downgrade();
         let handle = window.window_handle();
         cx.intercept_keystrokes(move |_, window, cx| {
             let open = window.window_handle() == handle
-                && this.upgrade().is_some_and(|w| w.read(cx).palette_open());
+                && this.upgrade().is_some_and(|w| w.read(cx).holds_keys());
             if open {
                 cx.stop_propagation();
             }
@@ -342,6 +355,9 @@ impl WorkspaceWindow {
             palette: None,
             quit_confirm: None,
             quitting: false,
+            diffs: HashMap::new(),
+            send_confirm: None,
+            close_confirm: None,
             prefix: cx
                 .try_global::<ConfigState>()
                 .and_then(|state| Prefix::for_config(&state.config)),
@@ -598,16 +614,292 @@ impl WorkspaceWindow {
         self.quit_confirm.is_some()
     }
 
+    /// Keys skip the keymap and go to the window's own listener: a question or the palette is
+    /// open, or the prefix waits while a diff pane (whose keys are bound) has the focus.
+    pub fn holds_keys(&self) -> bool {
+        self.palette.is_some()
+            || self.confirm.is_some()
+            || self.quit_confirm.is_some()
+            || self.send_confirm.is_some()
+            || self.close_confirm.is_some()
+            || (self.prefix_pending() && self.focused_diff().is_some())
+    }
+
+    /// A diff pane's close waits for the user's answer.
+    pub fn close_diff_pending(&self) -> bool {
+        self.close_confirm.is_some()
+    }
+
+    /// The diff pane following `terminal`, if one is open.
+    pub fn diff_view(&self, terminal: &str) -> Option<&Entity<DiffView>> {
+        self.diffs.get(terminal)
+    }
+
+    /// The diff pane holding the focus.
+    pub fn focused_diff(&self) -> Option<&Entity<DiffView>> {
+        let terminal = diff_target(self.workspace.focused_leaf()?)?;
+        self.diffs.get(terminal)
+    }
+
+    /// What a layout leaf shows: a terminal's view or a diff pane.
+    pub(crate) fn leaf_view(&self, leaf: &str) -> Option<AnyView> {
+        match diff_target(leaf) {
+            Some(terminal) => self.diffs.get(terminal).map(|v| v.clone().into()),
+            None => self.views.get(leaf).map(|v| v.clone().into()),
+        }
+    }
+
+    /// Opens the diff of the task of `cwd` right of `terminal`'s pane, or focuses the one open:
+    /// true when it opened. `None` when no tab holds `terminal`.
+    pub fn show_diff(
+        &mut self,
+        terminal: &str,
+        cwd: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<bool> {
+        let before = self.saved_state();
+        let opened = self.workspace.open_diff(terminal)?;
+        if !self.diffs.contains_key(terminal) {
+            let status = self.workspace.pane(terminal).and_then(|p| p.status.clone());
+            let view = cx.new(|cx| DiffView::new(terminal, cwd, status, cx));
+            self.diffs.insert(terminal.to_owned(), view);
+        }
+        self.after_change(before, window, cx);
+        Some(opened)
+    }
+
+    /// The diff of the focused terminal, in the folder its shell is in now.
+    fn show_focused_diff(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(pane) = self.workspace.focused_pane() else {
+            return;
+        };
+        let terminal = pane.address.clone();
+        if let Some(cwd) = pane.cwd.clone() {
+            self.show_diff(&terminal, cwd, window, cx);
+        }
+    }
+
+    /// The diff of an agent the sidebar lists.
+    pub(crate) fn show_diff_of(
+        &mut self,
+        terminal: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(cwd) = self.workspace.pane(terminal).and_then(|p| p.cwd.clone()) {
+            self.show_diff(terminal, cwd, window, cx);
+        }
+    }
+
+    /// Closes the diff pane following `terminal`.
+    fn close_diff(&mut self, terminal: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.send_confirm.as_deref() == Some(terminal) {
+            self.send_confirm = None;
+        }
+        if self
+            .close_confirm
+            .as_ref()
+            .is_some_and(|(held, _)| held == terminal)
+        {
+            self.close_confirm = None;
+        }
+        let leaf = diff_leaf(terminal);
+        self.select_with(window, cx, |ws| ws.close_leaf(&leaf));
+    }
+
+    /// Each diff pane learns its terminal's status and whether it still runs; one whose leaf
+    /// left every tab goes.
+    fn sync_diffs(&mut self, cx: &mut Context<Self>) {
+        let ws = &self.workspace;
+        self.diffs
+            .retain(|terminal, _| ws.tab_of(&diff_leaf(terminal)).is_some());
+        // A question about a diff pane that went (its pin's terminal ended) goes with it.
+        let diffs = &self.diffs;
+        if self
+            .send_confirm
+            .as_ref()
+            .is_some_and(|t| !diffs.contains_key(t))
+        {
+            self.send_confirm = None;
+        }
+        if self
+            .close_confirm
+            .as_ref()
+            .is_some_and(|(t, _)| !diffs.contains_key(t))
+        {
+            self.close_confirm = None;
+        }
+        for (terminal, view) in &self.diffs {
+            let pane = self.workspace.pane(terminal);
+            let status = pane.and_then(|p| p.status.clone());
+            let live = pane.is_some();
+            view.update(cx, |view, cx| view.set_terminal(status, live, cx));
+        }
+    }
+
+    /// `c` on a diff pane: the comment input, for the line under its cursor.
+    fn open_comment(&mut self, cx: &mut Context<Self>) {
+        let Some(view) = self.focused_diff() else {
+            return;
+        };
+        let view = view.read(cx);
+        let Some(target) = view.cursor_label() else {
+            return;
+        };
+        self.palette = Some(Shown::Comment(palette::CommentInput {
+            terminal: view.terminal().to_owned(),
+            target,
+            text: String::new(),
+        }));
+        cx.notify();
+    }
+
+    /// `r` on a diff pane: its comments to its agent, after a question while the agent works.
+    fn send_focused(&mut self, cx: &mut Context<Self>) {
+        let Some(view) = self.focused_diff() else {
+            return;
+        };
+        let terminal = view.read(cx).terminal().to_owned();
+        let working = self
+            .workspace
+            .pane(&terminal)
+            .and_then(|p| p.status.as_ref())
+            .is_some_and(|s| s.state == "working");
+        let view = view.read(cx);
+        if working && view.live() && !view.comments().is_empty() {
+            self.palette = None;
+            self.send_confirm = Some(terminal);
+            cx.notify();
+            return;
+        }
+        self.send_comments(&terminal, cx);
+    }
+
+    /// Sends the diff pane's comments with `terminal.send`, never forced: a refusal shows in
+    /// its header and the comments stay.
+    fn send_comments(&mut self, terminal: &str, cx: &mut Context<Self>) {
+        let Some(view) = self.diffs.get(terminal).cloned() else {
+            return;
+        };
+        let Some((text, _)) = view.update(cx, |view, cx| view.begin_send(cx)) else {
+            return;
+        };
+        let client = self.client.clone();
+        let target = terminal.to_owned();
+        let sent = cx.background_spawn(async move { client.send(&target, &text).await });
+        cx.spawn(async move |_, cx| {
+            let result = sent.await.map_err(|e| send_refusal(&e));
+            let _ = view.update(cx, |view, cx| view.send_done(result, cx));
+        })
+        .detach();
+    }
+
+    /// Sends or keeps the held comments, then gives the focus back.
+    fn answer_send(&mut self, accept: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(terminal) = self.send_confirm.take() else {
+            return;
+        };
+        if accept {
+            self.send_comments(&terminal, cx);
+        }
+        self.refocus(window, cx);
+        cx.notify();
+    }
+
+    /// While a send waits, enter sends, escape keeps the comments and other keys do nothing.
+    fn send_confirm_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        cx.stop_propagation();
+        match event.keystroke.key.as_str() {
+            "enter" => self.answer_send(true, window, cx),
+            "escape" => self.answer_send(false, window, cx),
+            _ => {}
+        }
+    }
+
+    /// `m` on a diff pane: the merge request comes with the forge support; nothing while its
+    /// terminal is gone.
+    fn open_mr_focused(&mut self, cx: &mut Context<Self>) {
+        if let Some(view) = self.focused_diff().cloned() {
+            view.update(cx, |view, cx| {
+                if view.live() {
+                    view.set_notice(
+                        Some("Opening a merge request is not available yet".into()),
+                        cx,
+                    );
+                }
+            });
+        }
+    }
+
+    /// `escape` (or close pane) on a diff pane: closes it, after a question when it holds
+    /// unsent comments.
+    fn close_focused_diff(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(terminal) = self
+            .workspace
+            .focused_leaf()
+            .and_then(diff_target)
+            .map(str::to_owned)
+        else {
+            return;
+        };
+        let unsent = self
+            .diffs
+            .get(&terminal)
+            .map_or(0, |v| v.read(cx).comments().len());
+        match diff::discard_question(unsent) {
+            Some(question) => {
+                self.palette = None;
+                self.close_confirm = Some((terminal, question));
+                cx.notify();
+            }
+            None => self.close_diff(&terminal, window, cx),
+        }
+    }
+
+    /// Closes the diff pane and drops its comments, or keeps both; then the focus comes back.
+    fn answer_close(&mut self, accept: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((terminal, _)) = self.close_confirm.take() else {
+            return;
+        };
+        if accept {
+            self.close_diff(&terminal, window, cx);
+        }
+        self.refocus(window, cx);
+        cx.notify();
+    }
+
+    /// While a close waits, enter discards, escape keeps and other keys do nothing.
+    fn close_confirm_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        cx.stop_propagation();
+        match event.keystroke.key.as_str() {
+            "enter" => self.answer_close(true, window, cx),
+            "escape" => self.answer_close(false, window, cx),
+            _ => {}
+        }
+    }
+
     /// Answers the local API's requests that need the window, until the server goes.
     pub fn listen_api(
         &mut self,
         requests: smol::channel::Receiver<UiRequest>,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             while let Ok(request) = requests.recv().await {
                 if this
-                    .update(cx, |w, cx| w.on_ui_request(request, cx))
+                    .update_in(cx, |w, window, cx| w.on_ui_request(request, window, cx))
                     .is_err()
                 {
                     break;
@@ -617,7 +909,7 @@ impl WorkspaceWindow {
         .detach();
     }
 
-    fn on_ui_request(&mut self, request: UiRequest, cx: &mut Context<Self>) {
+    fn on_ui_request(&mut self, request: UiRequest, window: &mut Window, cx: &mut Context<Self>) {
         match request {
             // Asked of the core, not of the panes shown: a terminal that ended is gone from
             // its live list before its event reaches the workspace. While the core reconnects,
@@ -647,8 +939,19 @@ impl WorkspaceWindow {
                 })
                 .detach();
             }
-            UiRequest::DiffShow { reply, .. } => {
-                let _ = reply.send(Err(not_available()));
+            UiRequest::DiffShow {
+                terminal,
+                cwd,
+                reply,
+            } => {
+                let answer = match self.show_diff(&terminal, cwd, window, cx) {
+                    Some(opened) => Ok(DiffShowResult { opened }),
+                    None => Err(ApiError {
+                        code: ErrorCode::Internal,
+                        message: "this terminal has no pane in the window".into(),
+                    }),
+                };
+                let _ = reply.send(answer);
             }
             UiRequest::MrOpen { reply, .. } => {
                 let _ = reply.send(Err(not_available()));
@@ -762,8 +1065,12 @@ impl WorkspaceWindow {
         }
     }
 
-    /// The focus back on the terminal in front, or the window without one.
+    /// The focus back on the pane in front (a terminal or a diff), or the window without one.
     fn refocus(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(view) = self.focused_diff() {
+            view.read(cx).focus_handle(cx).focus(window);
+            return;
+        }
         match self.selected_view() {
             Some(view) => view.read(cx).focus_handle().focus(window),
             None => self.focus.focus(window),
@@ -775,6 +1082,30 @@ impl WorkspaceWindow {
         cx.stop_propagation();
         let key = &event.keystroke;
         let m = key.modifiers;
+        if let Some(Shown::Comment(input)) = self.palette.as_mut() {
+            match key.key.as_str() {
+                "escape" => return self.close_palette(window, cx),
+                "enter" => {
+                    let (terminal, text) = (input.terminal.clone(), input.text.clone());
+                    self.close_palette(window, cx);
+                    if let Some(view) = self.diffs.get(&terminal) {
+                        view.update(cx, |view, cx| view.add_comment(&text, cx));
+                    }
+                    return;
+                }
+                "backspace" => {
+                    input.text.pop();
+                }
+                "space" if !(m.control || m.alt || m.platform) => input.text.push(' '),
+                _ => {
+                    if let Some(text) = palette::typed(key) {
+                        input.text.push_str(&text);
+                    }
+                }
+            }
+            cx.notify();
+            return;
+        }
         let Some(Shown::Commands(p)) = self.palette.as_mut() else {
             if key.key == "escape" || key.key == "enter" {
                 self.close_palette(window, cx);
@@ -799,25 +1130,11 @@ impl WorkspaceWindow {
             "n" if m.control => p.move_by(1),
             "backspace" => p.backspace(),
             "space" if !(m.control || m.alt || m.platform) => p.type_text(" "),
-            _ if !(m.control || m.platform) => {
-                let typed = key
-                    .key_char
-                    .clone()
-                    .filter(|c| !c.chars().any(char::is_control))
-                    .or_else(|| {
-                        (key.key.chars().count() == 1).then(|| {
-                            if m.shift {
-                                key.key.to_uppercase()
-                            } else {
-                                key.key.clone()
-                            }
-                        })
-                    });
-                if let Some(text) = typed {
+            _ => {
+                if let Some(text) = palette::typed(key) {
                     p.type_text(&text);
                 }
             }
-            _ => {}
         }
         cx.notify();
     }
@@ -845,6 +1162,14 @@ impl WorkspaceWindow {
     fn prefix_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if self.quit_confirm.is_some() {
             self.quit_confirm_key(event, window, cx);
+            return;
+        }
+        if self.send_confirm.is_some() {
+            self.send_confirm_key(event, window, cx);
+            return;
+        }
+        if self.close_confirm.is_some() {
+            self.close_confirm_key(event, window, cx);
             return;
         }
         if self.confirm.is_some() {
@@ -1128,9 +1453,10 @@ impl WorkspaceWindow {
         }
         self.update_dims(cx);
         self.workspace.mark_seen();
+        self.sync_diffs(cx);
         // Only a change of pane moves the keyboard focus: a core event leaves it where it is. A
         // removed view held the focus: the window takes it so its keys still work.
-        let focused = self.workspace.focused_address().map(str::to_owned);
+        let focused = self.workspace.focused_leaf().map(str::to_owned);
         if focused != self.last_focused {
             self.refocus(window, cx);
             self.last_focused = focused;
@@ -1382,8 +1708,11 @@ impl WorkspaceWindow {
         if self.leave_pin(window, cx) {
             return;
         }
-        if let Some(address) = self.workspace.focused_address().map(str::to_owned) {
-            self.close_address(&address, cx);
+        if self.focused_diff().is_some() {
+            return self.close_focused_diff(window, cx);
+        }
+        if let Some(leaf) = self.workspace.focused_leaf().map(str::to_owned) {
+            self.close_address(&leaf, window, cx);
         }
     }
 
@@ -1397,7 +1726,7 @@ impl WorkspaceWindow {
             .map(|t| t.layout.leaves().into_iter().map(str::to_owned).collect())
             .unwrap_or_default();
         for address in addresses {
-            self.close_address(&address, cx);
+            self.close_address(&address, window, cx);
         }
     }
 
@@ -1455,8 +1784,18 @@ impl WorkspaceWindow {
         }
     }
 
-    /// Kills a terminal; its tab goes on `finished`.
-    pub(crate) fn close_address(&mut self, address: &str, cx: &mut Context<Self>) {
+    /// Kills a terminal; its tab goes on `finished`. A diff pane's leaf closes the diff pane.
+    pub(crate) fn close_address(
+        &mut self,
+        address: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(terminal) = diff_target(address) {
+            let terminal = terminal.to_owned();
+            self.close_diff(&terminal, window, cx);
+            return;
+        }
         let address = address.to_owned();
         let client = self.client.clone();
         // The tab goes on `finished`, which also removes the terminal.
@@ -1660,6 +1999,13 @@ impl Render for WorkspaceWindow {
                 }
             }))
             .on_action(cx.listener(Self::toggle_pin))
+            .on_action(cx.listener(|w, _: &ShowDiff, window, cx| w.show_focused_diff(window, cx)))
+            .on_action(cx.listener(|w, _: &diff::Comment, _, cx| w.open_comment(cx)))
+            .on_action(cx.listener(|w, _: &diff::Send, _, cx| w.send_focused(cx)))
+            .on_action(cx.listener(|w, _: &diff::OpenMr, _, cx| w.open_mr_focused(cx)))
+            .on_action(
+                cx.listener(|w, _: &diff::Close, window, cx| w.close_focused_diff(window, cx)),
+            )
             .on_action(cx.listener(|w, _: &KeepAwake, window, cx| w.cycle_awake(window, cx)))
             .on_action(cx.listener(|w, _: &ToggleSidebarView, window, cx| {
                 let mode = match w.workspace.sidebar.mode {
@@ -1723,6 +2069,12 @@ impl Render for WorkspaceWindow {
                     .map(|(_, text)| paste_dialog(text, &c, cx)),
             )
             .children(self.quit_confirm.map(|busy| quit_dialog(busy, &c, cx)))
+            .children(self.send_confirm.as_ref().map(|_| send_dialog(&c, cx)))
+            .children(
+                self.close_confirm
+                    .as_ref()
+                    .map(|(_, question)| discard_dialog(question, &c, cx)),
+            )
     }
 }
 
@@ -1897,6 +2249,66 @@ fn quit_dialog(busy: usize, c: &theme::Chrome, cx: &mut Context<WorkspaceWindow>
         dialog_button(c, "quit-accept", "Quit  ⏎", true)
             .on_click(cx.listener(|w, _, window, cx| w.answer_quit(true, window, cx))),
     )
+}
+
+/// What the diff pane asks before sending to an agent at work.
+pub const SEND_QUESTION: &str = "The agent is working. Send anyway?";
+
+/// The question before sending comments to a working agent: Send or Cancel.
+fn send_dialog(c: &theme::Chrome, cx: &mut Context<WorkspaceWindow>) -> Div {
+    let content = div()
+        .flex()
+        .flex_col()
+        .gap(px(12.))
+        .child(
+            div()
+                .text_size(px(theme::TEXT_BODY))
+                .text_color(c.text)
+                .child(SEND_QUESTION),
+        )
+        .child(
+            div()
+                .text_size(px(theme::TEXT_XS))
+                .text_color(c.muted)
+                .child("The comments are pasted once its turn ends, or after a quiet moment."),
+        );
+    dialog(
+        c,
+        content,
+        dialog_button(c, "send-cancel", "Cancel  ⎋", false)
+            .on_click(cx.listener(|w, _, window, cx| w.answer_send(false, window, cx))),
+        dialog_button(c, "send-accept", "Send  ⏎", true)
+            .on_click(cx.listener(|w, _, window, cx| w.answer_send(true, window, cx))),
+    )
+}
+
+/// The question before a diff pane's unsent comments are dropped: Discard or Cancel.
+fn discard_dialog(question: &str, c: &theme::Chrome, cx: &mut Context<WorkspaceWindow>) -> Div {
+    let content = div()
+        .text_size(px(theme::TEXT_BODY))
+        .text_color(c.text)
+        .child(question.to_owned());
+    dialog(
+        c,
+        content,
+        dialog_button(c, "discard-cancel", "Cancel  ⎋", false)
+            .on_click(cx.listener(|w, _, window, cx| w.answer_close(false, window, cx))),
+        dialog_button(c, "discard-accept", "Discard  ⏎", true)
+            .on_click(cx.listener(|w, _, window, cx| w.answer_close(true, window, cx))),
+    )
+}
+
+/// What the diff pane's header says when the core refused the comments; they stay.
+pub fn send_refusal(error: &HcError) -> String {
+    match error {
+        HcError::Rpc { kind, .. } if kind == "blocked" => {
+            "Not sent: the agent waits for an answer (blocked). Comments kept.".to_owned()
+        }
+        HcError::Rpc { kind, .. } if kind == "finished" || kind == "not_found" => {
+            "Not sent: the terminal is gone. Comments kept.".to_owned()
+        }
+        other => format!("Not sent ({other}). Comments kept."),
+    }
 }
 
 /// The question over a risky paste: what it holds, Paste or Cancel.

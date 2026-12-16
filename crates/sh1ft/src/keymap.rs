@@ -8,11 +8,12 @@ use gpui::{Action, App, DummyKeyboardMapper, KeyBinding, Keystroke};
 use sh1ft_config::{BindAction, Config, KeymapMode, Trigger};
 use sh1ft_term::{Copy, Paste};
 
+use crate::diff;
 use crate::window::{
     ClosePane, CloseTab, CopyMode, FocusDown, FocusLeft, FocusRight, FocusUp, GotoTab, KeepAwake,
     NewTab, NextTab, NextWaiting, OpenConfig, OpenKeymap, OpenSettings, Palette, PrevTab, Quit,
-    ReloadConfig, ResizeDown, ResizeLeft, ResizeRight, ResizeUp, Search, SendText, SplitDown,
-    SplitRight, TogglePin, ToggleSidebarView, Zoom,
+    ReloadConfig, ResizeDown, ResizeLeft, ResizeRight, ResizeUp, Search, SendText, ShowDiff,
+    SplitDown, SplitRight, TogglePin, ToggleSidebarView, Zoom,
 };
 
 /// What a key does.
@@ -93,6 +94,7 @@ fn action(name: &str, arg: Option<u32>) -> Option<Box<dyn Action>> {
         "toggle_sidebar_view" => Box::new(ToggleSidebarView),
         "toggle_pin" => Box::new(TogglePin),
         "keep_awake" => Box::new(KeepAwake),
+        "show_diff" => Box::new(ShowDiff),
         _ => return None,
     })
 }
@@ -238,6 +240,26 @@ pub fn install(cx: &mut App, config: &Config) {
     let table = mapper.get_key_equivalents();
     let bindings = key_bindings(config, &|c| table.and_then(|t| t.get(&c).copied()));
     cx.bind_keys(bindings);
+    cx.bind_keys(diff_bindings());
+}
+
+/// The diff pane's keys, in both keyboard modes: bare letters, live only where a diff pane has
+/// the focus.
+pub fn diff_bindings() -> Vec<KeyBinding> {
+    const CONTEXT: Option<&str> = Some("DiffView");
+    vec![
+        KeyBinding::new("j", diff::NextFile, CONTEXT),
+        KeyBinding::new("k", diff::PrevFile, CONTEXT),
+        KeyBinding::new("n", diff::NextHunk, CONTEXT),
+        KeyBinding::new("p", diff::PrevHunk, CONTEXT),
+        KeyBinding::new("down", diff::NextLine, CONTEXT),
+        KeyBinding::new("up", diff::PrevLine, CONTEXT),
+        KeyBinding::new("c", diff::Comment, CONTEXT),
+        KeyBinding::new("r", diff::Send, CONTEXT),
+        KeyBinding::new("m", diff::OpenMr, CONTEXT),
+        KeyBinding::new("g", diff::Refresh, CONTEXT),
+        KeyBinding::new("escape", diff::Close, CONTEXT),
+    ]
 }
 
 /// The key bindings for `config`. A default binding moves to the key at the same place on the

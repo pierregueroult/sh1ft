@@ -255,10 +255,11 @@ fn tab_row(
     let tab = &workspace.tabs[i];
     let selected = workspace.selected == Some(tab.id);
     let status = workspace.tab_status(tab);
-    let focused = workspace.pane(&tab.focused);
+    let focused = workspace.tab_pane(tab);
     let state = status.map(|s| s.state.as_str());
     let select = tab.focused.clone();
-    let close = tab.focused.clone();
+    // The card's terminal, also when its diff pane has the focus.
+    let close = focused.map_or_else(|| tab.focused.clone(), |p| p.address.clone());
     let group = format!("tab-{i}");
     let (hover, pick) = (lift(c, on_card, false), lift(c, on_card, true));
     div()
@@ -303,9 +304,9 @@ fn tab_row(
                 .opacity(0.)
                 .group_hover(group, |s| s.opacity(1.))
                 .hover(|s| s.bg(c.hover))
-                .on_click(cx.listener(move |w, _, _, cx| {
+                .on_click(cx.listener(move |w, _, window, cx| {
                     cx.stop_propagation();
-                    w.close_address(&close, cx);
+                    w.close_address(&close, window, cx);
                 }))
                 .child(icon("icons/x.svg", 12., c.muted)),
         )

@@ -186,6 +186,31 @@ impl AppHandler {
         }
     }
 
+    /// Opens (or focuses) the diff pane beside the caller's pane, for the task of `cwd`.
+    async fn diff_show(self, caller: Caller, cwd: PathBuf) -> Response {
+        let Caller::Terminal(terminal) = caller.clone() else {
+            return Response::failure(ErrorCode::BadRequest, "diff.show names a pane's terminal");
+        };
+        let task = match self.task_for(&caller, cwd).await {
+            Ok(task) => task,
+            Err(error) => return refusal(error),
+        };
+        let (reply, answer) = oneshot::channel();
+        let request = UiRequest::DiffShow {
+            terminal,
+            cwd: task.root,
+            reply,
+        };
+        if self.ui.send(request).await.is_err() {
+            return refusal(no_window());
+        }
+        match answer.await {
+            Ok(Ok(result)) => Response::success(result),
+            Ok(Err(error)) => refusal(error),
+            Err(_) => refusal(no_window()),
+        }
+    }
+
     /// The folder check, then what the later tasks fill in.
     async fn checked_only(self, caller: Caller, cwd: PathBuf) -> Response {
         match self.task_for(&caller, cwd).await {
@@ -214,8 +239,11 @@ impl Handler for AppHandler {
             (caller, Call::DiffGet { cwd }) => {
                 within_git_deadline(GIT_DEADLINE, this.diff_get(caller, cwd)).boxed()
             }
-            // Task 7 opens the pane, Task 9 the merge request; the folder is checked already.
-            (caller, Call::DiffShow { cwd } | Call::MrOpen { cwd, .. }) => {
+            (caller, Call::DiffShow { cwd }) => {
+                within_git_deadline(GIT_DEADLINE, this.diff_show(caller, cwd)).boxed()
+            }
+            // Task 9 opens the merge request; the folder is checked already.
+            (caller, Call::MrOpen { cwd, .. }) => {
                 within_git_deadline(GIT_DEADLINE, this.checked_only(caller, cwd)).boxed()
             }
         }
@@ -296,6 +324,11 @@ fn api_error(code: ErrorCode, message: impl Into<String>) -> ApiError {
 
 fn refusal(error: ApiError) -> Response {
     Response::failure(error.code, error.message)
+}
+
+/// The window went before answering.
+fn no_window() -> ApiError {
+    api_error(ErrorCode::Internal, "the window did not answer")
 }
 
 /// What the window answers a request it cannot serve yet.

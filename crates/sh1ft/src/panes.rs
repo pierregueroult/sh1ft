@@ -56,7 +56,7 @@ pub(crate) fn body(
     let mut edge = c.text;
     edge.a = 0.07;
     let panes = rects.into_iter().map(|(address, r)| {
-        let content = div().size_full().children(w.view(&address).cloned());
+        let content = div().size_full().children(w.leaf_view(&address));
         let r = card(r);
         let focused = split && address == tab.focused;
         div()
@@ -69,7 +69,7 @@ pub(crate) fn body(
             .overflow_hidden()
             // A click in a pane gives it the focus.
             .on_any_mouse_down(cx.listener(move |w, _, window, cx| {
-                if w.workspace().focused_address() != Some(address.as_str()) {
+                if w.workspace().focused_leaf() != Some(address.as_str()) {
                     w.select_address(&address, window, cx);
                 }
             }))

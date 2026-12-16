@@ -48,8 +48,9 @@ impl Entry {
 }
 
 /// The actions the palette offers, by binding name, with their label.
-pub(crate) const ACTIONS: [(&str, &str); 28] = [
+pub(crate) const ACTIONS: [(&str, &str); 29] = [
     ("new_tab", "New Tab"),
+    ("show_diff", "Show diff"),
     ("split_right", "Split Right"),
     ("split_down", "Split Down"),
     ("close_pane", "Close Pane"),
@@ -91,7 +92,7 @@ pub fn entries(workspace: &Workspace, keymap: &KeymapView, problems: usize) -> V
         })
     });
     let tabs = workspace.tabs.iter().filter_map(|tab| {
-        let pane = workspace.pane(&tab.focused)?;
+        let pane = workspace.tab_pane(tab)?;
         Some(Entry::Tab {
             id: tab.id,
             title: display_title(pane, None),
@@ -163,6 +164,38 @@ impl Palette {
 pub enum Shown {
     Commands(Palette),
     Problems(Vec<Problem>),
+    /// A comment typed for a diff pane's line.
+    Comment(CommentInput),
+}
+
+/// The comment being typed for the line under a diff pane's cursor.
+pub struct CommentInput {
+    /// The terminal whose diff pane gets the comment.
+    pub terminal: String,
+    /// Where it goes: `path:line`.
+    pub target: String,
+    pub text: String,
+}
+
+/// The text a key types into the palette's input, without control characters; none with
+/// control or command held.
+pub(crate) fn typed(key: &gpui::Keystroke) -> Option<String> {
+    let m = key.modifiers;
+    if m.control || m.platform {
+        return None;
+    }
+    key.key_char
+        .clone()
+        .filter(|c| !c.chars().any(char::is_control))
+        .or_else(|| {
+            (key.key.chars().count() == 1).then(|| {
+                if m.shift {
+                    key.key.to_uppercase()
+                } else {
+                    key.key.clone()
+                }
+            })
+        })
 }
 
 /// Creates a config file with `starter` in it when it does not exist; leaves one that does.
@@ -276,6 +309,37 @@ fn commands(p: &Palette, c: &Chrome) -> Div {
         )
 }
 
+fn comment(input: &CommentInput, c: &Chrome) -> Div {
+    let text = if input.text.is_empty() {
+        div().text_color(c.muted).child("Comment for the agent…")
+    } else {
+        div()
+            .text_color(c.text)
+            .child(format!("{}▏", crate::diff::review::sanitize(&input.text)))
+    };
+    div()
+        .flex()
+        .flex_col()
+        .child(
+            div()
+                .px(px(14.))
+                .pt(px(10.))
+                .text_size(px(theme::TEXT_XS))
+                .text_color(c.muted)
+                .child(format!(
+                    "Comment on {}  ·  ⏎ add  ·  ⎋ cancel",
+                    input.target
+                )),
+        )
+        .child(
+            div()
+                .px(px(14.))
+                .py(px(10.))
+                .text_size(px(theme::TEXT_BODY))
+                .child(text),
+        )
+}
+
 fn problems(list: &[Problem], c: &Chrome) -> Div {
     div()
         .p(px(10.))
@@ -309,6 +373,7 @@ pub(crate) fn overlay(shown: &Shown, c: &Chrome, cx: &mut Context<WorkspaceWindo
     let body = match shown {
         Shown::Commands(p) => commands(p, c),
         Shown::Problems(list) => problems(list, c),
+        Shown::Comment(input) => comment(input, c),
     };
     div()
         .absolute()

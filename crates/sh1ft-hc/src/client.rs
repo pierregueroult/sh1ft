@@ -152,7 +152,7 @@ impl Client {
             }
             routes.pending.insert(id, tx);
         }
-        if let Err(e) = self.send(0, DATA, request.to_string().as_bytes()) {
+        if let Err(e) = self.write_frame(0, DATA, request.to_string().as_bytes()) {
             self.inner
                 .routes
                 .lock()
@@ -242,6 +242,15 @@ impl Client {
             .map(drop)
     }
 
+    /// Pastes `text` into `terminal` and presses Enter (`terminal.send`). Never forced: the core
+    /// refuses a program that is `blocked` (`HcError::Rpc` of kind `blocked`), which may be
+    /// waiting on a permission dialog the text would answer.
+    pub async fn send(&self, terminal: &str, text: &str) -> Result<(), HcError> {
+        self.call::<_, Value>("terminal.send", json!({"terminal": terminal, "text": text}))
+            .await
+            .map(drop)
+    }
+
     /// Attaches to a live terminal. Output that arrives before the reply is kept, in order.
     pub async fn attach(&self, req: AttachRequest) -> Result<Stream, HcError> {
         let reply: AttachReply = self.call("terminal.attach", req).await?;
@@ -262,7 +271,7 @@ impl Client {
         let weak = Arc::downgrade(&self.inner);
         let credit = move |amount: &[u8]| {
             if let Some(inner) = weak.upgrade() {
-                let _ = Client { inner }.send(channel, CREDIT, amount);
+                let _ = Client { inner }.write_frame(channel, CREDIT, amount);
             }
         };
         self.register(
@@ -296,7 +305,12 @@ impl Client {
     }
 
     /// Writes one frame.
-    pub(crate) fn send(&self, channel: u32, kind: u8, payload: &[u8]) -> Result<(), HcError> {
+    pub(crate) fn write_frame(
+        &self,
+        channel: u32,
+        kind: u8,
+        payload: &[u8],
+    ) -> Result<(), HcError> {
         let frame = wire::encode(channel, kind, payload);
         self.inner
             .writer
@@ -406,6 +420,40 @@ pub(crate) mod tests {
             let _ = tx.send(futures::executor::block_on(future));
         });
         rx.recv_timeout(std::time::Duration::from_secs(1)).ok()
+    }
+
+    #[test]
+    fn send_never_forces() {
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        // A core that answers hello, then the first call, and reports that call.
+        let core = std::thread::spawn(move || {
+            let mut reader = BufReader::new(theirs.try_clone().unwrap());
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let reply = json!({"jsonrpc": "2.0", "id": 0, "result": {"generation": 1, "version": "0.1.23", "framed": true}});
+            (&theirs)
+                .write_all(format!("{reply}\n").as_bytes())
+                .unwrap();
+            let frame = wire::read_frame(&mut reader).unwrap().unwrap();
+            let request: Value = serde_json::from_slice(&frame.payload).unwrap();
+            let answer = json!({"jsonrpc": "2.0", "id": request["id"], "result": {"turn": 1}});
+            (&theirs)
+                .write_all(&wire::encode(0, DATA, answer.to_string().as_bytes()))
+                .unwrap();
+            request
+        });
+        let client = Client::from_stream(ours).unwrap();
+        let sending = {
+            let client = client.clone();
+            async move { client.send("t3", "Review comments on your changes:").await }
+        };
+        assert!(matches!(within_a_second(sending), Some(Ok(()))));
+        let request = core.join().unwrap();
+        assert_eq!(request["method"], "terminal.send");
+        assert_eq!(
+            request["params"],
+            json!({"terminal": "t3", "text": "Review comments on your changes:"})
+        );
     }
 
     #[test]

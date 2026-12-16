@@ -107,6 +107,16 @@ impl Chrome {
 }
 
 impl Chrome {
+    /// An added line in a diff: the palette's green.
+    pub fn added(&self) -> Hsla {
+        self.palette[2]
+    }
+
+    /// A removed line in a diff: the palette's red.
+    pub fn removed(&self) -> Hsla {
+        self.palette[1]
+    }
+
     /// A folder's own color, the same for the same key on every launch: one of the palette's
     /// green, yellow, blue, magenta and cyan (red reads as an error).
     pub fn tint(&self, key: &str) -> Hsla {
