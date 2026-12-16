@@ -103,6 +103,17 @@ impl Banner {
     }
 }
 
+/// A merge request's number from its URL (`…/-/merge_requests/<iid>`), query, fragment and
+/// trailing `/` aside.
+pub(crate) fn mr_iid(url: &str) -> Option<u64> {
+    let path = url.split(['?', '#']).next()?.trim_end_matches('/');
+    let (head, iid) = path.rsplit_once('/')?;
+    if !head.ends_with("/merge_requests") {
+        return None;
+    }
+    iid.parse().ok()
+}
+
 /// The banner at the window's bottom, over the panes: `cmd`-click on the URL opens it, the
 /// cross dismisses it.
 pub(crate) fn banner(banner: &Banner, c: &Chrome, cx: &mut Context<WorkspaceWindow>) -> Div {
@@ -234,6 +245,21 @@ mod tests {
             assert_eq!(Banner::opened(&result(url, true)).openable(), None, "{url}");
         }
         assert_eq!(Banner::api_down("address in use").openable(), None);
+    }
+
+    #[test]
+    fn mr_iid_reads_the_url() {
+        let base = "https://gitlab.example.invalid/hotel-vaulnaire/demo/-";
+        assert_eq!(mr_iid(&format!("{base}/merge_requests/14")), Some(14));
+        assert_eq!(mr_iid(&format!("{base}/merge_requests/14/")), Some(14));
+        assert_eq!(mr_iid(&format!("{base}/merge_requests/14?x")), Some(14));
+        assert_eq!(
+            mr_iid(&format!("{base}/merge_requests/14#note_1")),
+            Some(14)
+        );
+        assert_eq!(mr_iid(&format!("{base}/issues/3")), None);
+        assert_eq!(mr_iid(&format!("{base}/merge_requests/")), None);
+        assert_eq!(mr_iid(&format!("{base}/merge_requests/x")), None);
     }
 
     #[test]

@@ -197,6 +197,9 @@ pub struct Workspace {
     pub selected: Option<u64>,
     pub sidebar: SidebarPrefs,
     pub awake: crate::awake::Mode,
+    /// The merge request opened this session from each checkout and branch, by its number;
+    /// not saved.
+    pub mrs: BTreeMap<(PathBuf, String), u64>,
     next_id: u64,
     pending: Vec<PendingSplit>,
     /// The window is in the background: the focused pane is not on anyone's screen.

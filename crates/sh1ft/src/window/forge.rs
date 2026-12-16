@@ -9,7 +9,7 @@ use super::WorkspaceWindow;
 use crate::api::handlers::ApiHandler;
 use crate::api::mr::{ForgeTokens, MrRefused, MrRequest};
 use crate::api::server::Caller;
-use crate::diff::mr::{Banner, COMMIT_REQUEST, Offer};
+use crate::diff::mr::{Banner, COMMIT_REQUEST, Offer, mr_iid};
 use crate::palette::{self, Shown, TokenInput};
 
 impl WorkspaceWindow {
@@ -62,6 +62,7 @@ impl WorkspaceWindow {
     ) {
         let notice = match result {
             Ok(opened) => {
+                self.record_mr(terminal, &opened.url);
                 self.banner = Some(Banner::opened(&opened));
                 None
             }
@@ -83,6 +84,19 @@ impl WorkspaceWindow {
             view.update(cx, |view, cx| view.mr_done(notice, cx));
         }
         cx.notify();
+    }
+
+    /// Keeps the merge request's number under the checkout and branch of `terminal`, for its
+    /// task's row; nothing outside a branch.
+    fn record_mr(&mut self, terminal: &str, url: &str) {
+        let key = self
+            .workspace
+            .pane(terminal)
+            .and_then(|p| p.project.as_ref())
+            .and_then(|p| Some((p.checkout.clone(), p.branch.clone()?)));
+        if let (Some(key), Some(iid)) = (key, mr_iid(url)) {
+            self.workspace.mrs.insert(key, iid);
+        }
     }
 
     /// Offers `glab`'s token for `host` when its config holds one; the file is read off the UI

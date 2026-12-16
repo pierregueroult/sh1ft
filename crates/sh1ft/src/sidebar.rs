@@ -13,7 +13,7 @@ mod agents;
 pub(crate) const WIDTH: f32 = 220.;
 
 /// Order of urgency, most first.
-const URGENCY: [&str; 5] = ["blocked", "error", "working", "done", "idle"];
+pub(crate) const URGENCY: [&str; 5] = ["blocked", "error", "working", "done", "idle"];
 
 /// The most urgent state among a tab's panes.
 pub(crate) fn urgent<'a>(states: impl Iterator<Item = Option<&'a str>>) -> Option<&'a str> {
