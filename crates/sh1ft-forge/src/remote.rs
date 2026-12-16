@@ -45,7 +45,8 @@ fn parse_url_form<'a>(scheme: &str, rest: &'a str) -> Option<(String, &'a str)> 
     {
         return None;
     }
-    let keep_port = matches!(scheme, "http" | "https");
+    // Schemes are case-insensitive (RFC 3986): `HTTPS://` keeps its port as git does.
+    let keep_port = matches!(scheme.to_ascii_lowercase().as_str(), "http" | "https");
     let host = match port {
         Some(p) if keep_port => format!("{host}:{p}"),
         _ => host.to_string(),
@@ -99,6 +100,13 @@ mod tests {
                 "https://gitlab.example.invalid/altelis-demo/hotel-vaulnaire-demo",
                 remote(
                     "gitlab.example.invalid",
+                    "altelis-demo/hotel-vaulnaire-demo",
+                ),
+            ),
+            (
+                "HTTPS://gitlab.example.invalid:8443/altelis-demo/hotel-vaulnaire-demo.git",
+                remote(
+                    "gitlab.example.invalid:8443",
                     "altelis-demo/hotel-vaulnaire-demo",
                 ),
             ),

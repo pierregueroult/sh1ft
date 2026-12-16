@@ -208,8 +208,8 @@ fn transport(url: &str) -> String {
     }
 }
 
-/// `host` without a trailing `:port` (digits after the last `:`), so a bracketed IPv6 host
-/// (`[::1]:8443`) keeps its brackets and address: the colons inside are never a port.
+/// `host` without a trailing `:port` (digits after the last `:`). `valid_host` admits no IPv6
+/// literal, so the last `:` is always the port's.
 fn host_name(host: &str) -> &str {
     match host.rsplit_once(':') {
         Some((name, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => name,
@@ -382,10 +382,7 @@ mod tests {
     }
 
     #[test]
-    fn host_name_keeps_bracketed_ipv6() {
-        assert_eq!(host_name("[::1]:8443"), "[::1]");
-        assert_eq!(host_name("[::1]"), "[::1]");
-        assert_eq!(host_name("[fe80::1%en0]:22"), "[fe80::1%en0]");
+    fn host_name_drops_the_port() {
         assert_eq!(
             host_name("gitlab.example.invalid:8443"),
             "gitlab.example.invalid"

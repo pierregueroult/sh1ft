@@ -35,8 +35,8 @@ refusal code:
    `pushInsteadOf`) naming the same project path and host: `no_origin`, the message naming
    both. Two URLs of the same scheme (`http`, `https`, `ssh` with the scp-like form) must have
    the same host, port included for HTTP(S), so `http` against `https` or another HTTPS port
-   is refused; only between SSH and HTTP(S) is the port left out (a bracketed IPv6 host keeps
-   its address). Else the branch would go to one project and the merge request be opened on
+   is refused; only between SSH and HTTP(S) is the port left out. The scheme is compared
+   without case (`HTTPS://` keeps its port). Else the branch would go to one project and the merge request be opened on
    another.
 5. A token for that host: `no_forge_token`. The message says to add one in Settings, GitLab; it
    never reads nor offers `glab`'s token (that offer is the owner's, in the UI).
