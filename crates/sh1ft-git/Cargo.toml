@@ -1,0 +1,14 @@
+[package]
+name = "sh1ft-git"
+version = "0.0.0"
+edition.workspace = true
+publish.workspace = true
+description = "Reads a task's diff from the system git and pushes its branch"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+thiserror = "2"
+
+[dev-dependencies]
+serde_json = "1"
+tempfile = "3"

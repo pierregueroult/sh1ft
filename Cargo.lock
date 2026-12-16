@@ -4983,6 +4983,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "sh1ft-git"
+version = "0.0.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "sh1ft-hc"
 version = "0.0.0"
 dependencies = [
