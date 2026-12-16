@@ -101,9 +101,10 @@ default branch itself: the uncommitted changes only.
 
 ### `sh1ft` command
 
-- Ships in the bundle (`Contents/Helpers/bin/sh1ft`, a small binary of its own crate). sh1ft
-  prepends that folder to the `PATH` of the shells it opens: the command exists only inside sh1ft
-  panes, nothing is installed system-wide.
+- Ships in the bundle (`Contents/Helpers/bin/sh1ft-cli`, a small binary of its own crate). At
+  launch sh1ft links `<run folder>/bin/sh1ft` to it (to `target/<profile>/sh1ft-cli` in a dev
+  build) and prepends `<run folder>/bin` to the `PATH` of the shells it opens: the command exists
+  only inside sh1ft panes, nothing is installed system-wide.
 - `sh1ft diff`: opens the diff view next to the caller's pane. `sh1ft diff --print`: prints the
   diff (unified) for an agent that wants to read it.
 - `sh1ft mr open [--title T] [--description D] [--draft]`: see below. Prints the merge request
@@ -217,3 +218,19 @@ default branch itself: the uncommitted changes only.
 - New crates (HTTP client, Keychain access, YAML for `glab`'s config): pick well-maintained ones
   and list them in the plan for the owner to approve.
 - Exact wording of notices and refusals.
+
+## Hardening from the design audits
+
+- **The folder is bound to the token.** The app accepts the folder the command sends only when it
+  belongs to the same repository (same `git rev-parse --git-common-dir`, so any worktree of it) as
+  the one bound to the token: the repository of the terminal's spawn folder, else of its first
+  request that names one. Anything else is refused. A pane cannot point `mr.open` at another
+  repository, and an agent in a worktree of its repository still can.
+- **Comments are sanitized before `terminal.send`.** Quoted code lines and file names come from an
+  untrusted repository: every control character (C0 except tab, ESC, C1) is removed, so a line
+  holding `ESC [201~` cannot break out of the paste and run a command.
+- **`git push -u origin -- <branch>`**: the `--` keeps a branch name starting with `-` from being
+  read as an option.
+- **Untracked files are bounded**: over 1 MB a file shows as "too large", and untracked files
+  count toward the large-diff limits.
+- Wording: "stopping a terminal" in the lifecycle section is `terminal.kill`, as in the clean quit.
