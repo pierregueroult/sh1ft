@@ -1047,7 +1047,7 @@ mod app {
     ) -> (&'static str, String) {
         let authorized = head
             .lines()
-            .any(|l| l.eq_ignore_ascii_case(&format!("private-token: {GITLAB_TOKEN}")));
+            .any(|l| l.eq_ignore_ascii_case(&format!("authorization: Bearer {GITLAB_TOKEN}")));
         if !authorized {
             return (
                 "401 Unauthorized",

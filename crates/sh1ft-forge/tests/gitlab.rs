@@ -93,7 +93,11 @@ fn finds_open_mr() {
     );
     assert!(first.contains("state=opened"), "{first}");
     assert!(first.contains("source_branch=feat%2Fx%20y"), "{first}");
-    assert!(header_present(&request, "PRIVATE-TOKEN", TOKEN));
+    assert!(header_present(
+        &request,
+        "Authorization",
+        &format!("Bearer {TOKEN}")
+    ));
 }
 
 #[test]
@@ -105,7 +109,11 @@ fn reads_the_default_branch() {
         request.starts_with("GET /api/v4/projects/altelis-demo%2Fhotel-vaulnaire-demo HTTP/1.1"),
         "{request}"
     );
-    assert!(header_present(&request, "PRIVATE-TOKEN", TOKEN));
+    assert!(header_present(
+        &request,
+        "Authorization",
+        &format!("Bearer {TOKEN}")
+    ));
 }
 
 #[test]
@@ -141,7 +149,11 @@ fn creates_draft_mr() {
         ),
         "{request}"
     );
-    assert!(header_present(&request, "PRIVATE-TOKEN", TOKEN));
+    assert!(header_present(
+        &request,
+        "Authorization",
+        &format!("Bearer {TOKEN}")
+    ));
     let body: serde_json::Value =
         serde_json::from_str(request.split("\r\n\r\n").nth(1).unwrap()).unwrap();
     assert_eq!(body["title"], "Draft: Add rooms");

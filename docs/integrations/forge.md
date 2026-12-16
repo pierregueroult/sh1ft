@@ -103,7 +103,8 @@ they reach the terminal.
   host, then the token, typed or pasted, shown as dots, cleared once handed to the store.
 - `glab` reuse reads its config file only (`~/Library/Application Support/glab-cli/config.yml`,
   then `~/.config/glab-cli/config.yml`), never runs `glab`. When `glab` keeps its token in the
-  system keyring the file holds none and there is no offer.
+  system keyring the file holds none and there is no offer. A host marked `is_oauth2` is
+  skipped too: its token expires within hours and only `glab` can refresh it.
 
 ## GitLab API
 
@@ -113,8 +114,9 @@ they reach the terminal.
   `description`): https://docs.gitlab.com/api/merge_requests/. `:id` is the URL-encoded path.
   The create call documents no `draft` attribute: `--draft` is the `Draft: ` title prefix
   (https://docs.gitlab.com/user/project/merge_requests/drafts/).
-- `PRIVATE-TOKEN` header, HTTPS only with the system's certificate check, no redirect followed,
-  30 s per request, 1 MiB answers at most.
+- `Authorization: Bearer` header, which takes personal access and OAuth tokens alike
+  (`PRIVATE-TOKEN` refuses the OAuth token of a `glab` web login): HTTPS only with the
+  system's certificate check, no redirect followed, 30 s per request, 1 MiB answers at most.
 
 ## Tests
 

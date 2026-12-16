@@ -24,8 +24,22 @@ pub fn glab_token(host: &str, files: &[PathBuf]) -> Option<String> {
 fn token_in(file: &Path, host: &str) -> Option<String> {
     let text = std::fs::read_to_string(file).ok()?;
     let doc: Value = serde_norway::from_str(&strip_null_tags(&text)).ok()?;
-    let token = scalar_string(doc.get("hosts")?.get(host)?.get("token")?)?;
+    let entry = doc.get("hosts")?.get(host)?;
+    if is_oauth(entry) {
+        return None;
+    }
+    let token = scalar_string(entry.get("token")?)?;
     (!token.trim().is_empty()).then_some(token)
+}
+
+/// glab marks a web-login host with `is_oauth2: "true"`: that token expires
+/// within hours and only glab can refresh it, so a copy would go stale.
+fn is_oauth(entry: &Value) -> bool {
+    match entry.get("is_oauth2") {
+        Some(Value::Bool(b)) => *b,
+        Some(Value::String(s)) => s.trim().eq_ignore_ascii_case("true"),
+        _ => false,
+    }
 }
 
 /// glab writes tokens it manages as `token: !!null glpat-...`: the explicit
@@ -59,6 +73,34 @@ mod tests {
             &dir,
             "config.yml",
             "hosts:\n  gitlab.example.invalid:\n    token: glpat-demo\n    api_host: gitlab.example.invalid\n",
+        );
+        assert_eq!(
+            glab_token("gitlab.example.invalid", &[file]).as_deref(),
+            Some("glpat-demo")
+        );
+    }
+
+    #[test]
+    fn skips_an_oauth_host() {
+        let dir = tempfile::tempdir().unwrap();
+        for flag in ["\"true\"", "true"] {
+            let file = config(
+                &dir,
+                "config.yml",
+                &format!(
+                    "hosts:\n  gitlab.example.invalid:\n    token: demo-oauth\n    is_oauth2: {flag}\n"
+                ),
+            );
+            assert_eq!(
+                glab_token("gitlab.example.invalid", &[file]),
+                None,
+                "{flag}"
+            );
+        }
+        let file = config(
+            &dir,
+            "config.yml",
+            "hosts:\n  gitlab.example.invalid:\n    token: glpat-demo\n    is_oauth2: \"false\"\n",
         );
         assert_eq!(
             glab_token("gitlab.example.invalid", &[file]).as_deref(),

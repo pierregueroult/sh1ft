@@ -85,7 +85,7 @@ impl GitLab {
     fn build(base: String, token: &str, use_env_proxy: bool) -> Result<Self, ForgeError> {
         check_token(token)?;
         install_crypto_provider();
-        // Redirects are never followed: PRIVATE-TOKEN must not reach another host.
+        // Redirects are never followed: the token must not reach another host.
         let mut builder = ureq::Agent::config_builder()
             .max_redirects(0)
             .http_status_as_error(false)
@@ -105,6 +105,13 @@ impl GitLab {
         })
     }
 
+    /// `Authorization: Bearer` works for personal access tokens and for the
+    /// OAuth tokens `glab` gets from a web login; `PRIVATE-TOKEN` only takes
+    /// the former (https://docs.gitlab.com/api/rest/authentication/).
+    fn authorization(&self) -> String {
+        format!("Bearer {}", self.token)
+    }
+
     /// The project's default branch as GitLab knows it (`GET /projects/:id`): the one a merge
     /// request targets. An empty repository has none: `BadResponse`.
     pub fn default_branch(&self, project: &str) -> Result<String, ForgeError> {
@@ -117,7 +124,7 @@ impl GitLab {
         let response = self
             .agent
             .get(&url)
-            .header("PRIVATE-TOKEN", &self.token)
+            .header("Authorization", &self.authorization())
             .call()
             .map_err(map_transport)?;
         let found: Project = read_json(response, &self.token)?;
@@ -140,7 +147,7 @@ impl GitLab {
         let response = self
             .agent
             .get(&url)
-            .header("PRIVATE-TOKEN", &self.token)
+            .header("Authorization", &self.authorization())
             .call()
             .map_err(map_transport)?;
         let list: Vec<MergeRequest> = read_json(response, &self.token)?;
@@ -183,7 +190,7 @@ impl GitLab {
         let response = self
             .agent
             .post(&url)
-            .header("PRIVATE-TOKEN", &self.token)
+            .header("Authorization", &self.authorization())
             .content_type("application/json")
             .send(body.to_string())
             .map_err(map_transport)?;
