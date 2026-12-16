@@ -1008,3 +1008,83 @@ fn unfocused_quit_goes_through_the_workspace(cx: &mut TestAppContext) {
         run.join("clean-quit").exists()
     });
 }
+
+/// The token bound to `address` in the tokens file.
+fn token_of(file: &std::path::Path, address: &str) -> Option<String> {
+    let text = std::fs::read_to_string(file).ok()?;
+    let map: std::collections::BTreeMap<String, String> = serde_json::from_str(&text).ok()?;
+    map.into_iter().find(|(_, t)| t == address).map(|(k, _)| k)
+}
+
+/// Each shell sh1ft opens reaches the API: its socket, its own token (bound to its terminal,
+/// dropped with its pane, cleared by a clean quit) and the `sh1ft` command first on its `PATH`,
+/// still after the login shell's `path_helper`.
+#[gpui::test]
+fn each_pane_gets_its_api_token(cx: &mut TestAppContext) {
+    use sh1ft::api::shell_env::ShellEnv;
+    use sh1ft::api::tokens::{ApiTokens, FILE, Tokens};
+    use std::os::unix::fs::PermissionsExt;
+
+    let (iso, window, cx) = open_with_core(cx);
+    let run = sh1ft::core::run_dir(&iso.paths);
+    let file = run.join(FILE);
+    let shell_env = ShellEnv::new(&run, iso.env["PATH"].clone());
+    std::fs::create_dir_all(&shell_env.bin_dir).unwrap();
+    let command = shell_env.bin_dir.join("sh1ft");
+    std::fs::write(&command, "#!/bin/sh\necho fake-cli-ran\n").unwrap();
+    std::fs::set_permissions(&command, std::fs::Permissions::from_mode(0o755)).unwrap();
+    cx.update(|_, cx| {
+        cx.set_global(shell_env.clone());
+        cx.set_global(ApiTokens::new(Tokens::load(file.clone())));
+    });
+
+    cx.dispatch_action(NewTab);
+    wait_until(cx, &window, "a first pane", |w, _| {
+        w.selected_view().is_some()
+    });
+    let address = window.read_with(cx, |w, _| {
+        w.workspace().focused_address().unwrap().to_owned()
+    });
+    let token = token_of(&file, &address).expect("a token bound to the pane");
+    let line = format!(
+        "[ \"$SH1FT_SOCKET\" = '{}' ] && echo sock-ok; \
+         [ \"$SH1FT_TOKEN\" = '{token}' ] && echo token-ok; \
+         [ \"$(command -v sh1ft)\" = '{}' ] && echo path-ok; sh1ft",
+        shell_env.socket.display(),
+        command.display(),
+    );
+    assert!(iso.hc(&["send", &address, &line]).status.success());
+    wait_until(cx, &window, "the pane sees the API", |w, cx| {
+        let s = screen(w, cx, &address);
+        ["sock-ok", "token-ok", "path-ok", "fake-cli-ran"]
+            .iter()
+            .all(|m| s.contains(m))
+    });
+
+    cx.dispatch_action(ClosePane);
+    wait_until(cx, &window, "the pane is gone", |w, _| {
+        w.workspace().pane(&address).is_none()
+    });
+    assert_eq!(token_of(&file, &address), None, "its token went with it");
+
+    cx.dispatch_action(NewTab);
+    wait_until(cx, &window, "a second pane", |w, _| {
+        w.selected_view().is_some()
+    });
+    let second = window.read_with(cx, |w, _| {
+        w.workspace().focused_address().unwrap().to_owned()
+    });
+    assert!(token_of(&file, &second).is_some());
+    // A token whose terminal no pane shows (it ended before its pane appeared): only the clean
+    // quit's clear drops it.
+    cx.update(|_, cx| {
+        let issued = cx.global::<ApiTokens>().issue();
+        issued.bind("t-without-pane").unwrap();
+    });
+    assert!(token_of(&file, "t-without-pane").is_some());
+    cx.dispatch_action(Quit);
+    wait_for(cx, "the clean-quit marker", || {
+        run.join("clean-quit").exists()
+    });
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "{}");
+}

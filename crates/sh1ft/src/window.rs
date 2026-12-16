@@ -15,6 +15,8 @@ use gpui::{
 use sh1ft_hc::{AttachRequest, Client, RunRequest, Stream, StreamEvent, SubscribeFilter};
 use sh1ft_term::{TermInput, TermIo, TerminalEvent, TerminalView, ViewOptions};
 
+use crate::api::shell_env::ShellEnv;
+use crate::api::tokens::{ApiTokens, Issued};
 use crate::appearance::ConfigState;
 use crate::core::{
     CorePaths, STOP_TIMEOUT, ensure_core, mark_clean_quit, run_dir, stop_everything,
@@ -646,12 +648,17 @@ impl WorkspaceWindow {
         self.reconnecting = None;
         let client = self.client.clone();
         let run = self.settings.core.as_ref().map(|core| run_dir(&core.paths));
+        let tokens = cx.try_global::<ApiTokens>().cloned();
         cx.spawn(async move |_, cx| {
             api_work_settled().await;
             let stop = cx.background_spawn(async move { stop_everything(&client).await });
             let timer = cx.background_executor().timer(STOP_TIMEOUT);
             let stopped = matches!(future::select(stop, timer).await, Either::Left((Ok(()), _)));
             if stopped && let Some(run) = run {
+                // Every terminal is gone: no token stands for one any more.
+                if let Some(tokens) = tokens {
+                    tokens.lock().clear();
+                }
                 let _ = mark_clean_quit(&run);
             }
             let _ = cx.update(|cx| cx.quit());
@@ -956,6 +963,16 @@ impl WorkspaceWindow {
             return self.core_lost(generation, window, cx);
         }
         let before = self.saved_state();
+        // Without the API there is no token to drop: no list to keep.
+        let panes_before: Vec<String> = if cx.has_global::<ApiTokens>() {
+            self.workspace
+                .panes
+                .iter()
+                .map(|p| p.address.clone())
+                .collect()
+        } else {
+            Vec::new()
+        };
         for effect in self.workspace.apply(event) {
             match effect {
                 Effect::Remove(address) => {
@@ -971,10 +988,16 @@ impl WorkspaceWindow {
                 Effect::Announce(address) => self.announce(&address),
             }
         }
-        // A pane gone for any reason (finished, removed, stale) takes its view along.
+        // A pane gone for any reason (finished, removed, stale) takes its view along, and its
+        // token: nothing may act as that terminal any more.
         let ws = &self.workspace;
         self.views.retain(|address, _| ws.pane(address).is_some());
         self.watches.retain(|address, _| ws.pane(address).is_some());
+        if let Some(tokens) = cx.try_global::<ApiTokens>() {
+            for gone in panes_before.iter().filter(|a| ws.pane(a).is_none()) {
+                tokens.lock().forget_terminal(gone);
+            }
+        }
         if matches!(event, sh1ft_hc::CoreEvent::Snapshot(_)) && !self.snapshot_seen {
             self.snapshot_seen = true;
             if self.settings.first_shell && self.workspace.panes.is_empty() {
@@ -1204,17 +1227,18 @@ impl WorkspaceWindow {
         if self.quitting {
             return;
         }
+        let (env, issued) = new_shell_env(cx);
         let request = RunRequest {
             argv: vec![self.settings.shell.clone(), "-l".into()],
             cwd: Some(cwd),
-            env: BTreeMap::from([("SH1FT_TERMINAL".into(), "1".into())]),
+            env,
             labels: BTreeMap::from([(LABEL.into(), "1".into())]),
             keep: true,
             ..RunRequest::default()
         };
         let client = self.client.clone();
         cx.spawn_in(window, async move |this, cx| {
-            let Ok(info) = client.run(request).await else {
+            let Some(info) = run_with_token(&client, request, issued).await else {
                 return;
             };
             let _ = this.update_in(cx, |w, window, cx| match split {
@@ -1243,17 +1267,18 @@ impl WorkspaceWindow {
         let Some(recipe) = self.workspace.pins.get(i).map(|p| p.recipe.clone()) else {
             return;
         };
+        let (env, issued) = new_shell_env(cx);
         let request = RunRequest {
             argv: crate::pins::launch_argv(&self.settings.shell, &recipe),
             cwd: Some(recipe.cwd.clone()),
-            env: BTreeMap::from([("SH1FT_TERMINAL".into(), "1".into())]),
+            env,
             labels: BTreeMap::from([(LABEL.into(), "1".into())]),
             keep: true,
             ..RunRequest::default()
         };
         let client = self.client.clone();
         cx.spawn_in(window, async move |this, cx| {
-            let Ok(info) = client.run(request).await else {
+            let Some(info) = run_with_token(&client, request, issued).await else {
                 return;
             };
             let _ = this.update_in(cx, |w, window, cx| {
@@ -1681,6 +1706,30 @@ fn view_options(cx: &App) -> ViewOptions {
         clipboard_write: config.clipboard_write,
         paste_protection: config.paste_protection,
     }
+}
+
+/// A new shell's environment, and the token issued for it once the API is set up.
+fn new_shell_env(cx: &App) -> (BTreeMap<String, String>, Option<Issued>) {
+    crate::api::shell_env::new_shell(cx.try_global::<ShellEnv>(), cx.try_global::<ApiTokens>())
+}
+
+/// Runs `request`; binds its token to the new terminal, or drops it if the run failed.
+async fn run_with_token(
+    client: &Client,
+    request: RunRequest,
+    issued: Option<Issued>,
+) -> Option<sh1ft_hc::TerminalInfo> {
+    let result = client.run(request).await;
+    if let Some(issued) = issued {
+        match &result {
+            // Unsaved, the binding still holds for this run.
+            Ok(info) => {
+                let _ = issued.bind(&info.address);
+            }
+            Err(_) => issued.discard(),
+        }
+    }
+    result.ok()
 }
 
 /// Waits for the local API's work in flight (a diff, a push) before the terminals stop, at most

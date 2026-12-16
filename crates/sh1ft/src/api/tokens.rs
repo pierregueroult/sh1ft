@@ -1,0 +1,265 @@
+//! The token each pane's shell holds, and the terminal it stands for.
+
+use std::collections::{BTreeMap, HashSet};
+use std::fmt::Write as _;
+use std::io::{self, Write};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+/// The tokens file in the run folder.
+pub const FILE: &str = "api-tokens.json";
+
+/// Token to terminal. Kept in a 0600 file so the shells reattached after a crash, which still
+/// hold the token the last run issued, keep working.
+#[derive(Debug)]
+pub struct Tokens {
+    file: PathBuf,
+    bound: BTreeMap<String, String>,
+    /// Issued for a terminal being started: not known to callers until bound.
+    issued: HashSet<String>,
+}
+
+/// The app's tokens, shared with the API server.
+#[derive(Clone)]
+pub struct ApiTokens(pub Arc<Mutex<Tokens>>);
+
+impl gpui::Global for ApiTokens {}
+
+impl ApiTokens {
+    pub fn new(tokens: Tokens) -> ApiTokens {
+        ApiTokens(Arc::new(Mutex::new(tokens)))
+    }
+
+    /// The tokens; a panic while they were held left them whole (each change is one call).
+    pub fn lock(&self) -> MutexGuard<'_, Tokens> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// A token for a terminal about to start.
+    pub fn issue(&self) -> Issued {
+        Issued {
+            token: self.lock().issue(),
+            tokens: self.clone(),
+        }
+    }
+}
+
+/// A token issued for a terminal being started: bound once it runs, else discarded.
+pub struct Issued {
+    pub token: String,
+    tokens: ApiTokens,
+}
+
+impl Issued {
+    /// The terminal started: the token now stands for it.
+    pub fn bind(self, terminal: &str) -> io::Result<()> {
+        self.tokens.lock().bind(&self.token, terminal)
+    }
+
+    /// The terminal did not start.
+    pub fn discard(self) {
+        self.tokens.lock().discard(&self.token);
+    }
+}
+
+impl Tokens {
+    /// The tokens kept in `file`; a missing or unreadable file holds none.
+    pub fn load(file: PathBuf) -> Tokens {
+        let bound = std::fs::read(&file)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default();
+        Tokens {
+            file,
+            bound,
+            issued: HashSet::new(),
+        }
+    }
+
+    /// A new token, 32 random bytes in hex, for a terminal about to start.
+    pub fn issue(&mut self) -> String {
+        let token = random_hex();
+        self.issued.insert(token.clone());
+        token
+    }
+
+    /// Binds an issued token to the terminal that started with it, and saves.
+    pub fn bind(&mut self, token: &str, terminal: &str) -> io::Result<()> {
+        if !self.issued.remove(token) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "the token was not issued",
+            ));
+        }
+        self.bound.insert(token.to_owned(), terminal.to_owned());
+        self.save()
+    }
+
+    /// Drops a token issued for a terminal that did not start.
+    pub fn discard(&mut self, token: &str) {
+        self.issued.remove(token);
+    }
+
+    /// The terminal a token stands for.
+    pub fn terminal_of(&self, token: &str) -> Option<&str> {
+        self.bound.get(token).map(String::as_str)
+    }
+
+    /// Drops a gone terminal's tokens, and saves if there were any.
+    pub fn forget_terminal(&mut self, terminal: &str) {
+        let before = self.bound.len();
+        self.bound.retain(|_, t| t != terminal);
+        if self.bound.len() != before {
+            let _ = self.save();
+        }
+    }
+
+    /// Keeps the tokens of the terminals `alive` holds, and saves if any went. At launch: a
+    /// terminal the core no longer runs may get its address back on a new one.
+    pub fn retain_terminals(&mut self, alive: impl Fn(&str) -> bool) {
+        let before = self.bound.len();
+        self.bound.retain(|_, t| alive(t));
+        if self.bound.len() != before {
+            let _ = self.save();
+        }
+    }
+
+    /// Drops every token, and saves: a clean quit stopped every terminal.
+    pub fn clear(&mut self) {
+        self.bound.clear();
+        self.issued.clear();
+        let _ = self.save();
+    }
+
+    /// Writes the bindings to a 0600 file beside the tokens file, then renames it over: a
+    /// reader never sees half a file.
+    fn save(&self) -> io::Result<()> {
+        let dir = self.file.parent().unwrap_or(Path::new("."));
+        let tmp = dir.join(format!(".{FILE}.tmp"));
+        // A file left by a run that died mid-write: `create_new` below refuses it.
+        let _ = std::fs::remove_file(&tmp);
+        let mut out = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        let json = serde_json::to_vec(&self.bound).map_err(io::Error::other)?;
+        out.write_all(&json)?;
+        out.sync_all()?;
+        std::fs::rename(&tmp, &self.file)
+    }
+}
+
+/// 32 bytes from the system's random source, in lower-case hex.
+fn random_hex() -> String {
+    let mut bytes = [0u8; 32];
+    // The system's random source does not fail on macOS: a token with no randomness would let
+    // any process act as a pane, so failing here stops rather than going on.
+    getrandom::fill(&mut bytes).expect("the system's random source");
+    bytes.iter().fold(String::with_capacity(64), |mut hex, b| {
+        let _ = write!(hex, "{b:02x}");
+        hex
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    use super::*;
+
+    #[test]
+    fn reload_keeps_bindings() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join(FILE);
+        let mut tokens = Tokens::load(file.clone());
+        let token = tokens.issue();
+        tokens.bind(&token, "t1").unwrap();
+        let reloaded = Tokens::load(file);
+        assert_eq!(reloaded.terminal_of(&token), Some("t1"));
+    }
+
+    #[test]
+    fn file_is_0600() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join(FILE);
+        let mut tokens = Tokens::load(file.clone());
+        let token = tokens.issue();
+        tokens.bind(&token, "t1").unwrap();
+        let mode = std::fs::metadata(&file).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        let leftovers: Vec<_> = std::fs::read_dir(tmp.path()).unwrap().collect();
+        assert_eq!(leftovers.len(), 1, "no temporary file left");
+    }
+
+    #[test]
+    fn unknown_token_is_none() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut tokens = Tokens::load(tmp.path().join(FILE));
+        let issued = tokens.issue();
+        assert_eq!(tokens.terminal_of(&issued), None, "issued is not bound");
+        assert_eq!(tokens.terminal_of("owner"), None);
+        assert_eq!(tokens.terminal_of(""), None);
+    }
+
+    #[test]
+    fn tokens_are_64_hex_and_distinct() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut tokens = Tokens::load(tmp.path().join(FILE));
+        let (a, b) = (tokens.issue(), tokens.issue());
+        assert_eq!(a.len(), 64);
+        assert!(a.bytes().all(|c| c.is_ascii_hexdigit()));
+        assert_ne!(a, b);
+    }
+
+    #[test]
+    fn bad_file_is_empty() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join(FILE);
+        std::fs::write(&file, "not json").unwrap();
+        let mut tokens = Tokens::load(file);
+        let token = tokens.issue();
+        tokens.bind(&token, "t1").unwrap();
+        assert_eq!(tokens.terminal_of(&token), Some("t1"));
+    }
+
+    #[test]
+    fn bind_needs_an_issued_token() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut tokens = Tokens::load(tmp.path().join(FILE));
+        assert!(tokens.bind("made-up", "t1").is_err());
+        assert_eq!(tokens.terminal_of("made-up"), None);
+        let token = tokens.issue();
+        tokens.discard(&token);
+        assert!(tokens.bind(&token, "t1").is_err(), "a discarded token");
+    }
+
+    #[test]
+    fn forget_and_clear_reach_the_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join(FILE);
+        let mut tokens = Tokens::load(file.clone());
+        let (a, b) = (tokens.issue(), tokens.issue());
+        tokens.bind(&a, "t1").unwrap();
+        tokens.bind(&b, "t2").unwrap();
+        tokens.forget_terminal("t1");
+        let reloaded = Tokens::load(file.clone());
+        assert_eq!(reloaded.terminal_of(&a), None);
+        assert_eq!(reloaded.terminal_of(&b), Some("t2"));
+        let c = tokens.issue();
+        tokens.bind(&c, "t3").unwrap();
+        tokens.retain_terminals(|t| t == "t3");
+        assert_eq!(
+            Tokens::load(file.clone()).terminal_of(&b),
+            None,
+            "t2 is gone"
+        );
+        assert_eq!(Tokens::load(file.clone()).terminal_of(&c), Some("t3"));
+        tokens.clear();
+        assert_eq!(tokens.terminal_of(&c), None);
+        assert_eq!(Tokens::load(file.clone()).terminal_of(&c), None);
+        let left = std::fs::read_to_string(&file).unwrap();
+        assert!(!left.contains(&c), "no token left in the file");
+    }
+}

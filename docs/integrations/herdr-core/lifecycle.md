@@ -77,6 +77,19 @@ and others read `XDG_CONFIG_HOME`: to check before setting them.
   `[[ "$TERM_PROGRAM" == "ghostty" ]] && exec tmux new-session`. Such a profile tells sh1ft apart
   with `SH1FT_TERMINAL=1`, which sh1ft sets on every shell it opens:
   `[[ -z "$SH1FT_TERMINAL" ]]`.
+- Every shell sh1ft opens (new tab, split, pin recipe) also gets the local API's variables
+  (`api::shell_env`): `SH1FT_SOCKET` (`<run folder>/api.sock`), `SH1FT_TOKEN` (32 random bytes
+  in hex, its own) and `PATH=<run folder>/bin:<login PATH>`. At launch sh1ft links
+  `<run folder>/bin/sh1ft` to `Contents/Helpers/bin/sh1ft-cli`, or to `sh1ft-cli` beside the
+  executable in a dev build (left dangling while that binary is not built). A login shell's
+  `path_helper` moves the system folders ahead of `<run folder>/bin`; `sh1ft` is still found,
+  no system folder has one. Terminals sh1ft did not start (adopted) get no token.
+- The tokens (`api::tokens`) map token to terminal in `<run folder>/api-tokens.json`, 0600,
+  written through a temporary file and a rename. A token is issued before `terminal.run`, bound
+  to the address it returns, dropped if it fails. A pane that goes drops its terminal's tokens;
+  a clean quit clears them all after the stop, before `clean-quit`. After a crash the file
+  keeps the tokens of the terminals the core still runs (reattached shells still hold theirs);
+  the others go at launch, so a new core reusing an address never inherits an old token.
 - A test that is killed (a hung mutation run) skips its `Drop` and leaves its isolated core
   running under `/tmp/hc*`: stop it with that folder's `HC_SOCKET`, `HC_SESSION` (the name under
   `state/herdr-core/`) and `XDG_STATE_HOME`, then `herdr-core server stop`.

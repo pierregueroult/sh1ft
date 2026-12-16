@@ -1,10 +1,13 @@
 //! The window's root: shown at once, it connects to the core in the background, then holds the
 //! workspace (or says why it could not).
 
-use std::path::PathBuf;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 
 use gpui::{App, Context, Entity, Window, div, prelude::*};
 
+use crate::api::shell_env::{ShellEnv, link_cli};
+use crate::api::tokens::{self, ApiTokens, Tokens};
 use crate::core::{CorePaths, ensure_core, hc_binary, login_env, run_dir, take_clean_quit};
 use crate::settings::AgentPath;
 use crate::window::{CoreLaunch, WindowSettings, WorkspaceWindow};
@@ -36,8 +39,20 @@ impl Root {
                 .map(PathBuf::from)
                 .unwrap_or_else(|| paths.root.clone());
             let path = env.get("PATH").cloned();
+            // The terminals the tokens may stand for: none after a clean quit; after a crash,
+            // those the core still runs (unknown if it cannot say: all kept).
+            let alive: Option<HashSet<String>> = if clean_quit {
+                Some(HashSet::new())
+            } else {
+                client
+                    .list(true)
+                    .await
+                    .ok()
+                    .map(|list| list.into_iter().map(|t| t.address).collect())
+            };
+            let api = pane_api(&run_dir(&paths), path.clone(), alive.as_ref());
             let core = CoreLaunch { bin, paths, env };
-            anyhow::Ok((client, core, shell, home, path, clean_quit))
+            anyhow::Ok((client, core, shell, home, path, clean_quit, api))
         });
         // Light and dark follow the system; a config edited elsewhere applies when the window
         // comes back to the front.
@@ -61,11 +76,13 @@ impl Root {
             let result = connecting.await;
             let _ = this.update_in(cx, |root, window, cx| {
                 root.state = match result {
-                    Ok((client, core, shell, home, path, clean_quit)) => {
+                    Ok((client, core, shell, home, path, clean_quit, (shell_env, tokens))) => {
                         // Agents are found where the login shell finds them.
                         if let Some(path) = path {
                             cx.set_global(AgentPath(path.into()));
                         }
+                        cx.set_global(shell_env);
+                        cx.set_global(tokens);
                         let ui_path = core.paths.root.join("ui.json");
                         let mut workspace = Workspace::load(&ui_path);
                         if clean_quit {
@@ -93,6 +110,28 @@ impl Root {
         }
     }
 }
+
+/// What the panes need to reach the API, in the run folder `run` (made private by the core's
+/// start): the `sh1ft` link, the shells' variables, and the tokens kept by the last run, less
+/// those of terminals not `alive`.
+fn pane_api(
+    run: &Path,
+    path: Option<String>,
+    alive: Option<&HashSet<String>>,
+) -> (ShellEnv, ApiTokens) {
+    let path = path.unwrap_or_else(|| FALLBACK_PATH.to_owned());
+    let shell_env = ShellEnv::new(run, path);
+    // A missing command only makes `sh1ft` unknown in the panes: never a reason not to start.
+    let _ = link_cli(&shell_env.bin_dir);
+    let mut tokens = Tokens::load(run.join(tokens::FILE));
+    if let Some(alive) = alive {
+        tokens.retain_terminals(|t| alive.contains(t));
+    }
+    (shell_env, ApiTokens::new(tokens))
+}
+
+/// The system's own folders, for a login environment without `PATH`.
+const FALLBACK_PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
 
 impl Root {
     /// A root already holding its workspace (tests start their own core).
