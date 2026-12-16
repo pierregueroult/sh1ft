@@ -40,8 +40,9 @@ its branch, its status, its diff), not a pane: the terminal becomes the place wh
   closing someone else's merge request, a public comment on GitLab: all ask first.
 - **Opening a merge request includes committing and pushing the task's own branch** (owner's
   choice, 2026-12-16): an agent can go from its work to an open merge request alone, since the
-  merge request is where the owner reviews before merging. Never a push to the default branch,
-  never a force push.
+  merge request is where the owner reviews before merging. The agent commits with `git` itself;
+  sh1ft's merge request tool pushes and opens but never commits for it (owner's choice, same day).
+  Never a push to the default branch, never a force push.
 - A capability that only an agent, or only the UI, can reach.
 
 ## Constraints
@@ -52,7 +53,7 @@ its branch, its status, its diff), not a pane: the terminal becomes the place wh
 - The client speaks the herdr-core protocol itself and never links the crate
   ([0002](../../architecture/decisions/0002-client-speaks-the-core-protocol.md)).
 - herdr-core already lets a terminal start child terminals (`parent`, `children_of`), label them
-  (`labels`), send them input (`input`) and subscribe to their events (`events.subscribe`). The
+  (`labels`), send them input (`terminal.send`) and subscribe to their events (`events.subscribe`). The
   coordinator builds on that; sh1ft adds what the core lacks (diff, merge request, browser, UI).
 
 ## Lifecycle change (new architecture decision)
@@ -136,3 +137,7 @@ Each workstream gets its own design in `docs/superpowers/specs/` before it is bu
 - Whether a task always gets its own worktree.
 - How the coordinator's trust rule is enforced (by sh1ft's API refusing the gestures, not only by
   the coordinator's prompt).
+- The caller's identity must be proven, not declared: any process of the same user can reach the
+  socket, and a pane must not be able to claim to be the owner. Candidates: a per-pane token that
+  sh1ft injects into the shell's environment, or the caller's PID through `LOCAL_PEERPID`; the
+  socket stays in a 0700 folder.
