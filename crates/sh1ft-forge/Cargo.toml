@@ -1,0 +1,25 @@
+[package]
+name = "sh1ft-forge"
+version = "0.0.0"
+edition.workspace = true
+publish.workspace = true
+description = "GitLab merge requests, remote parsing and token storage"
+
+[features]
+# Exposes `GitLab::with_base` (plain http allowed) to integration tests.
+testing = []
+
+[dependencies]
+percent-encoding = "2.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_norway = "0.9"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider", "platform-verifier"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+security-framework = "3.7"
+
+[dev-dependencies]
+sh1ft-forge = { path = ".", features = ["testing"] }
+tempfile = "3"
