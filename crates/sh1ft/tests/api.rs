@@ -413,10 +413,14 @@ mod app {
     use std::process::Command;
     use std::sync::{Arc, Mutex, Once};
 
-    use sh1ft::api::handlers::{AppHandler, UI_QUEUE, UiRequest, not_available};
+    use std::os::unix::fs::PermissionsExt;
+
+    use sh1ft::api::handlers::{AppHandler, UI_QUEUE, UiRequest};
+    use sh1ft::api::mr::ForgeAccess;
     use sh1ft::api::server::{ServerHandle, serve};
     use sh1ft::api::tokens::{FILE, Tokens};
-    use sh1ft_api::{Call, DiffGetResult, ErrorCode, Response};
+    use sh1ft_api::{ApiError, Call, DiffGetResult, ErrorCode, MrOpenResult, Response};
+    use sh1ft_forge::{MemoryStore, TokenStore};
 
     use super::{call, code};
 
@@ -489,8 +493,29 @@ mod app {
         _server: ServerHandle,
     }
 
+    /// What the stub window answers a diff view request: it has no view to open.
+    fn not_available() -> ApiError {
+        ApiError {
+            code: ErrorCode::Internal,
+            message: "not available yet".into(),
+        }
+    }
+
     /// The app's handler on a socket, with a window that says `t1` runs, spawned in `spawn`.
     fn start(spawn: impl Fn(&Path) -> Option<PathBuf>) -> App {
+        start_with_forge(spawn, no_forge())
+    }
+
+    /// No token for any host, and no GitLab to reach.
+    fn no_forge() -> ForgeAccess {
+        ForgeAccess {
+            store: Arc::new(MemoryStore::new()),
+            connect: Arc::new(|_, _| Err(sh1ft_forge::ForgeError::Network)),
+        }
+    }
+
+    /// As [`start`], the handler reaching GitLab through `forge`.
+    fn start_with_forge(spawn: impl Fn(&Path) -> Option<PathBuf>, forge: ForgeAccess) -> App {
         isolate();
         let dir = tempfile::tempdir().unwrap();
         let socket = dir.path().join("api.sock");
@@ -512,16 +537,13 @@ mod app {
                     UiRequest::DiffShow { reply, .. } => {
                         let _ = reply.send(Err(not_available()));
                     }
-                    UiRequest::MrOpen { reply, .. } => {
-                        let _ = reply.send(Err(not_available()));
-                    }
                 }
             }
         });
         let server = serve(
             socket.clone(),
             tokens.clone(),
-            Arc::new(AppHandler::new(ui, tokens.clone())),
+            Arc::new(AppHandler::new(ui, tokens.clone(), forge)),
         )
         .unwrap();
         App {
@@ -550,6 +572,29 @@ mod app {
                 &self.token,
                 Call::DiffShow {
                     cwd: cwd.to_path_buf(),
+                },
+            )
+        }
+
+        fn mr_open(&self, cwd: &Path) -> Response {
+            self.mr_open_with(cwd, None, None, false)
+        }
+
+        fn mr_open_with(
+            &self,
+            cwd: &Path,
+            title: Option<&str>,
+            description: Option<&str>,
+            draft: bool,
+        ) -> Response {
+            call(
+                &self.socket,
+                &self.token,
+                Call::MrOpen {
+                    cwd: cwd.to_path_buf(),
+                    title: title.map(str::to_owned),
+                    description: description.map(str::to_owned),
+                    draft,
                 },
             )
         }
@@ -738,5 +783,562 @@ mod app {
             Some(ErrorCode::DetachedHead),
             "{response:?}"
         );
+    }
+
+    // `mr.open` against a bare `origin` and a GitLab stub on 127.0.0.1; tokens in memory.
+
+    const HOST: &str = "gitlab.example.invalid";
+    const PROJECT: &str = "hotel-vaulnaire/demo";
+    const GITLAB_TOKEN: &str = "glpat-vaulnaire-test";
+
+    /// A clone of a bare `origin`, `main` pushed, then a branch `fix-rooms` with one commit and
+    /// a clean tree. `origin` fetches from `https://HOST/PROJECT.git` and pushes to
+    /// `ssh://git@HOST/PROJECT.git`, the same project; a fake `ssh` (`core.sshCommand`) serves
+    /// that push from the bare folder.
+    fn mr_repo(parent: &Path) -> PathBuf {
+        let bare = parent.join("origin.git");
+        git(
+            parent,
+            &["init", "-q", "--bare", "-b", "main", "origin.git"],
+        );
+        let ssh = parent.join("fake-ssh");
+        std::fs::write(
+            &ssh,
+            format!(
+                "#!/bin/sh\nfor last; do :; done\ncase \"$last\" in\n  git-receive-pack*) exec git receive-pack '{0}' ;;\n  git-upload-pack*) exec git upload-pack '{0}' ;;\nesac\nexit 1\n",
+                bare.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = parent.join("hotel-vaulnaire-demo");
+        std::fs::create_dir(&path).unwrap();
+        git(&path, &["init", "-q", "-b", "main"]);
+        git(&path, &["config", "core.sshCommand", ssh.to_str().unwrap()]);
+        git(&path, &["config", "ssh.variant", "simple"]);
+        std::fs::write(path.join("rooms.txt"), "Chambre 11\n").unwrap();
+        git(&path, &["add", "-A"]);
+        git(&path, &["commit", "-q", "-m", "list the rooms"]);
+        let url = format!("https://{HOST}/{PROJECT}.git");
+        git(&path, &["remote", "add", "origin", &url]);
+        let push_url = format!("ssh://git@{HOST}/{PROJECT}.git");
+        git(&path, &["config", "remote.origin.pushurl", &push_url]);
+        git(&path, &["push", "-q", "-u", "origin", "main"]);
+        git(
+            &path,
+            &[
+                "symbolic-ref",
+                "refs/remotes/origin/HEAD",
+                "refs/remotes/origin/main",
+            ],
+        );
+        git(&path, &["checkout", "-q", "-b", "fix-rooms"]);
+        std::fs::write(path.join("rooms.txt"), "Chambre 11\nChambre 12\n").unwrap();
+        git(&path, &["commit", "-q", "-am", "add room 12"]);
+        path
+    }
+
+    /// Every ref of `dir` and where it points.
+    fn refs(dir: &Path) -> String {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["for-each-ref", "--format=%(refname) %(objectname)"])
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    fn rev(dir: &Path, rev: &str) -> Option<String> {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["rev-parse", "-q", "--verify", rev])
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .unwrap();
+        out.status
+            .success()
+            .then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+    }
+
+    /// HEAD, the index and the work tree's status: what `mr.open` must never change.
+    fn snapshot(dir: &Path) -> (Option<String>, String, String) {
+        let read = |args: &[&str]| {
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(args)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+        (
+            rev(dir, "HEAD"),
+            read(&["ls-files", "--stage"]),
+            read(&["status", "--porcelain", "--untracked-files=all"]),
+        )
+    }
+
+    /// GitLab's API, as far as `mr.open` calls it: the project (its default branch), the open
+    /// merge requests by source branch, a creation. Refuses any other token.
+    #[derive(Clone, Default)]
+    struct StubGitLab {
+        base: String,
+        /// The body of each creation, in order.
+        created: Arc<Mutex<Vec<serde_json::Value>>>,
+        /// The project's default branch, `main` unless a test says otherwise.
+        default_branch: Arc<Mutex<String>>,
+        /// Every request's first line, in order.
+        requests: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl StubGitLab {
+        fn start() -> StubGitLab {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let stub = StubGitLab {
+                base: format!("http://{}/api/v4", listener.local_addr().unwrap()),
+                created: Arc::default(),
+                default_branch: Arc::new(Mutex::new("main".into())),
+                requests: Arc::default(),
+            };
+            let created = stub.created.clone();
+            let default_branch = stub.default_branch.clone();
+            let requests = stub.requests.clone();
+            std::thread::spawn(move || {
+                for stream in listener.incoming() {
+                    let Ok(mut stream) = stream else { return };
+                    let (head, body) = read_http(&mut stream);
+                    let first = head.lines().next().unwrap_or_default().to_owned();
+                    requests.lock().unwrap().push(first);
+                    let default = default_branch.lock().unwrap().clone();
+                    let (status, reply) = answer_gitlab(&head, &body, &created, &default);
+                    let response = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                        reply.len()
+                    );
+                    let _ = std::io::Write::write_all(&mut stream, response.as_bytes());
+                }
+            });
+            stub
+        }
+
+        fn forge(&self, token: Option<&str>) -> ForgeAccess {
+            let store = Arc::new(MemoryStore::new());
+            if let Some(token) = token {
+                store.set(HOST, token).unwrap();
+            }
+            let base = self.base.clone();
+            ForgeAccess {
+                store,
+                connect: Arc::new(move |host, token| {
+                    assert_eq!(host, HOST, "the host comes from origin");
+                    sh1ft_forge::GitLab::with_base(&base, token)
+                }),
+            }
+        }
+
+        fn created(&self) -> Vec<serde_json::Value> {
+            self.created.lock().unwrap().clone()
+        }
+
+        fn requests(&self) -> Vec<String> {
+            self.requests.lock().unwrap().clone()
+        }
+    }
+
+    fn mr_url(n: usize) -> String {
+        format!("https://{HOST}/{PROJECT}/-/merge_requests/{n}")
+    }
+
+    fn answer_gitlab(
+        head: &str,
+        body: &str,
+        created: &Mutex<Vec<serde_json::Value>>,
+        default_branch: &str,
+    ) -> (&'static str, String) {
+        let authorized = head
+            .lines()
+            .any(|l| l.eq_ignore_ascii_case(&format!("private-token: {GITLAB_TOKEN}")));
+        if !authorized {
+            return (
+                "401 Unauthorized",
+                r#"{"message":"401 Unauthorized"}"#.into(),
+            );
+        }
+        let mut created = created.lock().unwrap();
+        if head.starts_with("POST ") {
+            created.push(serde_json::from_str(body).unwrap());
+            let n = created.len();
+            let mr = serde_json::json!({
+                "web_url": mr_url(n), "source_project_id": 1, "target_project_id": 1,
+            });
+            return ("201 Created", mr.to_string());
+        }
+        // `GET <path>[?<query>] HTTP/1.1`
+        let target = head
+            .lines()
+            .next()
+            .and_then(|l| l.split(' ').nth(1))
+            .unwrap_or_default();
+        let (path, query) = target.split_once('?').unwrap_or((target, ""));
+        if !path.ends_with("/merge_requests") {
+            let project = serde_json::json!({ "id": 1, "default_branch": default_branch });
+            return ("200 OK", project.to_string());
+        }
+        // Each parameter on its own, in any order.
+        let param = |name: &str| {
+            query
+                .split('&')
+                .find_map(|pair| pair.strip_prefix(name)?.strip_prefix('='))
+                .map(str::to_owned)
+        };
+        let source = param("source_branch");
+        let opened = param("state").as_deref() == Some("opened");
+        let open: Vec<serde_json::Value> = created
+            .iter()
+            .enumerate()
+            .filter(|(_, mr)| opened && source.as_deref() == mr["source_branch"].as_str())
+            .map(|(i, _)| {
+                serde_json::json!({
+                    "web_url": mr_url(i + 1), "source_project_id": 1, "target_project_id": 1,
+                })
+            })
+            .collect();
+        ("200 OK", serde_json::Value::from(open).to_string())
+    }
+
+    fn read_http(stream: &mut std::net::TcpStream) -> (String, String) {
+        let mut data = Vec::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            let n = std::io::Read::read(stream, &mut buf).unwrap_or(0);
+            data.extend_from_slice(&buf[..n]);
+            let text = String::from_utf8_lossy(&data).into_owned();
+            if let Some(end) = text.find("\r\n\r\n") {
+                let length = text[..end]
+                    .lines()
+                    .find_map(|l| {
+                        l.to_ascii_lowercase()
+                            .strip_prefix("content-length:")
+                            .map(|v| v.trim().parse::<usize>().unwrap())
+                    })
+                    .unwrap_or(0);
+                if data.len() >= end + 4 + length {
+                    return (text[..end].to_owned(), text[end + 4..].to_owned());
+                }
+            }
+            if n == 0 {
+                return (text, String::new());
+            }
+        }
+    }
+
+    fn opened(response: Response) -> MrOpenResult {
+        assert!(response.error.is_none(), "{response:?}");
+        serde_json::from_value(response.result.unwrap()).unwrap()
+    }
+
+    #[test]
+    fn mr_open_refuses_default_branch() {
+        let stub = StubGitLab::start();
+        let app = start_with_forge(|dir| Some(mr_repo(dir)), stub.forge(Some(GITLAB_TOKEN)));
+        let repo = app.dir.path().join("hotel-vaulnaire-demo");
+        git(&repo, &["checkout", "-q", "main"]);
+        let response = app.mr_open(&repo);
+        assert_eq!(
+            code(&response),
+            Some(ErrorCode::DefaultBranch),
+            "{response:?}"
+        );
+        assert!(stub.created().is_empty());
+    }
+
+    #[test]
+    fn mr_open_refuses_dirty_tree() {
+        let stub = StubGitLab::start();
+        let app = start_with_forge(|dir| Some(mr_repo(dir)), stub.forge(Some(GITLAB_TOKEN)));
+        let repo = app.dir.path().join("hotel-vaulnaire-demo");
+        std::fs::write(repo.join("spa.txt"), "Spa\n").unwrap();
+        let response = app.mr_open(&repo);
+        assert_eq!(
+            code(&response),
+            Some(ErrorCode::UncommittedChanges),
+            "{response:?}"
+        );
+        let bare = app.dir.path().join("origin.git");
+        assert_eq!(rev(&bare, "refs/heads/fix-rooms"), None, "nothing pushed");
+        assert!(stub.created().is_empty());
+    }
+
+    #[test]
+    fn mr_open_refuses_no_token() {
+        let stub = StubGitLab::start();
+        let app = start_with_forge(|dir| Some(mr_repo(dir)), stub.forge(None));
+        let repo = app.dir.path().join("hotel-vaulnaire-demo");
+        let response = app.mr_open(&repo);
+        let error = response.error.clone().unwrap();
+        assert_eq!(error.code, ErrorCode::NoForgeToken, "{response:?}");
+        assert!(error.message.contains(HOST), "{}", error.message);
+        assert!(error.message.contains("Settings"), "{}", error.message);
+        assert!(!error.message.contains("glab"), "{}", error.message);
+        let bare = app.dir.path().join("origin.git");
+        assert_eq!(rev(&bare, "refs/heads/fix-rooms"), None, "nothing pushed");
+    }
+
+    #[test]
+    fn mr_open_pushes_and_creates() {
+        let stub = StubGitLab::start();
+        let app = start_with_forge(|dir| Some(mr_repo(dir)), stub.forge(Some(GITLAB_TOKEN)));
+        let repo = app.dir.path().join("hotel-vaulnaire-demo");
+        let result = opened(app.mr_open(&repo));
+        assert_eq!(result.url, mr_url(1));
+        assert!(result.created);
+        assert_eq!(result.project, format!("{HOST}/{PROJECT}"));
+        let bare = app.dir.path().join("origin.git");
+        assert_eq!(rev(&bare, "refs/heads/fix-rooms"), rev(&repo, "HEAD"));
+        let created = stub.created();
+        assert_eq!(created.len(), 1);
+        assert_eq!(created[0]["source_branch"], "fix-rooms");
+        assert_eq!(created[0]["target_branch"], "main");
+        assert_eq!(
+            created[0]["title"], "add room 12",
+            "the only commit's subject"
+        );
+        assert_eq!(created[0]["description"], "- add room 12");
+    }
+
+    #[test]
+    fn mr_open_twice_returns_same_url() {
+        let stub = StubGitLab::start();
+        let app = start_with_forge(|dir| Some(mr_repo(dir)), stub.forge(Some(GITLAB_TOKEN)));
+        let repo = app.dir.path().join("hotel-vaulnaire-demo");
+        // Counts the pushes.
+        let pushes = app.dir.path().join("pushes.log");
+        let hook = repo.join(".git/hooks/pre-push");
+        std::fs::write(
+            &hook,
+            format!("#!/bin/sh\necho push >> '{}'\n", pushes.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let count = || {
+            std::fs::read_to_string(&pushes)
+                .unwrap_or_default()
+                .lines()
+                .count()
+        };
+        let first = opened(app.mr_open(&repo));
+        assert!(first.created);
+        assert_eq!(count(), 1);
+        let second = opened(app.mr_open(&repo));
+        assert_eq!(second.url, first.url);
+        assert!(!second.created);
+        assert_eq!(count(), 1, "up to date: no second push");
+        // A new commit: pushed, the same merge request.
+        std::fs::write(repo.join("spa.txt"), "Spa\n").unwrap();
+        git(&repo, &["add", "spa.txt"]);
+        git(&repo, &["commit", "-q", "-m", "add the spa"]);
+        let third = opened(app.mr_open(&repo));
+        assert_eq!(third.url, first.url);
+        assert!(!third.created);
+        assert_eq!(count(), 2);
+        let bare = app.dir.path().join("origin.git");
+        assert_eq!(rev(&bare, "refs/heads/fix-rooms"), rev(&repo, "HEAD"));
+        assert_eq!(stub.created().len(), 1);
+    }
+
+    #[test]
+    fn mr_open_never_commits() {
+        let stub = StubGitLab::start();
+        let app = start_with_forge(|dir| Some(mr_repo(dir)), stub.forge(Some(GITLAB_TOKEN)));
+        let repo = app.dir.path().join("hotel-vaulnaire-demo");
+        // Refused with changes: none committed, none staged.
+        std::fs::write(
+            repo.join("rooms.txt"),
+            "Chambre 11\nChambre 12\nChambre 13\n",
+        )
+        .unwrap();
+        std::fs::write(repo.join("spa.txt"), "Spa\n").unwrap();
+        let before = snapshot(&repo);
+        let response = app.mr_open(&repo);
+        assert_eq!(code(&response), Some(ErrorCode::UncommittedChanges));
+        assert_eq!(snapshot(&repo), before);
+        // Clean: opened, HEAD and the index as they were.
+        git(&repo, &["checkout", "-q", "--", "rooms.txt"]);
+        std::fs::remove_file(repo.join("spa.txt")).unwrap();
+        let before = snapshot(&repo);
+        opened(app.mr_open(&repo));
+        assert_eq!(snapshot(&repo), before);
+    }
+
+    /// `origin/HEAD` names another branch and the agent sits on `main`: still refused, nothing
+    /// pushed, the bare `origin` unchanged. GitLab's default is another branch here, so only the
+    /// `main`/`master` guard stands.
+    #[test]
+    fn mr_open_refuses_spoofed_origin_head() {
+        let stub = StubGitLab::start();
+        *stub.default_branch.lock().unwrap() = "develop".into();
+        let app = start_with_forge(|dir| Some(mr_repo(dir)), stub.forge(Some(GITLAB_TOKEN)));
+        let repo = app.dir.path().join("hotel-vaulnaire-demo");
+        git(&repo, &["update-ref", "refs/remotes/origin/foo", "HEAD"]);
+        git(
+            &repo,
+            &[
+                "symbolic-ref",
+                "refs/remotes/origin/HEAD",
+                "refs/remotes/origin/foo",
+            ],
+        );
+        git(&repo, &["checkout", "-q", "main"]);
+        std::fs::write(repo.join("spa.txt"), "Spa\n").unwrap();
+        git(&repo, &["add", "spa.txt"]);
+        git(&repo, &["commit", "-q", "-m", "add the spa"]);
+        let bare = app.dir.path().join("origin.git");
+        let before = refs(&bare);
+        let response = app.mr_open(&repo);
+        assert_eq!(
+            code(&response),
+            Some(ErrorCode::DefaultBranch),
+            "{response:?}"
+        );
+        assert_eq!(refs(&bare), before, "nothing pushed");
+        assert_eq!(
+            stub.requests(),
+            Vec::<String>::new(),
+            "refused before GitLab"
+        );
+    }
+
+    /// GitLab names the task's branch as the project's default: refused before any push.
+    #[test]
+    fn mr_open_refuses_remote_default_branch() {
+        let stub = StubGitLab::start();
+        *stub.default_branch.lock().unwrap() = "fix-rooms".into();
+        let app = start_with_forge(|dir| Some(mr_repo(dir)), stub.forge(Some(GITLAB_TOKEN)));
+        let repo = app.dir.path().join("hotel-vaulnaire-demo");
+        let bare = app.dir.path().join("origin.git");
+        let before = refs(&bare);
+        let response = app.mr_open(&repo);
+        assert_eq!(
+            code(&response),
+            Some(ErrorCode::DefaultBranch),
+            "{response:?}"
+        );
+        assert_eq!(refs(&bare), before, "nothing pushed");
+        let requests = stub.requests();
+        assert_eq!(requests.len(), 1, "only the project read: {requests:?}");
+        assert!(requests[0].starts_with("GET /api/v4/projects/hotel-vaulnaire%2Fdemo "));
+    }
+
+    /// The merge request targets the default branch GitLab names, not the local one.
+    #[test]
+    fn mr_open_targets_gitlab_default_branch() {
+        let stub = StubGitLab::start();
+        *stub.default_branch.lock().unwrap() = "trunk".into();
+        let app = start_with_forge(|dir| Some(mr_repo(dir)), stub.forge(Some(GITLAB_TOKEN)));
+        let repo = app.dir.path().join("hotel-vaulnaire-demo");
+        opened(app.mr_open(&repo));
+        assert_eq!(stub.created()[0]["target_branch"], "trunk");
+    }
+
+    /// `origin` pushes to another project than it fetches from: refused, both named.
+    #[test]
+    fn mr_open_refuses_another_push_project() {
+        let stub = StubGitLab::start();
+        let app = start_with_forge(|dir| Some(mr_repo(dir)), stub.forge(Some(GITLAB_TOKEN)));
+        let repo = app.dir.path().join("hotel-vaulnaire-demo");
+        let other = format!("ssh://git@{HOST}/auberge-de-marnegrise/demo.git");
+        git(&repo, &["config", "remote.origin.pushurl", &other]);
+        let bare = app.dir.path().join("origin.git");
+        let before = refs(&bare);
+        let response = app.mr_open(&repo);
+        let error = response.error.clone().unwrap();
+        assert_eq!(error.code, ErrorCode::NoOrigin, "{response:?}");
+        assert!(
+            error.message.contains(&format!("{HOST}/{PROJECT}")),
+            "{}",
+            error.message
+        );
+        assert!(
+            error
+                .message
+                .contains(&format!("{HOST}/auberge-de-marnegrise/demo")),
+            "{}",
+            error.message
+        );
+        assert_eq!(refs(&bare), before);
+        assert!(stub.created().is_empty());
+    }
+
+    /// `--title`, `--description` and `--draft` reach GitLab as sent; a blank description is
+    /// none.
+    #[test]
+    fn mr_open_flags_reach_gitlab() {
+        let stub = StubGitLab::start();
+        let app = start_with_forge(|dir| Some(mr_repo(dir)), stub.forge(Some(GITLAB_TOKEN)));
+        let repo = app.dir.path().join("hotel-vaulnaire-demo");
+        opened(app.mr_open_with(&repo, Some("Rooms of the spa"), Some("Adds room 12."), true));
+        let created = stub.created();
+        assert_eq!(created[0]["title"], "Draft: Rooms of the spa");
+        assert_eq!(created[0]["description"], "Adds room 12.");
+
+        git(&repo, &["checkout", "-q", "-b", "fix-spa"]);
+        std::fs::write(repo.join("spa.txt"), "Spa\n").unwrap();
+        git(&repo, &["add", "spa.txt"]);
+        git(&repo, &["commit", "-q", "-m", "add the spa"]);
+        opened(app.mr_open_with(&repo, Some("  "), Some(" \n "), false));
+        let created = stub.created();
+        assert_eq!(
+            created[1]["title"], "fix-spa",
+            "two commits: the branch's name"
+        );
+        assert_eq!(created[1]["description"], "- add room 12\n- add the spa");
+    }
+
+    /// While a merge request is at work for the task, a second is refused `busy`; once it ends,
+    /// the next goes through.
+    #[test]
+    fn mr_open_one_at_a_time_per_task() {
+        let stub = StubGitLab::start();
+        let app = start_with_forge(|dir| Some(mr_repo(dir)), stub.forge(Some(GITLAB_TOKEN)));
+        let repo = app.dir.path().join("hotel-vaulnaire-demo");
+        // The push waits for `go`, after saying it started.
+        let started = app.dir.path().join("started");
+        let go = app.dir.path().join("go");
+        let hook = repo.join(".git/hooks/pre-push");
+        std::fs::write(
+            &hook,
+            format!(
+                "#!/bin/sh\ntouch '{}'\nwhile [ ! -e '{}' ]; do sleep 0.05; done\n",
+                started.display(),
+                go.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let first = std::thread::scope(|scope| {
+            let first = scope.spawn(|| app.mr_open(&repo));
+            let since = std::time::Instant::now();
+            while !started.exists() {
+                assert!(since.elapsed() < std::time::Duration::from_secs(20));
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            let second = app.mr_open(&repo);
+            assert_eq!(code(&second), Some(ErrorCode::Busy), "{second:?}");
+            std::fs::write(&go, "").unwrap();
+            first.join().unwrap()
+        });
+        let first = opened(first);
+        assert!(first.created);
+        let again = opened(app.mr_open(&repo));
+        assert_eq!(again.url, first.url);
     }
 }

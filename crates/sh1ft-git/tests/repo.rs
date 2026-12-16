@@ -454,6 +454,19 @@ fn push_refuses_default_branch() {
     assert_eq!(refs, "");
 }
 
+/// `master` is never pushed, even when the default branch is named otherwise.
+#[test]
+fn push_refuses_master_whatever_the_default() {
+    let repo = Repo::new(&[("a.txt", "a\n")]);
+    let bare = repo.bare_origin();
+    repo.git(&["switch", "-q", "-c", "master"]);
+    assert_eq!(
+        sh1ft_git::push(&repo.task(), "trunk"),
+        Err(GitError::DefaultBranch)
+    );
+    assert_eq!(git_in(&bare, &["for-each-ref"]), "");
+}
+
 #[test]
 fn push_without_origin_is_no_origin() {
     let repo = Repo::new(&[("a.txt", "a\n")]);
@@ -636,4 +649,27 @@ fn fsmonitor_hook_never_runs_on_reads() {
     sh1ft_git::is_dirty(&task).unwrap();
     sh1ft_git::unified(&task).unwrap();
     assert!(!marker.exists(), "the repository's fsmonitor hook ran");
+}
+
+#[test]
+fn pushed_until_a_new_commit() {
+    let repo = Repo::new(&[("a.txt", "a\n")]);
+    repo.bare_origin();
+    repo.git(&["switch", "-q", "-c", "feat"]);
+    repo.write("b.txt", "b\n");
+    repo.commit_all("add b");
+    let task = repo.task();
+    assert!(!sh1ft_git::is_pushed(&task).unwrap(), "never pushed");
+    sh1ft_git::push(&task, "main").unwrap();
+    assert!(sh1ft_git::is_pushed(&task).unwrap());
+    repo.write("c.txt", "c\n");
+    repo.commit_all("add c");
+    assert!(
+        !sh1ft_git::is_pushed(&task).unwrap(),
+        "a commit since the push"
+    );
+    assert_eq!(
+        sh1ft_git::branch_subjects(&task).unwrap(),
+        vec!["add b", "add c"]
+    );
 }

@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use futures::executor::block_on;
 use gpui::{Entity, TestAppContext, VisualTestContext};
 use sh1ft::api::handlers::{AppHandler, UI_QUEUE};
+use sh1ft::api::mr::ForgeAccess;
 use sh1ft::api::server::serve;
 use sh1ft::api::shell_env::ShellEnv;
 use sh1ft::api::tokens::{ApiTokens, FILE, Tokens};
@@ -19,6 +20,7 @@ use sh1ft::core::ensure_core;
 use sh1ft::diff::review::{Comment, format_comments};
 use sh1ft::window::{CoreLaunch, NewTab, WindowSettings, WorkspaceWindow};
 use sh1ft::workspace::Workspace;
+use sh1ft_forge::{ForgeError, MemoryStore};
 use support::{Isolated, hc_bin};
 
 /// Variables a git hook exports that would redirect `git -C` to the hook's repository.
@@ -140,7 +142,14 @@ fn sh1ft_answers_in_a_pane(cx: &mut TestAppContext) {
     let _server = serve(
         shell_env.socket.clone(),
         tokens.0.clone(),
-        Arc::new(AppHandler::new(ui, tokens.0.clone())),
+        Arc::new(AppHandler::new(
+            ui,
+            tokens.0.clone(),
+            ForgeAccess {
+                store: Arc::new(MemoryStore::new()),
+                connect: Arc::new(|_, _| Err(ForgeError::Network)),
+            },
+        )),
     )
     .unwrap();
     let settings = WindowSettings {

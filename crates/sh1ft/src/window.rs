@@ -1,5 +1,7 @@
 //! The main window: the native tab list on the left, the selected terminal in the center.
 
+mod forge;
+
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -17,7 +19,7 @@ use sh1ft_hc::HcError;
 use sh1ft_hc::{AttachRequest, Client, RunRequest, Stream, StreamEvent, SubscribeFilter};
 use sh1ft_term::{TermInput, TermIo, TerminalEvent, TerminalView, ViewOptions};
 
-use crate::api::handlers::{ApiServer, UiRequest, not_available};
+use crate::api::handlers::{ApiHandler, ApiServer, MR_DEADLINE, UiRequest};
 use crate::api::server::ServerHandle;
 use crate::api::shell_env::ShellEnv;
 use crate::api::tokens::{ApiTokens, Issued};
@@ -184,6 +186,10 @@ pub struct WorkspaceWindow {
     /// A diff pane's close held for the user's answer, its unsent comments at stake: its
     /// terminal and the question.
     close_confirm: Option<(String, String)>,
+    /// A merge request's refusal asking the owner (copy `glab`'s token, ask for a commit).
+    mr_offer: Option<diff::mr::Offer>,
+    /// The notice over the panes: a merge request's URL, or something said once.
+    banner: Option<diff::mr::Banner>,
 }
 
 /// How long the prefix waits before it shows its keys: a quick hand never sees them.
@@ -358,6 +364,8 @@ impl WorkspaceWindow {
             diffs: HashMap::new(),
             send_confirm: None,
             close_confirm: None,
+            mr_offer: None,
+            banner: None,
             prefix: cx
                 .try_global::<ConfigState>()
                 .and_then(|state| Prefix::for_config(&state.config)),
@@ -622,6 +630,7 @@ impl WorkspaceWindow {
             || self.quit_confirm.is_some()
             || self.send_confirm.is_some()
             || self.close_confirm.is_some()
+            || self.mr_offer.is_some()
             || (self.prefix_pending() && self.focused_diff().is_some())
     }
 
@@ -730,6 +739,13 @@ impl WorkspaceWindow {
         {
             self.close_confirm = None;
         }
+        if self
+            .mr_offer
+            .as_ref()
+            .is_some_and(|o| !diffs.contains_key(o.terminal()))
+        {
+            self.mr_offer = None;
+        }
         for (terminal, view) in &self.diffs {
             let pane = self.workspace.pane(terminal);
             let status = pane.and_then(|p| p.status.clone());
@@ -819,21 +835,6 @@ impl WorkspaceWindow {
             "enter" => self.answer_send(true, window, cx),
             "escape" => self.answer_send(false, window, cx),
             _ => {}
-        }
-    }
-
-    /// `m` on a diff pane: the merge request comes with the forge support; nothing while its
-    /// terminal is gone.
-    fn open_mr_focused(&mut self, cx: &mut Context<Self>) {
-        if let Some(view) = self.focused_diff().cloned() {
-            view.update(cx, |view, cx| {
-                if view.live() {
-                    view.set_notice(
-                        Some("Opening a merge request is not available yet".into()),
-                        cx,
-                    );
-                }
-            });
         }
     }
 
@@ -953,9 +954,6 @@ impl WorkspaceWindow {
                 };
                 let _ = reply.send(answer);
             }
-            UiRequest::MrOpen { reply, .. } => {
-                let _ = reply.send(Err(not_available()));
-            }
         }
     }
 
@@ -1013,8 +1011,9 @@ impl WorkspaceWindow {
         let run = self.settings.core.as_ref().map(|core| run_dir(&core.paths));
         let tokens = cx.try_global::<ApiTokens>().cloned();
         let server = cx.try_global::<ApiServer>().map(|s| s.0.clone());
+        let mr_jobs = cx.try_global::<ApiHandler>().map(|h| h.0.mr_jobs());
         cx.spawn(async move |_, cx| {
-            api_work_settled(server).await;
+            api_work_settled(server, mr_jobs).await;
             let stop = cx.background_spawn(async move { stop_everything(&client).await });
             let timer = cx.background_executor().timer(STOP_TIMEOUT);
             let stopped = matches!(future::select(stop, timer).await, Either::Left((Ok(()), _)));
@@ -1080,6 +1079,9 @@ impl WorkspaceWindow {
     /// While the palette is open every key is its own: none reaches the pane.
     fn palette_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         cx.stop_propagation();
+        if matches!(self.palette, Some(Shown::Token(_))) {
+            return self.token_key(event, window, cx);
+        }
         let key = &event.keystroke;
         let m = key.modifiers;
         if let Some(Shown::Comment(input)) = self.palette.as_mut() {
@@ -1154,6 +1156,7 @@ impl WorkspaceWindow {
             }
             Entry::OpenConfig => open_config(cx),
             Entry::Problems(_) => self.show_problems(cx),
+            Entry::AddGitLabToken => self.open_token_input(cx),
         }
     }
 
@@ -1170,6 +1173,10 @@ impl WorkspaceWindow {
         }
         if self.close_confirm.is_some() {
             self.close_confirm_key(event, window, cx);
+            return;
+        }
+        if self.mr_offer.is_some() {
+            self.offer_key(event, window, cx);
             return;
         }
         if self.confirm.is_some() {
@@ -2062,6 +2069,7 @@ impl Render for WorkspaceWindow {
                     .flatten();
                 crate::hints::corner(chip, hints, &c)
             }))
+            .children(self.banner.as_ref().map(|b| diff::mr::banner(b, &c, cx)))
             .children(self.palette.as_ref().map(|p| palette::overlay(p, &c, cx)))
             .children(
                 self.confirm
@@ -2074,6 +2082,11 @@ impl Render for WorkspaceWindow {
                 self.close_confirm
                     .as_ref()
                     .map(|(_, question)| discard_dialog(question, &c, cx)),
+            )
+            .children(
+                self.mr_offer
+                    .as_ref()
+                    .map(|offer| diff::mr::offer_dialog(offer, &c, cx)),
             )
     }
 }
@@ -2148,13 +2161,29 @@ async fn run_with_token(
 /// The longest the quit waits for the local API's work in flight.
 const API_SETTLE: Duration = Duration::from_secs(10);
 
-/// Waits for the local API's work in flight (a diff, a push) before the terminals stop, at most
-/// [`API_SETTLE`]. Without a server there is nothing to wait for.
-async fn api_work_settled(server: Option<std::sync::Arc<ServerHandle>>) {
-    if let Some(server) = server {
-        server.settled(API_SETTLE).await;
+/// Waits for the local API's work in flight (a diff, a push) before the terminals stop: at most
+/// [`API_SETTLE`], or [`MR_DEADLINE`] while a merge request is at work (`mr_jobs`, counted by
+/// the handler, so the owner's own `m` is waited on even when the socket could not be served).
+pub async fn api_work_settled(
+    server: Option<std::sync::Arc<ServerHandle>>,
+    mr_jobs: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
+) {
+    let start = std::time::Instant::now();
+    loop {
+        let mrs = mr_jobs
+            .as_ref()
+            .map_or(0, |n| n.load(std::sync::atomic::Ordering::SeqCst));
+        let requests = server.as_ref().map_or(0, |s| s.in_flight());
+        let deadline = if mrs > 0 { MR_DEADLINE } else { API_SETTLE };
+        if mrs + requests == 0 || start.elapsed() >= deadline {
+            return;
+        }
+        smol::Timer::after(SETTLE_POLL).await;
     }
 }
+
+/// How often the quit looks at the local API's work.
+const SETTLE_POLL: Duration = Duration::from_millis(20);
 
 /// What the quit asks while `busy` agents work.
 pub fn quit_question(busy: usize) -> String {
@@ -2168,7 +2197,7 @@ pub fn quit_question(busy: usize) -> String {
 const PREVIEW_LINES: usize = 5;
 
 /// One of a dialog's two answers; the primary one is the accent.
-fn dialog_button(
+pub(crate) fn dialog_button(
     c: &theme::Chrome,
     id: &'static str,
     label: &'static str,
@@ -2187,7 +2216,7 @@ fn dialog_button(
 }
 
 /// A modal question over the window: `content`, then the answers on the right.
-fn dialog(
+pub(crate) fn dialog(
     c: &theme::Chrome,
     content: Div,
     cancel: impl IntoElement,

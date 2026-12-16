@@ -7,11 +7,13 @@ use std::sync::Arc;
 
 use gpui::{App, Context, Entity, Window, div, prelude::*};
 
-use crate::api::handlers::{ApiServer, AppHandler, UI_QUEUE, UiRequest};
+use crate::api::handlers::{ApiHandler, ApiServer, AppHandler, UI_QUEUE, UiRequest};
+use crate::api::mr::{ForgeAccess, ForgeTokens};
 use crate::api::server::{ServerHandle, serve};
 use crate::api::shell_env::{ShellEnv, link_cli};
 use crate::api::tokens::{self, ApiTokens, Tokens};
 use crate::core::{CorePaths, ensure_core, hc_binary, login_env, run_dir, take_clean_quit};
+use crate::diff::mr::Banner;
 use crate::settings::AgentPath;
 use crate::window::{CoreLaunch, WindowSettings, WorkspaceWindow};
 use crate::workspace::Workspace;
@@ -55,18 +57,26 @@ impl Root {
             };
             let (shell_env, tokens) = pane_api(&run_dir(&paths), path.clone(), alive.as_ref());
             let (ui, requests) = smol::channel::bounded(UI_QUEUE);
+            let forge = ForgeAccess::system();
+            let forge_tokens = ForgeTokens(forge.store.clone());
+            let handler = AppHandler::new(ui, tokens.0.clone(), forge);
             // Without the server the panes' `sh1ft` cannot connect, and says so; the terminals
-            // still work.
-            let server = serve(
+            // still work, and the window says it once.
+            let (server, server_error) = match serve(
                 shell_env.socket.clone(),
                 tokens.0.clone(),
-                Arc::new(AppHandler::new(ui, tokens.0.clone())),
-            )
-            .ok();
+                Arc::new(handler.clone()),
+            ) {
+                Ok(server) => (Some(server), None),
+                Err(error) => (None, Some(error.to_string())),
+            };
             let api = Api {
                 shell_env,
                 tokens,
                 server,
+                server_error,
+                handler,
+                forge_tokens,
                 requests,
             };
             let core = CoreLaunch { bin, paths, env };
@@ -104,6 +114,8 @@ impl Root {
                         if let Some(server) = api.server {
                             cx.set_global(ApiServer(Arc::new(server)));
                         }
+                        cx.set_global(ApiHandler(api.handler));
+                        cx.set_global(api.forge_tokens);
                         let ui_path = core.paths.root.join("ui.json");
                         let mut workspace = Workspace::load(&ui_path);
                         if clean_quit {
@@ -117,10 +129,14 @@ impl Root {
                             core: Some(core),
                         };
                         let requests = api.requests;
+                        let server_error = api.server_error;
                         State::Ready(cx.new(|cx| {
                             let mut w =
                                 WorkspaceWindow::new(client, workspace, settings, window, cx);
                             w.listen_api(requests, window, cx);
+                            if let Some(error) = server_error {
+                                w.show_banner(Banner::api_down(&error), cx);
+                            }
                             w
                         }))
                     }
@@ -141,6 +157,12 @@ struct Api {
     shell_env: ShellEnv,
     tokens: ApiTokens,
     server: Option<ServerHandle>,
+    /// Why the server could not start, for the window to say once.
+    server_error: Option<String>,
+    /// For the owner's own gestures.
+    handler: AppHandler,
+    /// The GitLab tokens, for the settings and the UI's offers.
+    forge_tokens: ForgeTokens,
     /// What the server asks of the window.
     requests: smol::channel::Receiver<UiRequest>,
 }

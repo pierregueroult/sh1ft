@@ -5054,6 +5054,7 @@ dependencies = [
  "sh1ft-agents",
  "sh1ft-api",
  "sh1ft-config",
+ "sh1ft-forge",
  "sh1ft-git",
  "sh1ft-hc",
  "sh1ft-term",
@@ -5088,6 +5089,7 @@ dependencies = [
  "serde_json",
  "sh1ft",
  "sh1ft-api",
+ "sh1ft-forge",
  "smol",
  "tempfile",
 ]

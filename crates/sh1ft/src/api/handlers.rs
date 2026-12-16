@@ -4,7 +4,9 @@
 //! only when it belongs to the repository bound to the caller's token ([`AppHandler::task_for`]):
 //! the repository of the terminal's spawn folder, else of the first request that names one.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -17,7 +19,8 @@ use sh1ft_api::{
 };
 use sh1ft_git::{GitError, Limits, Task};
 
-use super::server::{Caller, Handler, ServerHandle};
+use super::mr::{self, ForgeAccess, MrRefused, MrRequest, git_error};
+use super::server::{Caller, Handler, InFlight, ServerHandle};
 use super::tokens::Tokens;
 
 /// Requests queued for the window before their senders wait.
@@ -26,11 +29,19 @@ pub const UI_QUEUE: usize = 32;
 const LIVE_DEADLINE: Duration = Duration::from_secs(5);
 /// The longest a call that runs git may take before its caller is answered.
 const GIT_DEADLINE: Duration = Duration::from_secs(30);
+/// The longest `mr.open` may take: its push runs the owner's pre-push hooks.
+pub const MR_DEADLINE: Duration = Duration::from_secs(120);
 
 /// The running server, for the quit to wait on its work.
 pub struct ApiServer(pub Arc<ServerHandle>);
 
 impl gpui::Global for ApiServer {}
+
+/// The handler, for the owner's own gestures in the UI (`m` in a diff pane): they take the
+/// same path as the socket's requests, as [`Caller::Owner`].
+pub struct ApiHandler(pub AppHandler);
+
+impl gpui::Global for ApiHandler {}
 
 /// What only the window can do, asked from the API's tasks; the window answers on `reply`.
 pub enum UiRequest {
@@ -50,15 +61,6 @@ pub enum UiRequest {
         cwd: PathBuf,
         reply: oneshot::Sender<Result<DiffShowResult, ApiError>>,
     },
-    /// Opens or finds the merge request of `terminal`'s branch in `cwd`.
-    MrOpen {
-        terminal: String,
-        cwd: PathBuf,
-        title: Option<String>,
-        description: Option<String>,
-        draft: bool,
-        reply: oneshot::Sender<Result<MrOpenResult, ApiError>>,
-    },
 }
 
 /// The handler behind the socket; reaches the window through `ui`, and the tokens' repository
@@ -67,11 +69,65 @@ pub enum UiRequest {
 pub struct AppHandler {
     ui: smol::channel::Sender<UiRequest>,
     tokens: Arc<Mutex<Tokens>>,
+    forge: ForgeAccess,
+    /// Merge requests at work on a blocking thread, which outlive their caller's deadline.
+    blocking: Arc<AtomicUsize>,
+    /// The work trees with a merge request at work, until its blocking job really ends.
+    opening: Arc<Mutex<HashSet<PathBuf>>>,
 }
 
 impl AppHandler {
-    pub fn new(ui: smol::channel::Sender<UiRequest>, tokens: Arc<Mutex<Tokens>>) -> AppHandler {
-        AppHandler { ui, tokens }
+    pub fn new(
+        ui: smol::channel::Sender<UiRequest>,
+        tokens: Arc<Mutex<Tokens>>,
+        forge: ForgeAccess,
+    ) -> AppHandler {
+        AppHandler {
+            ui,
+            tokens,
+            forge,
+            blocking: Arc::new(AtomicUsize::new(0)),
+            opening: Arc::default(),
+        }
+    }
+
+    /// The count of merge requests at work, for the quit to wait on even without a server.
+    pub fn mr_jobs(&self) -> Arc<AtomicUsize> {
+        self.blocking.clone()
+    }
+
+    /// Opens the merge request of the task of `cwd`, for `caller`: the folder check, one at a
+    /// time per work tree (`Busy`), then [`mr::open`] on a blocking thread, counted until it ends. Past [`MR_DEADLINE`] the
+    /// caller is answered `Internal`; the push, already started, runs to its end.
+    pub async fn open_mr(
+        &self,
+        caller: &Caller,
+        cwd: PathBuf,
+        request: MrRequest,
+    ) -> Result<MrOpenResult, MrRefused> {
+        let work = async {
+            let task = self.task_for(caller, cwd).await?;
+            let opening = Opening::start(&self.opening, &task.root)?;
+            let forge = self.forge.clone();
+            let busy = InFlight::start(&self.blocking);
+            smol::unblock(move || {
+                let _busy = busy;
+                let _opening = opening;
+                mr::open(&task, &forge, &request)
+            })
+            .await
+        };
+        smol::future::or(work, async {
+            smol::Timer::after(MR_DEADLINE).await;
+            Err(MrRefused::from(api_error(
+                ErrorCode::Internal,
+                format!(
+                    "the merge request did not finish in {} seconds",
+                    MR_DEADLINE.as_secs()
+                ),
+            )))
+        })
+        .await
     }
 
     /// The task of `cwd`, for `caller`. A terminal's request must name a folder of the
@@ -210,14 +266,6 @@ impl AppHandler {
             Err(_) => refusal(no_window()),
         }
     }
-
-    /// The folder check, then what the later tasks fill in.
-    async fn checked_only(self, caller: Caller, cwd: PathBuf) -> Response {
-        match self.task_for(&caller, cwd).await {
-            Ok(_) => refusal(not_available()),
-            Err(error) => refusal(error),
-        }
-    }
 }
 
 impl Handler for AppHandler {
@@ -242,11 +290,31 @@ impl Handler for AppHandler {
             (caller, Call::DiffShow { cwd }) => {
                 within_git_deadline(GIT_DEADLINE, this.diff_show(caller, cwd)).boxed()
             }
-            // Task 9 opens the merge request; the folder is checked already.
-            (caller, Call::MrOpen { cwd, .. }) => {
-                within_git_deadline(GIT_DEADLINE, this.checked_only(caller, cwd)).boxed()
+            (
+                caller,
+                Call::MrOpen {
+                    cwd,
+                    title,
+                    description,
+                    draft,
+                },
+            ) => async move {
+                let request = MrRequest {
+                    title,
+                    description,
+                    draft,
+                };
+                match this.open_mr(&caller, cwd, request).await {
+                    Ok(result) => Response::success(result),
+                    Err(refused) => refusal(refused.error),
+                }
             }
+            .boxed(),
         }
+    }
+
+    fn busy(&self) -> usize {
+        self.blocking.load(Ordering::SeqCst)
     }
 
     /// Asks the window, which holds the current core connection; no answer in time, or no
@@ -295,18 +363,6 @@ fn resolve_repo(cwd: &Path) -> Result<(Task, PathBuf), GitError> {
     Ok((task, repo))
 }
 
-fn git_error(error: GitError) -> ApiError {
-    let code = match error {
-        GitError::NotInRepo => ErrorCode::NotInRepo,
-        GitError::DetachedHead => ErrorCode::DetachedHead,
-        GitError::NoDefaultBranch => ErrorCode::NoDefaultBranch,
-        GitError::DefaultBranch => ErrorCode::DefaultBranch,
-        GitError::NoOrigin => ErrorCode::NoOrigin,
-        GitError::Failed(_) => ErrorCode::Git,
-    };
-    api_error(code, error.to_string())
-}
-
 /// The token went between the server's check and the handler (its pane closed).
 fn token_gone() -> ApiError {
     api_error(
@@ -322,6 +378,39 @@ fn api_error(code: ErrorCode, message: impl Into<String>) -> ApiError {
     }
 }
 
+/// A work tree's merge request at work, from its check to the end of its blocking job (past
+/// the caller's deadline too): a second one for the same work tree is refused meanwhile.
+struct Opening {
+    all: Arc<Mutex<HashSet<PathBuf>>>,
+    root: PathBuf,
+}
+
+impl Opening {
+    fn start(all: &Arc<Mutex<HashSet<PathBuf>>>, root: &Path) -> Result<Opening, MrRefused> {
+        let mut set = all.lock().unwrap_or_else(PoisonError::into_inner);
+        if !set.insert(root.to_path_buf()) {
+            return Err(api_error(
+                ErrorCode::Busy,
+                "a merge request is already being opened for this task: wait for it to finish",
+            )
+            .into());
+        }
+        Ok(Opening {
+            all: all.clone(),
+            root: root.to_path_buf(),
+        })
+    }
+}
+
+impl Drop for Opening {
+    fn drop(&mut self) {
+        self.all
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.root);
+    }
+}
+
 fn refusal(error: ApiError) -> Response {
     Response::failure(error.code, error.message)
 }
@@ -329,14 +418,6 @@ fn refusal(error: ApiError) -> Response {
 /// The window went before answering.
 fn no_window() -> ApiError {
     api_error(ErrorCode::Internal, "the window did not answer")
-}
-
-/// What the window answers a request it cannot serve yet.
-pub fn not_available() -> ApiError {
-    ApiError {
-        code: ErrorCode::Internal,
-        message: "not available yet".into(),
-    }
 }
 
 #[cfg(test)]
@@ -349,7 +430,11 @@ mod tests {
         let (ui, requests) = smol::channel::bounded(UI_QUEUE);
         let dir = std::env::temp_dir().join("sh1ft-handler-tests-unused");
         let tokens = Arc::new(Mutex::new(Tokens::load(dir.join("tokens.json"))));
-        (AppHandler::new(ui, tokens), requests)
+        let forge = ForgeAccess {
+            store: Arc::new(sh1ft_forge::MemoryStore::new()),
+            connect: Arc::new(|_, _| Err(sh1ft_forge::ForgeError::Network)),
+        };
+        (AppHandler::new(ui, tokens, forge), requests)
     }
 
     #[test]

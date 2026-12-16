@@ -1241,3 +1241,152 @@ fn closing_a_diff_without_comments_asks_nothing(cx: &mut TestAppContext) {
         leaves(w) == [address.clone()]
     });
 }
+
+/// A GitLab on 127.0.0.1 that answers every request with the project, its default branch
+/// `main`. Returns its API base.
+fn gitlab_project_stub() -> String {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}/api/v4", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf);
+            let body = r#"{"id":1,"default_branch":"main"}"#;
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(reply.as_bytes());
+        }
+    });
+    base
+}
+
+/// `m` on a diff pane whose tree has uncommitted changes: refused in the header. While the
+/// owner types a token, no question takes the palette; else one question, and yes sends exactly
+/// "Please commit your changes." to the agent. GitLab is a stub, the token in memory.
+#[gpui::test]
+fn open_mr_on_a_dirty_tree_asks_the_agent_to_commit(cx: &mut TestAppContext) {
+    use std::sync::{Arc, Mutex};
+
+    use sh1ft::api::handlers::{ApiHandler, AppHandler, UI_QUEUE};
+    use sh1ft::api::mr::{ForgeAccess, ForgeTokens};
+    use sh1ft::api::tokens::{FILE, Tokens};
+    use sh1ft::diff::mr::{COMMIT_REQUEST, Offer};
+    use sh1ft_forge::{GitLab, MemoryStore, TokenStore};
+
+    let (iso, window, cx) = open(cx);
+    let repo = edited_repo(&iso);
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(args)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+    };
+    git(&["checkout", "-q", "-b", "fix-rooms"]);
+    git(&[
+        "remote",
+        "add",
+        "origin",
+        "https://gitlab.example.invalid/hotel-vaulnaire/demo.git",
+    ]);
+    let store = Arc::new(MemoryStore::new());
+    store
+        .set("gitlab.example.invalid", "glpat-vaulnaire-test")
+        .unwrap();
+    let forge = ForgeAccess {
+        store: store.clone(),
+        connect: {
+            let base = gitlab_project_stub();
+            Arc::new(move |_, token| GitLab::with_base(&base, token))
+        },
+    };
+    let (ui, _requests) = smol::channel::bounded(UI_QUEUE);
+    let tokens = Arc::new(Mutex::new(Tokens::load(iso.dir.path().join(FILE))));
+    let handler = AppHandler::new(ui, tokens, forge);
+    cx.update(|_, cx| {
+        cx.set_global(ApiHandler(handler));
+        cx.set_global(ForgeTokens(store));
+    });
+
+    let address = cat_pane(&iso, cx, &window, "");
+    cx.update(|win, cx| window.update(cx, |w, cx| w.show_diff(&address, repo.clone(), win, cx)));
+    wait_until(cx, &window, "the diff read", |w, cx| {
+        w.diff_view(&address).is_some_and(|v| !v.read(cx).loading())
+    });
+    let notices = |w: &WorkspaceWindow, cx: &gpui::App| {
+        w.diff_view(&address)
+            .map(|v| v.read(cx).notices())
+            .unwrap_or_default()
+    };
+    // The token input open: refused in the header, no question, the input kept.
+    window.update(cx, |w, cx| w.open_token_input(cx));
+    cx.dispatch_action(sh1ft::diff::OpenMr);
+    wait_until(cx, &window, "the refusal in the header", |w, cx| {
+        notices(w, cx)
+            .first()
+            .is_some_and(|n| n.contains("uncommitted"))
+    });
+    cx.run_until_parked();
+    assert!(window.read_with(cx, |w, _| w.mr_offer().is_none()));
+    assert!(window.read_with(cx, |w, _| w.palette_open()));
+    cx.simulate_keystrokes("escape");
+    assert!(!window.read_with(cx, |w, _| w.palette_open()));
+
+    cx.dispatch_action(sh1ft::diff::OpenMr);
+    wait_until(cx, &window, "the commit question", |w, _| {
+        w.mr_offer().is_some()
+    });
+    assert_eq!(
+        window.read_with(cx, |w, _| w.mr_offer().cloned()),
+        Some(Offer::AskCommit {
+            terminal: address.clone()
+        })
+    );
+    let shown = window.read_with(cx, |w, cx| notices(w, cx));
+    assert!(
+        shown.first().is_some_and(|n| n.contains("uncommitted")),
+        "{shown:?}"
+    );
+    cx.simulate_keystrokes("enter");
+    wait_until(cx, &window, "the request on the agent's screen", |w, cx| {
+        screen(w, cx, &address).contains(COMMIT_REQUEST)
+    });
+    assert!(window.read_with(cx, |w, _| w.mr_offer().is_none()));
+    assert!(window.read_with(cx, |w, _| w.banner().is_none()));
+}
+
+/// The quit waits for a merge request at work even without an API server, and returns at once
+/// when nothing is.
+#[test]
+fn quit_waits_for_merge_requests_without_a_server() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let jobs = Arc::new(AtomicUsize::new(0));
+    let start = Instant::now();
+    block_on(sh1ft::window::api_work_settled(None, Some(jobs.clone())));
+    assert!(start.elapsed() < Duration::from_millis(200));
+
+    jobs.store(1, Ordering::SeqCst);
+    let ending = jobs.clone();
+    let worker = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(400));
+        ending.store(0, Ordering::SeqCst);
+    });
+    let start = Instant::now();
+    block_on(sh1ft::window::api_work_settled(None, Some(jobs)));
+    assert!(
+        start.elapsed() >= Duration::from_millis(350),
+        "{:?}",
+        start.elapsed()
+    );
+    worker.join().unwrap();
+}

@@ -2,6 +2,7 @@
 //! answers.
 
 pub mod handlers;
+pub mod mr;
 pub mod server;
 pub mod shell_env;
 pub mod tokens;

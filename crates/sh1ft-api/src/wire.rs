@@ -138,7 +138,11 @@ pub struct FileStat {
 #[serde(rename_all = "snake_case")]
 pub struct MrOpenResult {
     pub url: String,
+    /// Whether this call created it (`false`: one was open already).
     pub created: bool,
+    /// Where it lives, `host/project/path`, read from `origin`: the agent controls `origin`, so
+    /// the URL is always shown with it.
+    pub project: String,
 }
 
 #[cfg(test)]

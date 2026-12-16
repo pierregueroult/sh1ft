@@ -15,6 +15,7 @@ serde_json = "1"
 sh1ft-agents = { path = "../sh1ft-agents" }
 sh1ft-api = { path = "../sh1ft-api" }
 sh1ft-config = { path = "../sh1ft-config" }
+sh1ft-forge = { path = "../sh1ft-forge" }
 sh1ft-git = { path = "../sh1ft-git" }
 sh1ft-hc = { path = "../sh1ft-hc" }
 sh1ft-term = { path = "../sh1ft-term" }
@@ -28,5 +29,7 @@ objc2-foundation = { version = "0.3", default-features = false, features = ["std
 raw-window-handle = "0.6"
 
 [dev-dependencies]
+# `GitLab::with_base`, for the merge request tests against a local stub.
+sh1ft-forge = { path = "../sh1ft-forge", features = ["testing"] }
 gpui = { version = "=0.2.2", features = ["test-support"] }
 tempfile = "3"

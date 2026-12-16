@@ -19,6 +19,9 @@ use crate::theme::{self, Chrome};
 const HINTS: &str =
     "j/k file · n/p hunk · ↑/↓ line · c comment · r send to agent · m open MR · g refresh";
 
+/// What the header says while the merge request is being opened.
+pub const OPENING_MR: &str = "Opening the merge request…";
+
 /// What the header says once the terminal is gone.
 pub const TERMINAL_CLOSED: &str = "terminal closed";
 
@@ -75,6 +78,8 @@ pub struct DiffView {
     live: bool,
     /// Comments being sent: the first `n` of the list.
     sending: Option<usize>,
+    /// A merge request is being opened (`m`): another waits for its end.
+    opening_mr: bool,
     /// Counts the refreshes: an older one's answer is dropped.
     generation: u64,
     /// Files whose hunks are being loaded.
@@ -113,6 +118,7 @@ impl DiffView {
             status,
             live: true,
             sending: None,
+            opening_mr: false,
             generation: 0,
             loading_hunks: HashSet::new(),
             focus: cx.focus_handle(),
@@ -293,6 +299,30 @@ impl DiffView {
             Err(message) => self.notice = Some(message),
         }
         cx.notify();
+    }
+
+    /// `m`: the folder to open the merge request from, the header saying so; `None` while one
+    /// is being opened or once the terminal is gone.
+    pub fn begin_mr(&mut self, cx: &mut Context<Self>) -> Option<PathBuf> {
+        if !self.live || self.opening_mr {
+            return None;
+        }
+        self.opening_mr = true;
+        self.notice = Some(OPENING_MR.to_owned());
+        cx.notify();
+        Some(self.cwd.clone())
+    }
+
+    /// The merge request's end: `notice` in the header (a refusal), or none.
+    pub fn mr_done(&mut self, notice: Option<String>, cx: &mut Context<Self>) {
+        self.opening_mr = false;
+        self.notice = notice;
+        cx.notify();
+    }
+
+    /// A merge request is being opened.
+    pub fn opening_mr(&self) -> bool {
+        self.opening_mr
     }
 
     /// Shows `notice` in the header.

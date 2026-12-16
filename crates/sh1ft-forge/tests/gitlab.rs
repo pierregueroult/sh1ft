@@ -97,6 +97,27 @@ fn finds_open_mr() {
 }
 
 #[test]
+fn reads_the_default_branch() {
+    let (base, request) = serve_once("200 OK", "", r#"{"id":5,"default_branch":"trunk"}"#.into());
+    assert_eq!(client(&base).default_branch(PROJECT).unwrap(), "trunk");
+    let request = request.join().unwrap();
+    assert!(
+        request.starts_with("GET /api/v4/projects/altelis-demo%2Fhotel-vaulnaire-demo HTTP/1.1"),
+        "{request}"
+    );
+    assert!(header_present(&request, "PRIVATE-TOKEN", TOKEN));
+}
+
+#[test]
+fn a_project_without_default_branch_is_a_bad_response() {
+    let (base, _request) = serve_once("200 OK", "", r#"{"id":5,"default_branch":null}"#.into());
+    assert!(matches!(
+        client(&base).default_branch(PROJECT),
+        Err(ForgeError::BadResponse)
+    ));
+}
+
+#[test]
 fn no_open_mr_gives_none() {
     let (base, _request) = serve_once("200 OK", "", "[]".into());
     assert_eq!(client(&base).open_mr(PROJECT, "feat/x").unwrap(), None);

@@ -13,7 +13,7 @@ pub fn render(command: &Command, response: Response) -> Result<String, String> {
             .ok()
             .and_then(|v| v.as_str().map(str::to_owned))
             .unwrap_or_else(|| format!("{:?}", error.code));
-        return Err(format!("sh1ft: {} ({code})", error.message));
+        return Err(format!("sh1ft: {} ({code})", printable(&error.message)));
     }
     let Some(result) = response.result else {
         return Err("sh1ft: the app answered without a result".to_owned());
@@ -39,9 +39,31 @@ pub fn render(command: &Command, response: Response) -> Result<String, String> {
         }
         // As git prints it: nothing for no change, so the output can be piped on.
         Command::Diff { print: true, .. } => Ok(read::<DiffGetResult>(result)?.unified),
-        Command::MrOpen { .. } => Ok(format!("{}\n", read::<MrOpenResult>(result)?.url)),
+        // The URL alone on the first line, for a pipe; then where it lives, since the agent
+        // chose `origin`.
+        Command::MrOpen { .. } => {
+            let mr: MrOpenResult = read(result)?;
+            let state = if mr.created {
+                "created"
+            } else {
+                "already open"
+            };
+            Ok(format!(
+                "{}\nmerge request {state} on {}\n",
+                printable(&mr.url),
+                printable(&mr.project)
+            ))
+        }
         Command::Help => Ok(String::new()),
     }
+}
+
+/// `text` without control characters but newlines and tabs: a refusal can quote git, whose
+/// hooks print what they like, and it lands in a terminal.
+fn printable(text: &str) -> String {
+    text.chars()
+        .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
+        .collect()
 }
 
 fn read<T: DeserializeOwned>(result: serde_json::Value) -> Result<T, String> {
@@ -105,14 +127,41 @@ mod tests {
             json: false,
         };
         let url = "https://gitlab.example.invalid/vaulnaire/demo/-/merge_requests/3";
-        let out = render(&mr, ok(json!({"url": url, "created": true})));
-        assert_eq!(out.unwrap(), format!("{url}\n"));
+        let project = "gitlab.example.invalid/vaulnaire/demo";
+        let out = render(
+            &mr,
+            ok(json!({"url": url, "created": true, "project": project})),
+        );
+        assert_eq!(
+            out.unwrap(),
+            format!("{url}\nmerge request created on {project}\n")
+        );
+        let out = render(
+            &mr,
+            ok(json!({"url": url, "created": false, "project": project})),
+        );
+        assert_eq!(
+            out.unwrap(),
+            format!("{url}\nmerge request already open on {project}\n")
+        );
         let show = Command::Diff {
             print: false,
             json: false,
         };
         let out = render(&show, ok(json!({"opened": true})));
         assert_eq!(out.unwrap(), "diff opened beside this pane\n");
+    }
+
+    #[test]
+    fn refusals_lose_control_characters() {
+        let response = Response::failure(
+            ErrorCode::Git,
+            "git failed: \u{1b}[31mhook\u{1b}[0m\nsaid no",
+        );
+        assert_eq!(
+            render(&Command::Hello { json: false }, response),
+            Err("sh1ft: git failed: [31mhook[0m\nsaid no (git)".to_owned())
+        );
     }
 
     #[test]

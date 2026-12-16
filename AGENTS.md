@@ -72,6 +72,7 @@ update it in the same change when a fact changes.
 - `docs/integrations/gpui.md` - which GPUI and why
 - `docs/integrations/agents.md` - agent status through OSC 7501, per agent, hooks and the tty
 - `docs/integrations/config.md` - config files, layering, keys, keyboard modes, copy mode
+- `docs/integrations/forge.md` - GitLab merge requests (`mr.open`), token storage, glab reuse
 - `docs/superpowers/specs/` - approved designs, one per milestone
 - `docs/build/toolchain.md` - Rust, the two Zig versions, build commands
 - `docs/spikes/` - one page per spike: question, setup, results, lessons

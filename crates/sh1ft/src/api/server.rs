@@ -40,6 +40,12 @@ pub trait Handler: Send + Sync {
     /// Whether the core still runs `terminal`: a token outliving its terminal (the pane went
     /// before its token was dropped, a new core reusing the address) acts for nothing.
     fn is_live(&self, terminal: &str) -> BoxFuture<'static, bool>;
+
+    /// Work the handler still runs past its answer (a push on a blocking thread): the quit
+    /// waits for it as for the requests in flight.
+    fn busy(&self) -> usize {
+        0
+    }
 }
 
 /// The bounds a connection lives within.
@@ -70,13 +76,15 @@ impl Default for Limits {
 /// The server running; dropping it stops accepting connections (those open finish).
 pub struct ServerHandle {
     in_flight: Arc<AtomicUsize>,
+    handler: Arc<dyn Handler>,
     _accept: smol::Task<()>,
 }
 
 impl ServerHandle {
-    /// Requests read and not yet answered: the quit waits for them.
+    /// Requests read and not yet answered, and the handler's work past its answer (the
+    /// owner's own merge requests included): the quit waits for them.
     pub fn in_flight(&self) -> usize {
-        self.in_flight.load(Ordering::SeqCst)
+        self.in_flight.load(Ordering::SeqCst) + self.handler.busy()
     }
 
     /// Returns once no request is in flight, or `deadline` passed.
@@ -112,7 +120,7 @@ pub fn serve_with(
     let in_flight = Arc::new(AtomicUsize::new(0));
     let shared = Arc::new(Shared {
         tokens,
-        handler,
+        handler: handler.clone(),
         limits,
         in_flight: in_flight.clone(),
     });
@@ -138,6 +146,7 @@ pub fn serve_with(
     });
     Ok(ServerHandle {
         in_flight,
+        handler,
         _accept: accept,
     })
 }
@@ -198,11 +207,11 @@ struct Shared {
     in_flight: Arc<AtomicUsize>,
 }
 
-/// Counts a request from its reading to its answer, however the task ends.
-struct InFlight(Arc<AtomicUsize>);
+/// Counts a piece of work (a request from its reading to its answer) however it ends.
+pub struct InFlight(Arc<AtomicUsize>);
 
 impl InFlight {
-    fn start(count: &Arc<AtomicUsize>) -> InFlight {
+    pub fn start(count: &Arc<AtomicUsize>) -> InFlight {
         count.fetch_add(1, Ordering::SeqCst);
         InFlight(count.clone())
     }

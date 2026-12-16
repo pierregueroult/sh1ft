@@ -2,6 +2,7 @@
 //! sent back to the agent. This module holds the state and its navigation; `view` draws it,
 //! `review` writes the comments.
 
+pub mod mr;
 pub mod review;
 pub mod view;
 

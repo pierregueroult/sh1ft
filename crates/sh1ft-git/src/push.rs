@@ -1,10 +1,14 @@
 use crate::repo::{git_write, origin_url, run};
 use crate::{GitError, Task};
 
-/// Pushes the task's branch to `origin` and sets it as the upstream. Refuses the default branch;
-/// never forces.
+/// Branches never pushed, whatever the repository names as its default: the agent controls
+/// `origin/HEAD` and the local branches.
+pub const PROTECTED_BRANCHES: [&str; 2] = ["main", "master"];
+
+/// Pushes the task's branch to `origin` and sets it as the upstream. Refuses `default_branch`
+/// and [`PROTECTED_BRANCHES`]; never forces.
 pub fn push(task: &Task, default_branch: &str) -> Result<(), GitError> {
-    if task.branch == default_branch {
+    if task.branch == default_branch || PROTECTED_BRANCHES.contains(&task.branch.as_str()) {
         return Err(GitError::DefaultBranch);
     }
     origin_url(task)?;

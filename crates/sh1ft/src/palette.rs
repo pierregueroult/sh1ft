@@ -30,6 +30,8 @@ pub enum Entry {
     OpenConfig,
     /// The config's problems, when there are some.
     Problems(usize),
+    /// Asks for a GitLab host and its token, kept in the Keychain.
+    AddGitLabToken,
 }
 
 impl Entry {
@@ -42,6 +44,7 @@ impl Entry {
                 None => title.clone(),
             },
             Entry::OpenConfig => "Open Config File".into(),
+            Entry::AddGitLabToken => "Add GitLab Token".into(),
             Entry::Problems(n) => format!("Show Config Problems ({n})"),
         }
     }
@@ -106,7 +109,7 @@ pub fn entries(workspace: &Workspace, keymap: &KeymapView, problems: usize) -> V
     let problems = (problems > 0).then_some(Entry::Problems(problems));
     actions
         .chain(tabs)
-        .chain(std::iter::once(Entry::OpenConfig))
+        .chain([Entry::OpenConfig, Entry::AddGitLabToken])
         .chain(problems)
         .collect()
 }
@@ -166,6 +169,53 @@ pub enum Shown {
     Problems(Vec<Problem>),
     /// A comment typed for a diff pane's line.
     Comment(CommentInput),
+    /// A GitLab host, then its token.
+    Token(TokenInput),
+}
+
+/// A GitLab token being added: the host first, then the token, never shown.
+#[derive(Default)]
+pub struct TokenInput {
+    /// Once given, the token is asked for.
+    pub host: Option<String>,
+    pub text: String,
+    /// Why the last host was not taken.
+    pub problem: Option<String>,
+}
+
+/// The token is never shown, in no form a log or a screenshot could keep.
+impl std::fmt::Debug for TokenInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TokenInput")
+            .field("host", &self.host)
+            .finish_non_exhaustive()
+    }
+}
+
+/// What the token input says above its text: the step, and that the token needs scope `api`.
+pub fn token_prompt(input: &TokenInput) -> String {
+    match &input.host {
+        None => "GitLab host, as in its URL (gitlab.com)  ·  ⏎ next  ·  ⎋ cancel".to_owned(),
+        Some(host) => format!(
+            "Personal access token for {}, with the api scope  ·  ⌘V paste  ·  ⏎ save  ·  ⎋ cancel",
+            crate::diff::review::sanitize(host)
+        ),
+    }
+}
+
+/// What the input shows of its text: the host as typed, the token as dots.
+pub fn token_shown(input: &TokenInput) -> String {
+    match input.host {
+        None => crate::diff::review::sanitize(&input.text),
+        Some(_) => "•".repeat(input.text.chars().count().min(64)),
+    }
+}
+
+/// The host typed, as `origin` URLs name it (a port allowed): no scheme, path, user or space.
+pub fn host_of(text: &str) -> Option<String> {
+    let host = text.trim().to_owned();
+    let remote = sh1ft_forge::parse_remote(&format!("https://{host}/group/project"))?;
+    (remote.host == host).then_some(host)
 }
 
 /// The comment being typed for the line under a diff pane's cursor.
@@ -340,6 +390,44 @@ fn comment(input: &CommentInput, c: &Chrome) -> Div {
         )
 }
 
+fn token(input: &TokenInput, c: &Chrome) -> Div {
+    let shown = token_shown(input);
+    let text = if shown.is_empty() {
+        div().text_color(c.muted).child(match input.host {
+            None => "gitlab.example.com",
+            Some(_) => "glpat-…",
+        })
+    } else {
+        div().text_color(c.text).child(format!("{shown}▏"))
+    };
+    div()
+        .flex()
+        .flex_col()
+        .child(
+            div()
+                .px(px(14.))
+                .pt(px(10.))
+                .text_size(px(theme::TEXT_XS))
+                .text_color(c.muted)
+                .child(token_prompt(input)),
+        )
+        .child(
+            div()
+                .px(px(14.))
+                .py(px(10.))
+                .text_size(px(theme::TEXT_BODY))
+                .child(text),
+        )
+        .children(input.problem.clone().map(|problem| {
+            div()
+                .px(px(14.))
+                .pb(px(10.))
+                .text_size(px(theme::TEXT_XS))
+                .text_color(c.muted)
+                .child(problem)
+        }))
+}
+
 fn problems(list: &[Problem], c: &Chrome) -> Div {
     div()
         .p(px(10.))
@@ -374,6 +462,7 @@ pub(crate) fn overlay(shown: &Shown, c: &Chrome, cx: &mut Context<WorkspaceWindo
         Shown::Commands(p) => commands(p, c),
         Shown::Problems(list) => problems(list, c),
         Shown::Comment(input) => comment(input, c),
+        Shown::Token(input) => token(input, c),
     };
     div()
         .absolute()
@@ -458,6 +547,35 @@ mod tests {
             file_url(Path::new("/Users/a b/.config/sh1ft/config")),
             "file:///Users/a%20b/.config/sh1ft/config"
         );
+    }
+
+    #[test]
+    fn hosts_are_bare_names() {
+        assert_eq!(
+            host_of(" gitlab.example.invalid:8443 ").as_deref(),
+            Some("gitlab.example.invalid:8443")
+        );
+        for bad in [
+            "",
+            "https://gitlab.example.invalid",
+            "gitlab.example.invalid/x",
+            "user@gitlab.example.invalid",
+            "a b",
+        ] {
+            assert_eq!(host_of(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_token_is_never_shown() {
+        let input = TokenInput {
+            host: Some("gitlab.example.invalid".into()),
+            text: "glpat-SECRET".into(),
+            problem: None,
+        };
+        assert_eq!(token_shown(&input), "••••••••••••");
+        assert!(!format!("{input:?}").contains("SECRET"));
+        assert!(token_prompt(&input).contains("api scope"));
     }
 
     #[test]

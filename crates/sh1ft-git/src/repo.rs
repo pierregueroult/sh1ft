@@ -223,6 +223,13 @@ pub fn origin_url(task: &Task) -> Result<String, GitError> {
     Ok(text(&url))
 }
 
+/// `origin`'s push URL (`pushurl`, `pushInsteadOf` applied; the fetch URL when none is set).
+pub fn origin_push_url(task: &Task) -> Result<String, GitError> {
+    origin_url(task)?;
+    let url = run(git(&task.root).args(["remote", "get-url", "--push", "origin"]))?;
+    Ok(text(&url))
+}
+
 /// Subjects of the commits on HEAD since `base`, oldest first.
 pub fn commit_subjects(task: &Task, base: &str) -> Result<Vec<String>, GitError> {
     let out = run(git(&task.root).args([
@@ -240,4 +247,32 @@ pub fn commit_subjects(task: &Task, base: &str) -> Result<Vec<String>, GitError>
         .filter(|s| !s.is_empty())
         .map(|s| String::from_utf8_lossy(s).into_owned())
         .collect())
+}
+
+/// Subjects of the branch's own commits, oldest first: those on HEAD and not on the default
+/// branch (its `origin` copy when `origin/HEAD` names one). Empty without a default branch.
+pub fn branch_subjects(task: &Task) -> Result<Vec<String>, GitError> {
+    match default_ref(task)? {
+        Some((_, rev)) => commit_subjects(task, &rev),
+        None => Ok(Vec::new()),
+    }
+}
+
+/// Whether `origin`'s copy of the branch, as the last push or fetch left it, is HEAD.
+pub fn is_pushed(task: &Task) -> Result<bool, GitError> {
+    let head = commit_of(task, "HEAD")?;
+    let upstream = commit_of(task, &format!("refs/remotes/origin/{}", task.branch))?;
+    Ok(head.is_some() && head == upstream)
+}
+
+/// The commit `rev` names, or `None` when it names none.
+fn commit_of(task: &Task, rev: &str) -> Result<Option<String>, GitError> {
+    let out = output(git(&task.root).args([
+        "rev-parse",
+        "-q",
+        "--verify",
+        "--end-of-options",
+        &format!("{rev}^{{commit}}"),
+    ]))?;
+    Ok(out.status.success().then(|| text(&out.stdout)))
 }

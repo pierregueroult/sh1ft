@@ -110,11 +110,12 @@ and others read `XDG_CONFIG_HOME`: to check before setting them.
   or the window cannot say within 5 s, the repository of the first request that names one.
   Outside a repository: `not_in_repo`; on a detached HEAD: `detached_head`. A call that runs
   git answers `internal` "git did not answer in 30 seconds" past that deadline; the git process
-  already started still runs to its end on the blocking pool.
+  already started still runs to its end on the blocking pool. `mr.open` has 120 s (its push runs
+  pre-push hooks), one at a time per work tree (`busy`); see [forge.md](../forge.md).
 - The `sh1ft` command (crate `sh1ft-cli`): `sh1ft hello`, `sh1ft diff` (`diff.show`),
   `sh1ft diff --print` (`diff.get`, prints the unified diff), `sh1ft mr open [--title T]
-  [--description D] [--draft]`; `--json` prints the raw result instead of plain text, never
-  colored. Exit codes: 0 success, 1 refused or failed (`sh1ft: <message> (<code>)` on stderr),
+  [--description D] [--draft]` (prints the URL, then the project it is on); `--json` prints
+  the raw result instead of plain text, never colored. Exit codes: 0 success, 1 refused or failed (`sh1ft: <message> (<code>)` on stderr),
   2 usage, 3 no `SH1FT_SOCKET` or `SH1FT_TOKEN` (`sh1ft: run this inside a sh1ft pane`).
 - A test that is killed (a hung mutation run) skips its `Drop` and leaves its isolated core
   running under `/tmp/hc*`: stop it with that folder's `HC_SOCKET`, `HC_SESSION` (the name under
@@ -124,6 +125,10 @@ and others read `XDG_CONFIG_HOME`: to check before setting them.
 
 Decision [0005](../../architecture/decisions/0005-quitting-stops-the-terminals.md).
 
+- Before stopping, the quit waits for the local API's work in flight (`api_work_settled`):
+  requests read and not yet answered, 10 s at most; while a merge request is at work (counted by
+  the handler until its blocking job ends, the owner's own `m` included, served socket or not)
+  up to `MR_DEADLINE`, 120 s.
 - A quit (`Quit` or closing the window) runs `core::stop_everything`: `terminal.list` with
   `all`, then for each terminal `terminal.kill` (unless finished) and `terminal.rm`, then
   `server.stop`, then it waits for the core to hang up. `server.stop` alone would park kept

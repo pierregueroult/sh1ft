@@ -14,9 +14,10 @@ pub use diff::{
     Diff, DiffLine, FileDiff, FileStatus, Hunk, Limits, LineKind, UNIFIED_BUDGET, diff, file_hunks,
     unified, unified_within,
 };
-pub use push::push;
+pub use push::{PROTECTED_BRANCHES, push};
 pub use repo::{
-    Task, commit_subjects, default_branch, is_dirty, origin_url, resolve, same_repository,
+    Task, branch_subjects, commit_subjects, default_branch, is_dirty, is_pushed, origin_push_url,
+    origin_url, resolve, same_repository,
 };
 
 /// Why a git operation was refused or failed.

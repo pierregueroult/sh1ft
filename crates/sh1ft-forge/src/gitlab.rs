@@ -22,6 +22,12 @@ const ENCODE: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'~');
 
 #[derive(Deserialize)]
+struct Project {
+    #[serde(default)]
+    default_branch: Option<String>,
+}
+
+#[derive(Deserialize)]
 struct MergeRequest {
     web_url: String,
     #[serde(default)]
@@ -97,6 +103,28 @@ impl GitLab {
             token: token.to_string(),
             agent: builder.build().into(),
         })
+    }
+
+    /// The project's default branch as GitLab knows it (`GET /projects/:id`): the one a merge
+    /// request targets. An empty repository has none: `BadResponse`.
+    pub fn default_branch(&self, project: &str) -> Result<String, ForgeError> {
+        check_text(project, "project")?;
+        let url = format!(
+            "{}/projects/{}",
+            self.base,
+            utf8_percent_encode(project, ENCODE),
+        );
+        let response = self
+            .agent
+            .get(&url)
+            .header("PRIVATE-TOKEN", &self.token)
+            .call()
+            .map_err(map_transport)?;
+        let found: Project = read_json(response, &self.token)?;
+        found
+            .default_branch
+            .filter(|b| !b.trim().is_empty() && !b.chars().any(char::is_control))
+            .ok_or(ForgeError::BadResponse)
     }
 
     /// The web URL of the open merge request from `source`, if any.
