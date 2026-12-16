@@ -5048,6 +5048,7 @@ dependencies = [
  "gpui",
  "objc2",
  "objc2-foundation",
+ "percent-encoding",
  "raw-window-handle",
  "serde",
  "serde_json",

@@ -362,6 +362,61 @@ fn work_in_flight_is_counted() {
     assert_eq!(server.handle.in_flight(), 0);
 }
 
+/// The quit's wait sees a merge request that starts while it waits on other API work, and says
+/// so at once (`on_mr_seen`, once), then waits for it.
+#[test]
+fn quit_wait_announces_a_merge_request_seen_later() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let (open, gate) = smol::channel::bounded::<()>(1);
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("api.sock");
+    let stub = Stub {
+        gate: Mutex::new(Some(gate)),
+        ..Stub::default()
+    };
+    let (handle, _stub, token) = serve_in(&dir, &socket, stub, Limits::default());
+    let handle = Arc::new(handle);
+    let held = {
+        let socket = socket.clone();
+        std::thread::spawn(move || call(&socket, &token, Call::DiffGet { cwd: "/".into() }))
+    };
+    let start = Instant::now();
+    while handle.in_flight() == 0 {
+        assert!(start.elapsed() < Duration::from_secs(5), "never in flight");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let jobs = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::new(AtomicUsize::new(0));
+    let waiting = {
+        let (handle, jobs, seen) = (handle.clone(), jobs.clone(), seen.clone());
+        std::thread::spawn(move || {
+            smol::block_on(sh1ft::window::api_work_settled(
+                Some(handle),
+                Some(jobs),
+                || {
+                    seen.fetch_add(1, Ordering::SeqCst);
+                },
+            ));
+        })
+    };
+    std::thread::sleep(Duration::from_millis(150));
+    assert_eq!(seen.load(Ordering::SeqCst), 0, "no merge request yet");
+    jobs.store(1, Ordering::SeqCst);
+    let start = Instant::now();
+    while seen.load(Ordering::SeqCst) == 0 {
+        assert!(start.elapsed() < Duration::from_secs(5), "never announced");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    open.send_blocking(()).unwrap();
+    assert!(held.join().unwrap().error.is_none());
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(!waiting.is_finished(), "the merge request is still at work");
+    jobs.store(0, Ordering::SeqCst);
+    waiting.join().unwrap();
+    assert_eq!(seen.load(Ordering::SeqCst), 1);
+}
+
 /// Past the cap, a connection waits for a slot instead of being refused.
 #[test]
 fn connections_over_the_cap_wait() {
@@ -785,6 +840,32 @@ mod app {
         );
     }
 
+    /// A shell started on a detached HEAD in A still binds A from its spawn folder: a first
+    /// request naming B is refused, while A's own requests keep refusing the detached HEAD.
+    #[test]
+    fn detached_spawn_folder_binds_its_repository() {
+        let app = start(|dir| {
+            let a = repo(dir, "hotel-vaulnaire-demo");
+            git(&a, &["checkout", "-q", "--detach"]);
+            Some(a)
+        });
+        let a = app.dir.path().join("hotel-vaulnaire-demo");
+        let b = repo(app.dir.path(), "auberge-marnegrise-demo");
+        let response = app.diff_get(&b);
+        assert_eq!(
+            code(&response),
+            Some(ErrorCode::OutsideTask),
+            "{response:?}"
+        );
+        assert_eq!(app.bound_repo(), Some(common_dir(&a)));
+        let response = app.mr_open(&a);
+        assert_eq!(
+            code(&response),
+            Some(ErrorCode::DetachedHead),
+            "{response:?}"
+        );
+    }
+
     // `mr.open` against a bare `origin` and a GitLab stub on 127.0.0.1; tokens in memory.
 
     const HOST: &str = "gitlab.example.invalid";
@@ -993,12 +1074,16 @@ mod app {
             let project = serde_json::json!({ "id": 1, "default_branch": default_branch });
             return ("200 OK", project.to_string());
         }
-        // Each parameter on its own, in any order.
+        // Each parameter on its own, in any order, percent-decoded as GitLab reads it.
         let param = |name: &str| {
             query
                 .split('&')
                 .find_map(|pair| pair.strip_prefix(name)?.strip_prefix('='))
-                .map(str::to_owned)
+                .map(|value| {
+                    percent_encoding::percent_decode_str(value)
+                        .decode_utf8_lossy()
+                        .into_owned()
+                })
         };
         let source = param("source_branch");
         let opened = param("state").as_deref() == Some("opened");
@@ -1113,6 +1198,25 @@ mod app {
             "the only commit's subject"
         );
         assert_eq!(created[0]["description"], "- add room 12");
+    }
+
+    /// A branch with a `/`: GitLab is sent it percent-encoded, and the open merge request is
+    /// found again by its real name.
+    #[test]
+    fn mr_open_finds_a_branch_with_a_slash() {
+        let stub = StubGitLab::start();
+        let app = start_with_forge(|dir| Some(mr_repo(dir)), stub.forge(Some(GITLAB_TOKEN)));
+        let repo = app.dir.path().join("hotel-vaulnaire-demo");
+        git(&repo, &["branch", "-q", "-m", "fix/spa-rooms"]);
+        let first = opened(app.mr_open(&repo));
+        assert!(first.created);
+        assert_eq!(stub.created()[0]["source_branch"], "fix/spa-rooms");
+        let second = opened(app.mr_open(&repo));
+        assert_eq!(second.url, first.url);
+        assert!(!second.created);
+        assert_eq!(stub.created().len(), 1);
+        let bare = app.dir.path().join("origin.git");
+        assert_eq!(rev(&bare, "refs/heads/fix/spa-rooms"), rev(&repo, "HEAD"));
     }
 
     #[test]
@@ -1271,6 +1375,32 @@ mod app {
             error
                 .message
                 .contains(&format!("{HOST}/auberge-de-marnegrise/demo")),
+            "{}",
+            error.message
+        );
+        assert_eq!(refs(&bare), before);
+        assert!(stub.created().is_empty());
+    }
+
+    /// Two `pushurl` entries, the first the right project, the second another: `git push`
+    /// would send to both, so refused, both projects named.
+    #[test]
+    fn mr_open_checks_every_push_url() {
+        let stub = StubGitLab::start();
+        let app = start_with_forge(|dir| Some(mr_repo(dir)), stub.forge(Some(GITLAB_TOKEN)));
+        let repo = app.dir.path().join("hotel-vaulnaire-demo");
+        let other = format!("ssh://git@{HOST}/auberge-de-marnegrise/demo.git");
+        git(&repo, &["config", "--add", "remote.origin.pushurl", &other]);
+        let bare = app.dir.path().join("origin.git");
+        let before = refs(&bare);
+        let response = app.mr_open(&repo);
+        let error = response.error.clone().unwrap();
+        assert_eq!(error.code, ErrorCode::NoOrigin, "{response:?}");
+        assert!(
+            error.message.contains(&format!("{HOST}/{PROJECT}"))
+                && error
+                    .message
+                    .contains(&format!("{HOST}/auberge-de-marnegrise/demo")),
             "{}",
             error.message
         );

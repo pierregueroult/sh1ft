@@ -175,8 +175,9 @@ pub struct WorkspaceWindow {
     confirm: Option<(Entity<TerminalView>, String)>,
     /// The command palette or the config problems, while open.
     palette: Option<Shown>,
-    /// A quit held for the user's answer: the agents still working when it was asked.
-    quit_confirm: Option<usize>,
+    /// A quit held for the user's answer: the agents still working and the unsent review
+    /// comments when it was asked.
+    quit_confirm: Option<(usize, usize)>,
     /// The terminals and the core are being stopped: the app quits next.
     quitting: bool,
     /// The diff panes, by the terminal each follows.
@@ -185,11 +186,26 @@ pub struct WorkspaceWindow {
     send_confirm: Option<String>,
     /// A diff pane's close held for the user's answer, its unsent comments at stake: its
     /// terminal and the question.
-    close_confirm: Option<(String, String)>,
+    close_confirm: Option<(HeldClose, String)>,
     /// A merge request's refusal asking the owner (copy `glab`'s token, ask for a commit).
     mr_offer: Option<diff::mr::Offer>,
     /// The notice over the panes: a merge request's URL, or something said once.
     banner: Option<diff::mr::Banner>,
+}
+
+/// What a close held for the user's answer closes once confirmed.
+enum HeldClose {
+    /// The diff pane following this terminal.
+    Diff(String),
+    /// Every leaf of a tab, terminals and diff panes.
+    Tab(Vec<String>),
+}
+
+impl HeldClose {
+    /// Whether the held close is about the diff pane following `terminal` alone.
+    fn is_diff_of(&self, terminal: &str) -> bool {
+        matches!(self, HeldClose::Diff(held) if held == terminal)
+    }
 }
 
 /// How long the prefix waits before it shows its keys: a quick hand never sees them.
@@ -612,6 +628,14 @@ impl WorkspaceWindow {
             .count()
     }
 
+    /// Review comments not yet sent, over every diff pane: quitting would drop them.
+    pub fn unsent_comments(&self, cx: &App) -> usize {
+        self.diffs
+            .values()
+            .map(|view| view.read(cx).comments().len())
+            .sum()
+    }
+
     /// The terminals and the core are being stopped: nothing new starts.
     pub fn quitting(&self) -> bool {
         self.quitting
@@ -709,7 +733,7 @@ impl WorkspaceWindow {
         if self
             .close_confirm
             .as_ref()
-            .is_some_and(|(held, _)| held == terminal)
+            .is_some_and(|(held, _)| held.is_diff_of(terminal))
         {
             self.close_confirm = None;
         }
@@ -735,7 +759,7 @@ impl WorkspaceWindow {
         if self
             .close_confirm
             .as_ref()
-            .is_some_and(|(t, _)| !diffs.contains_key(t))
+            .is_some_and(|(held, _)| matches!(held, HeldClose::Diff(t) if !diffs.contains_key(t)))
         {
             self.close_confirm = None;
         }
@@ -849,27 +873,66 @@ impl WorkspaceWindow {
         else {
             return;
         };
-        let unsent = self
-            .diffs
-            .get(&terminal)
-            .map_or(0, |v| v.read(cx).comments().len());
+        self.close_diff_asking(terminal, window, cx);
+    }
+
+    /// Closes the diff pane following `terminal`, after a question when it holds unsent
+    /// comments.
+    fn close_diff_asking(&mut self, terminal: String, window: &mut Window, cx: &mut Context<Self>) {
+        let unsent = self.unsent_in(&[diff_leaf(&terminal)], cx);
+        self.close_asking(HeldClose::Diff(terminal), unsent, window, cx);
+    }
+
+    /// Review comments not yet sent in the diff panes among `leaves`.
+    fn unsent_in(&self, leaves: &[String], cx: &App) -> usize {
+        leaves
+            .iter()
+            .filter_map(|leaf| diff_target(leaf))
+            .filter_map(|terminal| self.diffs.get(terminal))
+            .map(|view| view.read(cx).comments().len())
+            .sum()
+    }
+
+    /// Closes `held` at once without unsent comments, else asks first. One question at a
+    /// time: while another close waits, this one does nothing and everything stays open.
+    fn close_asking(
+        &mut self,
+        held: HeldClose,
+        unsent: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         match diff::discard_question(unsent) {
+            Some(_) if self.close_confirm.is_some() => {}
             Some(question) => {
                 self.palette = None;
-                self.close_confirm = Some((terminal, question));
+                self.close_confirm = Some((held, question));
                 cx.notify();
             }
-            None => self.close_diff(&terminal, window, cx),
+            None => self.close_held(held, window, cx),
         }
     }
 
-    /// Closes the diff pane and drops its comments, or keeps both; then the focus comes back.
+    /// Closes what `held` names, without asking.
+    fn close_held(&mut self, held: HeldClose, window: &mut Window, cx: &mut Context<Self>) {
+        match held {
+            HeldClose::Diff(terminal) => self.close_diff(&terminal, window, cx),
+            HeldClose::Tab(leaves) => {
+                for leaf in leaves {
+                    self.close_leaf_now(&leaf, window, cx);
+                }
+            }
+        }
+    }
+
+    /// Closes the held diff pane or tab and drops their comments, or keeps everything; then the
+    /// focus comes back.
     fn answer_close(&mut self, accept: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((terminal, _)) = self.close_confirm.take() else {
+        let Some((held, _)) = self.close_confirm.take() else {
             return;
         };
         if accept {
-            self.close_diff(&terminal, window, cx);
+            self.close_held(held, window, cx);
         }
         self.refocus(window, cx);
         cx.notify();
@@ -957,18 +1020,20 @@ impl WorkspaceWindow {
         }
     }
 
-    /// `Quit`, or the window closing: asks first while agents work, else quits.
+    /// `Quit`, or the window closing: asks first while agents work or review comments are
+    /// unsent, else quits.
     pub fn request_quit(&mut self, cx: &mut Context<Self>) {
         if self.quitting || self.quit_confirm.is_some() {
             return;
         }
         let busy = self.busy_agents();
-        if busy == 0 {
+        let unsent = self.unsent_comments(cx);
+        if busy == 0 && unsent == 0 {
             self.quit(cx);
             return;
         }
         self.palette = None;
-        self.quit_confirm = Some(busy);
+        self.quit_confirm = Some((busy, unsent));
         cx.notify();
     }
 
@@ -1012,8 +1077,15 @@ impl WorkspaceWindow {
         let tokens = cx.try_global::<ApiTokens>().cloned();
         let server = cx.try_global::<ApiServer>().map(|s| s.0.clone());
         let mr_jobs = cx.try_global::<ApiHandler>().map(|h| h.0.mr_jobs());
-        cx.spawn(async move |_, cx| {
-            api_work_settled(server, mr_jobs).await;
+        cx.spawn(async move |this, cx| {
+            // The wait for a push can be long (its hooks run): say why nothing happens yet, as
+            // soon as a merge request is seen at work.
+            api_work_settled(server, mr_jobs, || {
+                let _ = this.update(cx, |w, cx| {
+                    w.show_banner(diff::mr::Banner::note(MR_WAIT_NOTICE), cx);
+                });
+            })
+            .await;
             let stop = cx.background_spawn(async move { stop_everything(&client).await });
             let timer = cx.background_executor().timer(STOP_TIMEOUT);
             let stopped = matches!(future::select(stop, timer).await, Either::Left((Ok(()), _)));
@@ -1732,9 +1804,9 @@ impl WorkspaceWindow {
             .selected_tab()
             .map(|t| t.layout.leaves().into_iter().map(str::to_owned).collect())
             .unwrap_or_default();
-        for address in addresses {
-            self.close_address(&address, window, cx);
-        }
+        // One question for the whole tab, before any of it closes.
+        let unsent = self.unsent_in(&addresses, cx);
+        self.close_asking(HeldClose::Tab(addresses), unsent, window, cx);
     }
 
     fn focus_dir(&mut self, dir: Direction, window: &mut Window, cx: &mut Context<Self>) {
@@ -1798,6 +1870,14 @@ impl WorkspaceWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        match diff_target(address) {
+            Some(terminal) => self.close_diff_asking(terminal.to_owned(), window, cx),
+            None => self.close_leaf_now(address, window, cx),
+        }
+    }
+
+    /// Closes a leaf without asking: a diff pane closes, a terminal is killed.
+    fn close_leaf_now(&mut self, address: &str, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(terminal) = diff_target(address) {
             let terminal = terminal.to_owned();
             self.close_diff(&terminal, window, cx);
@@ -2076,7 +2156,10 @@ impl Render for WorkspaceWindow {
                     .as_ref()
                     .map(|(_, text)| paste_dialog(text, &c, cx)),
             )
-            .children(self.quit_confirm.map(|busy| quit_dialog(busy, &c, cx)))
+            .children(
+                self.quit_confirm
+                    .map(|(busy, unsent)| quit_dialog(busy, unsent, &c, cx)),
+            )
             .children(self.send_confirm.as_ref().map(|_| send_dialog(&c, cx)))
             .children(
                 self.close_confirm
@@ -2164,15 +2247,24 @@ const API_SETTLE: Duration = Duration::from_secs(10);
 /// Waits for the local API's work in flight (a diff, a push) before the terminals stop: at most
 /// [`API_SETTLE`], or [`MR_DEADLINE`] while a merge request is at work (`mr_jobs`, counted by
 /// the handler, so the owner's own `m` is waited on even when the socket could not be served).
+///
+/// `on_mr_seen` runs once, the first time a merge request is seen at work, for the window to say
+/// why the quit waits.
 pub async fn api_work_settled(
     server: Option<std::sync::Arc<ServerHandle>>,
     mr_jobs: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
+    mut on_mr_seen: impl FnMut(),
 ) {
     let start = std::time::Instant::now();
+    let mut seen = false;
     loop {
         let mrs = mr_jobs
             .as_ref()
             .map_or(0, |n| n.load(std::sync::atomic::Ordering::SeqCst));
+        if mrs > 0 && !seen {
+            seen = true;
+            on_mr_seen();
+        }
         let requests = server.as_ref().map_or(0, |s| s.in_flight());
         let deadline = if mrs > 0 { MR_DEADLINE } else { API_SETTLE };
         if mrs + requests == 0 || start.elapsed() >= deadline {
@@ -2185,12 +2277,24 @@ pub async fn api_work_settled(
 /// How often the quit looks at the local API's work.
 const SETTLE_POLL: Duration = Duration::from_millis(20);
 
-/// What the quit asks while `busy` agents work.
-pub fn quit_question(busy: usize) -> String {
-    match busy {
-        1 => "1 agent is still working. Quit anyway?".to_owned(),
-        n => format!("{n} agents are still working. Quit anyway?"),
-    }
+/// What the window says while the quit waits for a merge request's push.
+pub const MR_WAIT_NOTICE: &str = "Waiting for the merge request push to finish…";
+
+/// What the quit asks while `busy` agents work and `unsent` review comments wait: each
+/// non-zero count gives a reason. `request_quit` asks only when one of them is non-zero.
+pub fn quit_question(busy: usize, unsent: usize) -> String {
+    let agents = match busy {
+        0 => None,
+        1 => Some("1 agent is still working".to_owned()),
+        n => Some(format!("{n} agents are still working")),
+    };
+    let comments = match unsent {
+        0 => None,
+        1 => Some("1 unsent comment will be discarded".to_owned()),
+        n => Some(format!("{n} unsent comments will be discarded")),
+    };
+    let reasons: Vec<String> = [agents, comments].into_iter().flatten().collect();
+    format!("{}. Quit anyway?", reasons.join(" and "))
 }
 
 /// Lines of a held paste shown in its dialog.
@@ -2252,8 +2356,13 @@ pub(crate) fn dialog(
         )
 }
 
-/// The question before quitting while agents work: Quit or Cancel.
-fn quit_dialog(busy: usize, c: &theme::Chrome, cx: &mut Context<WorkspaceWindow>) -> Div {
+/// The question before quitting while agents work or comments are unsent: Quit or Cancel.
+fn quit_dialog(
+    busy: usize,
+    unsent: usize,
+    c: &theme::Chrome,
+    cx: &mut Context<WorkspaceWindow>,
+) -> Div {
     let content = div()
         .flex()
         .flex_col()
@@ -2262,7 +2371,7 @@ fn quit_dialog(busy: usize, c: &theme::Chrome, cx: &mut Context<WorkspaceWindow>
             div()
                 .text_size(px(theme::TEXT_BODY))
                 .text_color(c.text)
-                .child(quit_question(busy)),
+                .child(quit_question(busy, unsent)),
         )
         .child(
             div()

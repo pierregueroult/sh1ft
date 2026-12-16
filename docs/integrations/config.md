@@ -182,12 +182,21 @@ a key goes to the prefix, not to the diff pane.
 `blocked` refuses them, the refusal shows in the pane's header and the comments stay. To an
 agent that is `working` the pane asks first. A terminal gone leaves the pane open with
 "terminal closed"; `r` and `m` then do nothing. The diff is read again when the agent's status
-moves to `done`. Diff panes are never saved in `ui.json`.
+moves to `done`. Diff panes are never saved in `ui.json`. A file whose patch is over 4 MiB
+(`UNIFIED_BUDGET`, git is stopped there), or an untracked file over 1 MB, shows as "too large to
+show"; when the whole patch is over 4 MiB, the files are read one by one within one shared
+4 MiB, and those past it show as "too large to show" too.
 
 The header counts the comments waiting to be sent. A comment whose line a refresh no longer
 shows is still sent and listed under "Earlier comments" at the end. Closing a diff pane that
-holds unsent comments (`escape` or close pane) asks "Discard N unsent comments?" first. When a
-pinned terminal ends, its diff pane closes with it.
+holds unsent comments (`escape`, close pane, or the sidebar's close button) asks "Discard N
+unsent comments?" first. Close tab asks the same once, before anything of the tab closes, N
+being the unsent comments of all its diff panes: escape keeps the whole tab (its terminals keep
+running), enter kills its terminals and closes its diff panes. One question at a time: a close
+asked while another question waits does nothing, everything stays open, ask it again once the
+first is answered (the dialog takes the keys and the clicks, so this matters only to closes
+that do not come from them). Without unsent comments every close is immediate. Quitting folds
+the count into its own question. When a pinned terminal ends, its diff pane closes with it.
 
 ## Copy mode
 

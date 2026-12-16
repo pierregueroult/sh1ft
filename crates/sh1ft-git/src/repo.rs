@@ -156,6 +156,31 @@ pub fn resolve(cwd: &Path) -> Result<Task, GitError> {
     })
 }
 
+/// The canonical `git-common-dir` of the work tree holding `path`: the repository every
+/// worktree of it shares. Unlike [`resolve`], a detached HEAD is fine; outside a work tree is
+/// `NotInRepo`.
+pub fn common_dir(path: &Path) -> Result<PathBuf, GitError> {
+    let out = output(git(path).args([
+        "rev-parse",
+        "--path-format=absolute",
+        "--show-toplevel",
+        "--git-common-dir",
+    ]))?;
+    if !out.status.success() {
+        return Err(GitError::NotInRepo);
+    }
+    let mut lines = out.stdout.split(|b| *b == b'\n');
+    let (Some(root), Some(common_dir)) = (lines.next(), lines.next()) else {
+        return Err(GitError::NotInRepo);
+    };
+    if root.is_empty() || common_dir.is_empty() {
+        return Err(GitError::NotInRepo);
+    }
+    PathBuf::from(OsStr::from_bytes(common_dir))
+        .canonicalize()
+        .map_err(|e| GitError::Failed(format!("cannot read the repository folder: {e}")))
+}
+
 /// Whether both tasks belong to the same repository (any worktree of it).
 pub fn same_repository(a: &Task, b: &Task) -> bool {
     match (a.common_dir.canonicalize(), b.common_dir.canonicalize()) {
@@ -223,11 +248,16 @@ pub fn origin_url(task: &Task) -> Result<String, GitError> {
     Ok(text(&url))
 }
 
-/// `origin`'s push URL (`pushurl`, `pushInsteadOf` applied; the fetch URL when none is set).
-pub fn origin_push_url(task: &Task) -> Result<String, GitError> {
+/// Every URL `git push origin` pushes to (`pushurl`, each of several, `pushInsteadOf` applied;
+/// the fetch URL when none is set).
+pub fn origin_push_urls(task: &Task) -> Result<Vec<String>, GitError> {
     origin_url(task)?;
-    let url = run(git(&task.root).args(["remote", "get-url", "--push", "origin"]))?;
-    Ok(text(&url))
+    let urls = run(git(&task.root).args(["remote", "get-url", "--push", "--all", "origin"]))?;
+    Ok(text(&urls)
+        .lines()
+        .filter(|url| !url.is_empty())
+        .map(str::to_owned)
+        .collect())
 }
 
 /// Subjects of the commits on HEAD since `base`, oldest first.

@@ -97,8 +97,9 @@ impl AppHandler {
     }
 
     /// Opens the merge request of the task of `cwd`, for `caller`: the folder check, one at a
-    /// time per work tree (`Busy`), then [`mr::open`] on a blocking thread, counted until it ends. Past [`MR_DEADLINE`] the
-    /// caller is answered `Internal`; the push, already started, runs to its end.
+    /// time per work tree (`Busy`), then [`mr::open`] on a blocking thread, counted until it
+    /// ends. Past [`MR_DEADLINE`] the caller is answered `Internal`; the push, already started,
+    /// runs to its end.
     pub async fn open_mr(
         &self,
         caller: &Caller,
@@ -153,9 +154,11 @@ impl AppHandler {
                 // The spawn folder's repository, else this request's. Looked up before taking
                 // the lock, so the check below binds only if no other request did meanwhile.
                 let spawned = match self.spawn_folder(terminal).await {
-                    Some(folder) => smol::unblock(move || resolve_repo(&folder).ok())
-                        .await
-                        .map(|(_, repo)| repo),
+                    // `common_dir`, not `resolve`: a shell started on a detached HEAD
+                    // still binds its repository.
+                    Some(folder) => {
+                        smol::unblock(move || sh1ft_git::common_dir(&folder).ok()).await
+                    }
                     None => None,
                 };
                 self.bind_once(terminal, spawned.unwrap_or_else(|| repo.clone()))?

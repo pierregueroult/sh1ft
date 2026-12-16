@@ -252,10 +252,11 @@ impl DiffState {
         }
     }
 
-    /// One file's hunks, loaded on demand.
-    pub fn set_hunks(&mut self, path: &str, hunks: Vec<Hunk>) {
+    /// One file's hunks, loaded on demand; `None` marks it too large to show.
+    pub fn set_hunks(&mut self, path: &str, hunks: Option<Vec<Hunk>>) {
         if let Some(file) = self.diff.files.iter_mut().find(|f| f.path == path) {
-            file.hunks = Some(hunks);
+            file.too_large = hunks.is_none();
+            file.hunks = hunks;
         }
     }
 }

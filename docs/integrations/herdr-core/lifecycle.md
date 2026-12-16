@@ -106,7 +106,8 @@ and others read `XDG_CONFIG_HOME`: to check before setting them.
   token (`api::handlers::task_for`), else `outside_task`; any worktree of it is the same
   repository. The binding is the repository of the terminal's spawn folder (`TerminalInfo.cwd`
   from `terminal.list`, asked by the window; never `foreground.cwd`, which is the command
-  itself when it runs), else, when that folder is in no repository (a shell opened in `$HOME`)
+  itself when it runs; read with `sh1ft_git::common_dir`, so a detached HEAD there still
+  binds), else, when that folder is in no repository (a shell opened in `$HOME`)
   or the window cannot say within 5 s, the repository of the first request that names one.
   Outside a repository: `not_in_repo`; on a detached HEAD: `detached_head`. A call that runs
   git answers `internal` "git did not answer in 30 seconds" past that deadline; the git process
@@ -115,8 +116,9 @@ and others read `XDG_CONFIG_HOME`: to check before setting them.
 - The `sh1ft` command (crate `sh1ft-cli`): `sh1ft hello`, `sh1ft diff` (`diff.show`),
   `sh1ft diff --print` (`diff.get`, prints the unified diff), `sh1ft mr open [--title T]
   [--description D] [--draft]` (prints the URL, then the project it is on); `--json` prints
-  the raw result instead of plain text, never colored. Exit codes: 0 success, 1 refused or failed (`sh1ft: <message> (<code>)` on stderr),
-  2 usage, 3 no `SH1FT_SOCKET` or `SH1FT_TOKEN` (`sh1ft: run this inside a sh1ft pane`).
+  the raw result instead of plain text, never colored. Exit codes: 0 success, 1 refused or
+  failed (`sh1ft: <message> (<code>)` on stderr), 2 usage, 3 no `SH1FT_SOCKET` or
+  `SH1FT_TOKEN` (`sh1ft: run this inside a sh1ft pane`).
 - A test that is killed (a hung mutation run) skips its `Drop` and leaves its isolated core
   running under `/tmp/hc*`: stop it with that folder's `HC_SOCKET`, `HC_SESSION` (the name under
   `state/herdr-core/`) and `XDG_STATE_HOME`, then `herdr-core server stop`.
@@ -128,7 +130,11 @@ Decision [0005](../../architecture/decisions/0005-quitting-stops-the-terminals.m
 - Before stopping, the quit waits for the local API's work in flight (`api_work_settled`):
   requests read and not yet answered, 10 s at most; while a merge request is at work (counted by
   the handler until its blocking job ends, the owner's own `m` included, served socket or not)
-  up to `MR_DEADLINE`, 120 s.
+  up to `MR_DEADLINE`, 120 s. The first time the wait sees a merge request at work, the
+  window's notice says "Waiting for the merge request push to finish…".
+- The quit asks first while an agent works or a diff pane holds unsent review comments, one
+  question for both ("1 agent is still working and 2 unsent comments will be discarded. Quit
+  anyway?").
 - A quit (`Quit` or closing the window) runs `core::stop_everything`: `terminal.list` with
   `all`, then for each terminal `terminal.kill` (unless finished) and `terminal.rm`, then
   `server.stop`, then it waits for the core to hang up. `server.stop` alone would park kept

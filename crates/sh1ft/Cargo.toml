@@ -32,4 +32,6 @@ raw-window-handle = "0.6"
 # `GitLab::with_base`, for the merge request tests against a local stub.
 sh1ft-forge = { path = "../sh1ft-forge", features = ["testing"] }
 gpui = { version = "=0.2.2", features = ["test-support"] }
+# The GitLab stub decodes the query it is sent.
+percent-encoding = "2.3"
 tempfile = "3"

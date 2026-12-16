@@ -15,6 +15,17 @@ pub fn push(task: &Task, default_branch: &str) -> Result<(), GitError> {
     // A full `src:dst` refspec: a branch named `+name` would otherwise read as a forced push,
     // and `--` keeps any argument after it from being taken as an option.
     let refspec = format!("refs/heads/{0}:refs/heads/{0}", task.branch);
-    run(git_write(&task.root).args(["push", "-u", "origin", "--", &refspec]))?;
+    // `ext::` transports run any command a URL names: refused, as on the reads. Not
+    // `core.fsmonitor=false`: `-c` reaches the git commands of the owner's pre-push hooks
+    // (`GIT_CONFIG_PARAMETERS`), and those must run as in a shell.
+    run(git_write(&task.root).args([
+        "-c",
+        "protocol.ext.allow=never",
+        "push",
+        "-u",
+        "origin",
+        "--",
+        &refspec,
+    ]))?;
     Ok(())
 }

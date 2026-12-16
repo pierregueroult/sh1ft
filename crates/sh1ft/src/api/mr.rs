@@ -137,8 +137,9 @@ pub fn open(
     Ok(result(&url, true, project))
 }
 
-/// The host and project `origin` names, its push URL naming the same: else the branch would go
-/// to one project and the merge request be opened on another.
+/// The host and project `origin` names, every push URL naming the same (host compared without
+/// its port, which differs between SSH and HTTPS): else the branch would go to one project and
+/// the merge request be opened on another.
 fn origin_project(task: &Task) -> Result<Remote, MrRefused> {
     let url = sh1ft_git::origin_url(task)?;
     let Some(remote) = parse_remote(&url) else {
@@ -147,21 +148,72 @@ fn origin_project(task: &Task) -> Result<Remote, MrRefused> {
             "origin's URL names no host and project to open a merge request on",
         ));
     };
-    let push_url = sh1ft_git::origin_push_url(task)?;
-    match parse_remote(&push_url) {
-        Some(pushed) if pushed == remote => Ok(remote),
-        pushed => Err(refused(
+    let push_urls = sh1ft_git::origin_push_urls(task)?;
+    if push_urls.is_empty() {
+        return Err(refused(
             ErrorCode::NoOrigin,
-            format!(
-                "origin fetches from {}/{} but pushes to {}: set both to the same project",
-                remote.host,
-                remote.project,
-                pushed.map_or_else(
-                    || "a URL that names no GitLab project".to_owned(),
-                    |p| format!("{}/{}", p.host, p.project)
-                ),
-            ),
-        )),
+            "origin has no push URL to send the branch to",
+        ));
+    }
+    for push_url in &push_urls {
+        match parse_remote(push_url) {
+            Some(pushed) if same_project(&url, &remote, push_url, &pushed) => {}
+            pushed => {
+                return Err(refused(
+                    ErrorCode::NoOrigin,
+                    format!(
+                        "origin fetches from {}/{} but pushes to {}: set both to the same project",
+                        remote.host,
+                        remote.project,
+                        pushed.map_or_else(
+                            || "a URL that names no GitLab project".to_owned(),
+                            |p| format!("{}/{}", p.host, p.project)
+                        ),
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(remote)
+}
+
+/// Whether the fetch URL `a_url` (parsed as `a`) and the push URL `b_url` (parsed as `b`) name
+/// the same project: same project path, and the same host as parsed (its port included for
+/// HTTP(S)) and the same scheme when both go the same way. Only between SSH and HTTP(S) is the
+/// port left out: the two never share one.
+fn same_project(a_url: &str, a: &Remote, b_url: &str, b: &Remote) -> bool {
+    if a.project != b.project {
+        return false;
+    }
+    let (a_way, b_way) = (transport(a_url), transport(b_url));
+    let web = |way: &str| matches!(way, "http" | "https");
+    if a_way == b_way {
+        a.host == b.host
+    } else if (a_way == "ssh" && web(&b_way)) || (web(&a_way) && b_way == "ssh") {
+        host_name(&a.host) == host_name(&b.host)
+    } else {
+        false
+    }
+}
+
+/// How `url` reaches its host: its scheme in lower case, `ssh` for the scp-like form
+/// (`git@host:path`) and the scheme's aliases.
+fn transport(url: &str) -> String {
+    match url.trim().split_once("://") {
+        Some((scheme, _)) => match scheme.to_ascii_lowercase().as_str() {
+            "ssh" | "git+ssh" | "ssh+git" => "ssh".to_owned(),
+            other => other.to_owned(),
+        },
+        None => "ssh".to_owned(),
+    }
+}
+
+/// `host` without a trailing `:port` (digits after the last `:`), so a bracketed IPv6 host
+/// (`[::1]:8443`) keeps its brackets and address: the colons inside are never a port.
+fn host_name(host: &str) -> &str {
+    match host.rsplit_once(':') {
+        Some((name, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => name,
+        _ => host,
     }
 }
 
@@ -281,6 +333,67 @@ mod tests {
         );
         let error = forge_error(project, &ForgeError::Network).error;
         assert_eq!(error.message, format!("{project}: could not reach GitLab"));
+    }
+
+    /// Both URLs parsed, then compared.
+    fn same(fetch: &str, push: &str) -> bool {
+        let (a, b) = (parse_remote(fetch).unwrap(), parse_remote(push).unwrap());
+        same_project(fetch, &a, push, &b)
+    }
+
+    #[test]
+    fn same_project_ignores_the_port_only_between_ssh_and_https() {
+        let web = "https://gitlab.example.invalid:8443/hotel-vaulnaire/demo.git";
+        assert!(same(
+            web,
+            "ssh://git@gitlab.example.invalid:2222/hotel-vaulnaire/demo.git"
+        ));
+        assert!(same(
+            web,
+            "git@gitlab.example.invalid:hotel-vaulnaire/demo.git"
+        ));
+        assert!(same(
+            "git@gitlab.example.invalid:hotel-vaulnaire/demo.git",
+            "https://gitlab.example.invalid/hotel-vaulnaire/demo"
+        ));
+        assert!(same(web, web));
+        // Within HTTP(S): the port and the scheme count.
+        assert!(!same(
+            web,
+            "https://gitlab.example.invalid:9443/hotel-vaulnaire/demo.git"
+        ));
+        assert!(!same(
+            web,
+            "https://gitlab.example.invalid/hotel-vaulnaire/demo.git"
+        ));
+        assert!(!same(
+            "https://gitlab.example.invalid/hotel-vaulnaire/demo.git",
+            "http://gitlab.example.invalid/hotel-vaulnaire/demo.git"
+        ));
+        // Another project or host.
+        assert!(!same(
+            web,
+            "git@gitlab.example.invalid:hotel-vaulnaire/other.git"
+        ));
+        assert!(!same(
+            web,
+            "git@gitlab.other.invalid:hotel-vaulnaire/demo.git"
+        ));
+    }
+
+    #[test]
+    fn host_name_keeps_bracketed_ipv6() {
+        assert_eq!(host_name("[::1]:8443"), "[::1]");
+        assert_eq!(host_name("[::1]"), "[::1]");
+        assert_eq!(host_name("[fe80::1%en0]:22"), "[fe80::1%en0]");
+        assert_eq!(
+            host_name("gitlab.example.invalid:8443"),
+            "gitlab.example.invalid"
+        );
+        assert_eq!(
+            host_name("gitlab.example.invalid"),
+            "gitlab.example.invalid"
+        );
     }
 
     #[test]

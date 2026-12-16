@@ -223,7 +223,9 @@ fn tracked_file(entry: &Entry) -> FileDiff {
 }
 
 /// Loads every tracked file's hunks in one patch. Its blocks come in the order of the raw
-/// records; if their number differs, each file is loaded on its own.
+/// records; if their number differs, or the patch is over [`UNIFIED_BUDGET`], each file is loaded
+/// on its own, all of them within one [`UNIFIED_BUDGET`] together: a file whose patch is over
+/// what is left of it is marked `too_large`.
 fn fill_tracked_hunks(
     task: &Task,
     rev: &str,
@@ -233,11 +235,18 @@ fn fill_tracked_hunks(
     if entries.is_empty() {
         return Ok(());
     }
-    let patch = run(diff_command(task)
-        .args(PATCH_OPTIONS)
-        .args(["--end-of-options", rev, "--"]))?;
-    let blocks = parse_patch(&patch);
-    if blocks.len() == entries.len() {
+    let (patch, truncated) = run_bounded(
+        diff_command(task)
+            .args(PATCH_OPTIONS)
+            .args(["--end-of-options", rev, "--"]),
+        UNIFIED_BUDGET,
+    )?;
+    let blocks = if truncated {
+        Vec::new()
+    } else {
+        parse_patch(&patch)
+    };
+    if !truncated && blocks.len() == entries.len() {
         for (file, hunks) in files.iter_mut().zip(blocks) {
             if !file.binary {
                 file.hunks = Some(hunks);
@@ -245,27 +254,36 @@ fn fill_tracked_hunks(
         }
         return Ok(());
     }
+    let mut left = UNIFIED_BUDGET;
     for (file, entry) in files.iter_mut().zip(entries) {
-        if !file.binary {
-            file.hunks = Some(tracked_hunks(
-                task,
-                rev,
-                &entry.path,
-                entry.old_path.as_deref(),
-            )?);
+        if file.binary {
+            continue;
+        }
+        let read = match left {
+            0 => None,
+            _ => tracked_hunks(task, rev, &entry.path, entry.old_path.as_deref(), left)?,
+        };
+        match read {
+            Some((hunks, bytes)) => {
+                left = left.saturating_sub(bytes);
+                file.hunks = Some(hunks);
+            }
+            None => file.too_large = true,
         }
     }
     Ok(())
 }
 
 /// The hunks of `path`; with its `old_path`, both names are in the pathspec so the rename is
-/// paired as in the full diff instead of showing the whole file as added.
+/// paired as in the full diff instead of showing the whole file as added. With the patch's size
+/// in bytes; `None` when it is over `budget` (git is stopped there).
 fn tracked_hunks(
     task: &Task,
     rev: &str,
     path: &[u8],
     old_path: Option<&[u8]>,
-) -> Result<Vec<Hunk>, GitError> {
+    budget: usize,
+) -> Result<Option<(Vec<Hunk>, usize)>, GitError> {
     let mut cmd = diff_command(task);
     cmd.args(PATCH_OPTIONS)
         .args(["--end-of-options", rev, "--"])
@@ -273,32 +291,45 @@ fn tracked_hunks(
     if let Some(old) = old_path {
         cmd.arg(literal(old));
     }
-    let patch = run(&mut cmd)?;
-    Ok(parse_patch(&patch).into_iter().flatten().collect())
+    let (patch, truncated) = run_bounded(&mut cmd, budget)?;
+    if truncated {
+        return Ok(None);
+    }
+    let hunks = parse_patch(&patch).into_iter().flatten().collect();
+    Ok(Some((hunks, patch.len())))
 }
 
 /// One file's hunks, for a diff loaded on demand. `base` is the diff's `base`, `old_path` the
-/// file's `old_path` (a rename).
+/// file's `old_path` (a rename). `None` when the file is too large to show: an untracked file
+/// over `max_untracked_bytes`, a tracked one whose patch is over [`UNIFIED_BUDGET`].
 pub fn file_hunks(
     task: &Task,
     base: Option<&str>,
     path: &str,
     old_path: Option<&str>,
-) -> Result<Vec<Hunk>, GitError> {
+) -> Result<Option<Vec<Hunk>>, GitError> {
     let untracked = list_untracked(task, Some(path.as_bytes()))?;
     if let Some(rel) = untracked.first() {
         return Ok(
             match load_untracked(&task.root, rel, &Limits::DEFAULT, true) {
-                Content::Text(text) | Content::Link(text) => added_hunks(&text),
-                _ => Vec::new(),
+                Content::Text(text) | Content::Link(text) => Some(added_hunks(&text)),
+                Content::TooLarge(_) => None,
+                _ => Some(Vec::new()),
             },
         );
     }
     let rev = rev_for(task, base)?;
-    tracked_hunks(task, &rev, path.as_bytes(), old_path.map(str::as_bytes))
+    let hunks = tracked_hunks(
+        task,
+        &rev,
+        path.as_bytes(),
+        old_path.map(str::as_bytes),
+        UNIFIED_BUDGET,
+    )?;
+    Ok(hunks.map(|(hunks, _)| hunks))
 }
 
-/// The byte budget of `unified`.
+/// The byte budget of `unified`, and of one patch read for the diff view's hunks.
 pub const UNIFIED_BUDGET: usize = 4 * 1024 * 1024;
 
 /// The task's diff as unified text, untracked files included, for an agent to read. At most

@@ -9,7 +9,7 @@ tokens live. Spec: [lot 1](../superpowers/specs/2026-12-16-lot-1-api-diff-mr-des
 - `crates/sh1ft-forge`: `parse_remote` (SSH, scp-like and HTTPS `origin` URLs, so self-hosted
   instances work), the `GitLab` REST client, the `TokenStore` trait with `KeychainStore` and
   `MemoryStore`, and `glab_token`.
-- `crates/sh1ft-git`: `default_branch`, `is_dirty`, `origin_url`, `origin_push_url`,
+- `crates/sh1ft-git`: `default_branch`, `is_dirty`, `origin_url`, `origin_push_urls`,
   `branch_subjects`, `is_pushed`, `push` (system `git`, so the owner's credentials and pre-push
   hooks apply; never `main` nor `master`, `PROTECTED_BRANCHES`).
 - `crates/sh1ft/src/api/mr.rs`: the `mr.open` steps (`mr::open`) and `ForgeAccess`, the token
@@ -31,19 +31,28 @@ refusal code:
    `origin/HEAD` and the local branches, so the local default only refuses early and is the
    diff's base; it is never what decides the target or what may be pushed.
 4. `origin` and a host and project read from its URL (`git remote get-url origin`, which expands
-   `insteadOf`), and its push URL (`get-url --push`: `pushurl`, `pushInsteadOf`) naming the same
-   host and project: `no_origin`, the message naming both. Else the branch would go to one
-   project and the merge request be opened on another.
+   `insteadOf`), and every one of its push URLs (`get-url --push --all`: each `pushurl`,
+   `pushInsteadOf`) naming the same project path and host: `no_origin`, the message naming
+   both. Two URLs of the same scheme (`http`, `https`, `ssh` with the scp-like form) must have
+   the same host, port included for HTTP(S), so `http` against `https` or another HTTPS port
+   is refused; only between SSH and HTTP(S) is the port left out (a bracketed IPv6 host keeps
+   its address). Else the branch would go to one project and the merge request be opened on
+   another.
 5. A token for that host: `no_forge_token`. The message says to add one in Settings, GitLab; it
    never reads nor offers `glab`'s token (that offer is the owner's, in the UI).
 6. The project's default branch as GitLab says (`GET /projects/:id`, `default_branch`): on it,
    `default_branch`; GitLab unreachable or refusing, `forge`. It is the merge request's target
    and the branch `push` refuses.
 7. Uncommitted or untracked changes: `uncommitted_changes`. sh1ft never commits or stages.
+   This check runs after the GitLab project lookup of step 6: with GitLab down, a dirty tree
+   answers `forge`, not `uncommitted_changes`.
 8. An open merge request from the branch (in the project itself, not a fork): returned with
    `created: false`. Pushed first only when `refs/remotes/origin/<branch>` is not HEAD.
 9. Else `git push -u origin -- refs/heads/<b>:refs/heads/<b>` (never `--force`, never GitLab's
-   default branch, `main` or `master`): `git` with git's message.
+   default branch, `main` or `master`): `git` with git's message. It runs with
+   `-c protocol.ext.allow=never` (no `ext::` transport runs a command), but not with
+   `core.fsmonitor=false` as the reads do: `-c` reaches the git commands of the owner's
+   pre-push hooks, which run as in a shell.
 10. Create against GitLab's default branch: `forge`. Title: `--title` unless blank, else the
    subject of the branch's only commit, else the branch name. Description: `--description`
    unless blank, else `- <subject>` per commit (`<local default>..HEAD`). `--draft` prefixes
@@ -59,7 +68,9 @@ All of it runs on a blocking thread with its own deadline of 120 s (the push run
 end. One merge request at a time per work tree: another `mr.open` or `m` for it meanwhile gets
 `busy`, until the blocking job really ends (not at the deadline). The job is counted
 (`AppHandler::mr_jobs`) until it ends; the quit waits for it up to 120 s, the owner's own `m`
-included, even when the socket could not be served (other API work: 10 s).
+included, even when the socket could not be served (other API work: 10 s). As soon as the
+quit's wait sees a merge request at work, even one started after the quit began, the window's
+notice says "Waiting for the merge request push to finish…".
 
 `sh1ft mr open` prints the URL on the first line, then `merge request created on <project>` or
 `already open`; `--json` the raw result. Refusal messages lose their control characters before
@@ -69,10 +80,12 @@ they reach the terminal.
 
 - `m` in a diff pane calls the same handler in-process as the owner (`ApiHandler` global). The
   header says "Opening the merge request…", then the refusal if any.
-- Success: a notice at the window's bottom right (not the pane's header: a ruling of lot 1), "Merge request created on `<project>`" and the
-  URL; `cmd`-click opens it with the system opener, `https://` URLs only; ✕ dismisses it.
+- Success: a notice at the window's bottom right (not the pane's header: a ruling of lot 1),
+  "Merge request created on `<project>`" and the URL; `cmd`-click opens it with the system
+  opener, `https://` URLs only; ✕ dismisses it.
 - `no_forge_token` when `glab`'s config holds a token for that host: one question naming the
-  host (none while the palette's token input is open: it stays); yes copies it to the Keychain under that host, then opens the merge request again.
+  host (none while the palette's token input is open: it stays); yes copies it to the Keychain
+  under that host, then opens the merge request again.
 - `uncommitted_changes`: one question; yes sends exactly "Please commit your changes." to the
   agent's terminal through `terminal.send` (never forced).
 - The same notice says once, at launch, when the API socket could not be served.
@@ -105,7 +118,8 @@ they reach the terminal.
 
 ## Tests
 
-`crates/sh1ft/tests/api.rs` (`mr_open_*`): a clone whose `origin` fetches from
+`crates/sh1ft/tests/api.rs` (`mr_open_*`, among them two `pushurl` entries and a branch with a
+`/`, which the stub percent-decodes as GitLab does): a clone whose `origin` fetches from
 `https://gitlab.example.invalid/hotel-vaulnaire/demo.git` and pushes to
 `ssh://git@gitlab.example.invalid/hotel-vaulnaire/demo.git`, a fake `ssh` (`core.sshCommand`,
 `ssh.variant=simple`) serving the push from a bare folder beside it; a GitLab stub on 127.0.0.1

@@ -160,6 +160,17 @@ fn resolve_refuses_detached_head() {
 }
 
 #[test]
+fn common_dir_works_on_detached_head() {
+    let repo = Repo::new(&[("a.txt", "a\n")]);
+    std::fs::create_dir(repo.path.join("src")).unwrap();
+    repo.git(&["checkout", "-q", "--detach"]);
+    let expected = repo.path.join(".git").canonicalize().unwrap();
+    assert_eq!(sh1ft_git::common_dir(&repo.path.join("src")), Ok(expected));
+    let tmp = TempDir::new().unwrap();
+    assert_eq!(sh1ft_git::common_dir(tmp.path()), Err(GitError::NotInRepo));
+}
+
+#[test]
 fn worktree_is_same_repository() {
     let repo = Repo::new(&[("a.txt", "a\n")]);
     let wt = repo.path.parent().unwrap().join("wt");
@@ -380,7 +391,9 @@ fn large_diff_goes_on_demand() {
     assert_eq!(diff.files.len(), 301);
     assert!(diff.files.iter().all(|f| f.hunks.is_none()));
     assert!(diff.files.iter().all(|f| f.added == 1));
-    let hunks = sh1ft_git::file_hunks(&task, diff.base.as_deref(), "many/f007.txt", None).unwrap();
+    let hunks = sh1ft_git::file_hunks(&task, diff.base.as_deref(), "many/f007.txt", None)
+        .unwrap()
+        .unwrap();
     assert_eq!(hunks.len(), 1);
     assert_eq!(hunks[0].lines[0].text, "line 7");
 }
@@ -495,6 +508,34 @@ fn push_sets_upstream_on_bare_origin() {
     );
 }
 
+/// A repository allowing `ext::` and pushing to an `ext::` URL: the push refuses the transport,
+/// so the command it names never runs.
+#[test]
+fn push_never_runs_an_ext_transport() {
+    let repo = Repo::new(&[("a.txt", "a\n")]);
+    repo.bare_origin();
+    let parent = repo.path.parent().unwrap();
+    let marker = parent.join("ext-ran");
+    let script = parent.join("ext.sh");
+    std::fs::write(
+        &script,
+        format!("#!/bin/sh\ntouch '{}'\nexit 1\n", marker.display()),
+    )
+    .unwrap();
+    let mut perms = std::fs::metadata(&script).unwrap().permissions();
+    std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o755);
+    std::fs::set_permissions(&script, perms).unwrap();
+    repo.git(&["config", "protocol.ext.allow", "always"]);
+    let url = format!("ext::{}", script.display());
+    repo.git(&["config", "remote.origin.pushurl", &url]);
+    repo.git(&["switch", "-q", "-c", "feat"]);
+    assert!(matches!(
+        sh1ft_git::push(&repo.task(), "main"),
+        Err(GitError::Failed(_))
+    ));
+    assert!(!marker.exists(), "the ext:: command ran");
+}
+
 #[test]
 fn branch_named_dash_is_safe() {
     let repo = Repo::new(&[("a.txt", "a\n")]);
@@ -562,6 +603,7 @@ fn renamed_file_on_demand_keeps_the_pairing() {
         &entry.path,
         entry.old_path.as_deref(),
     )
+    .unwrap()
     .unwrap();
     let lines: Vec<_> = hunks.iter().flat_map(|h| &h.lines).collect();
     let added: Vec<&str> = lines
@@ -593,7 +635,9 @@ fn untracked_past_the_line_limit_is_not_read() {
     );
     assert_eq!(new.hunks, None);
     // Still listed, and loadable on demand.
-    let hunks = sh1ft_git::file_hunks(&repo.task(), diff.base.as_deref(), "new.txt", None).unwrap();
+    let hunks = sh1ft_git::file_hunks(&repo.task(), diff.base.as_deref(), "new.txt", None)
+        .unwrap()
+        .unwrap();
     assert_eq!(hunks[0].lines.len(), 3);
 }
 
@@ -631,6 +675,65 @@ fn unified_stays_within_its_budget() {
         "{}",
         &cut[patch_len..]
     );
+}
+
+/// A tracked file whose patch is over `UNIFIED_BUDGET` (few lines, so not on demand): git is
+/// stopped at the budget and the file shows as too large, in the full diff and on demand.
+#[test]
+fn tracked_patch_over_the_budget_is_too_large() {
+    let repo = Repo::new(&[("big.txt", "small\n"), ("a.txt", "a\n")]);
+    let line = "x".repeat(64 * 1024);
+    let lines = sh1ft_git::UNIFIED_BUDGET / line.len() + 8;
+    let big: String = (0..lines).map(|i| format!("{i}{line}\n")).collect();
+    repo.write("big.txt", &big);
+    repo.write("a.txt", "a\nb\n");
+    let task = repo.task();
+    let diff = sh1ft_git::diff(&task, &Limits::DEFAULT).unwrap();
+    assert!(!diff.on_demand);
+    let file = diff.files.iter().find(|f| f.path == "big.txt").unwrap();
+    assert!(file.too_large && file.hunks.is_none());
+    let small = diff.files.iter().find(|f| f.path == "a.txt").unwrap();
+    assert!(!small.too_large && small.hunks.is_some());
+    assert_eq!(
+        sh1ft_git::file_hunks(&task, diff.base.as_deref(), "big.txt", None),
+        Ok(None)
+    );
+}
+
+/// Three tracked files of about 1.5 MiB of patch each: together over `UNIFIED_BUDGET`, so each
+/// is read on its own, within one shared budget: the first two fit, the third is too large in
+/// the full diff, though it loads alone on demand.
+#[test]
+fn tracked_files_share_one_budget() {
+    let repo = Repo::new(&[
+        ("b1.txt", "small\n"),
+        ("b2.txt", "small\n"),
+        ("b3.txt", "small\n"),
+    ]);
+    let line = "x".repeat(64 * 1024);
+    let lines = sh1ft_git::UNIFIED_BUDGET * 3 / 8 / line.len();
+    let big: String = (0..lines).map(|i| format!("{i}{line}\n")).collect();
+    for name in ["b1.txt", "b2.txt", "b3.txt"] {
+        repo.write(name, &big);
+    }
+    let task = repo.task();
+    let diff = sh1ft_git::diff(&task, &Limits::DEFAULT).unwrap();
+    assert!(!diff.on_demand);
+    let shown: Vec<(&str, bool, bool)> = diff
+        .files
+        .iter()
+        .map(|f| (f.path.as_str(), f.too_large, f.hunks.is_some()))
+        .collect();
+    assert_eq!(
+        shown,
+        [
+            ("b1.txt", false, true),
+            ("b2.txt", false, true),
+            ("b3.txt", true, false)
+        ]
+    );
+    let alone = sh1ft_git::file_hunks(&task, diff.base.as_deref(), "b3.txt", None).unwrap();
+    assert!(alone.is_some_and(|hunks| !hunks.is_empty()));
 }
 
 #[test]

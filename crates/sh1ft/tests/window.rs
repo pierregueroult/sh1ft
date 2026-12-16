@@ -906,8 +906,27 @@ fn quit_with_a_working_agent_asks_first(cx: &mut TestAppContext) {
 #[test]
 fn quit_question_counts_the_agents() {
     use sh1ft::window::quit_question;
-    assert_eq!(quit_question(1), "1 agent is still working. Quit anyway?");
-    assert_eq!(quit_question(2), "2 agents are still working. Quit anyway?");
+    assert_eq!(
+        quit_question(1, 0),
+        "1 agent is still working. Quit anyway?"
+    );
+    assert_eq!(
+        quit_question(2, 0),
+        "2 agents are still working. Quit anyway?"
+    );
+}
+
+#[test]
+fn quit_question_counts_the_unsent_comments() {
+    use sh1ft::window::quit_question;
+    assert_eq!(
+        quit_question(0, 1),
+        "1 unsent comment will be discarded. Quit anyway?"
+    );
+    assert_eq!(
+        quit_question(2, 3),
+        "2 agents are still working and 3 unsent comments will be discarded. Quit anyway?"
+    );
 }
 
 /// A new tab asked for while the quit stops the terminals starts nothing: a kept terminal
@@ -1242,6 +1261,100 @@ fn closing_a_diff_without_comments_asks_nothing(cx: &mut TestAppContext) {
     });
 }
 
+/// Unsent comments are asked about on every way out: the quit (folded into its question) and
+/// the tab's close, asked once before any of its leaves closes: escape keeps the whole tab (the
+/// terminal alive, the diff pane open), enter closes both.
+#[gpui::test]
+fn unsent_comments_ask_before_quit_and_tab_close(cx: &mut TestAppContext) {
+    let (iso, window, cx) = open(cx);
+    let repo = edited_repo(&iso);
+    let address = cat_pane(&iso, cx, &window, "");
+    cx.update(|win, cx| window.update(cx, |w, cx| w.show_diff(&address, repo.clone(), win, cx)));
+    wait_until(cx, &window, "the diff of rooms.txt", |w, cx| {
+        w.diff_view(&address).is_some_and(|v| {
+            let v = v.read(cx);
+            !v.loading() && v.state().current_line().is_some()
+        })
+    });
+    type_comment(cx, "keep 11");
+    assert_eq!(window.read_with(cx, |w, cx| w.unsent_comments(cx)), 1);
+
+    // Quit: no agent works, the comment alone asks; escape keeps everything.
+    cx.dispatch_action(Quit);
+    assert!(window.read_with(cx, |w, _| w.quit_pending()));
+    assert!(!window.read_with(cx, |w, _| w.quitting()));
+    cx.simulate_keystrokes("escape");
+    assert!(!window.read_with(cx, |w, _| w.quit_pending()));
+
+    // Closing the tab asks before anything closes; escape keeps the whole tab.
+    let leaf = sh1ft::diff::diff_leaf(&address);
+    let both = vec![address.clone(), leaf.clone()];
+    cx.dispatch_action(sh1ft::window::CloseTab);
+    assert!(window.read_with(cx, |w, _| w.close_diff_pending()));
+    cx.simulate_keystrokes("escape");
+    assert!(!window.read_with(cx, |w, _| w.close_diff_pending()));
+    // Time for a kill, had one been sent, to end the terminal and reach the window.
+    for _ in 0..15 {
+        cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    assert_eq!(window.read_with(cx, |w, _| leaves(w)), both);
+    assert!(window.read_with(cx, |w, _| w.workspace().pane(&address).is_some()));
+    assert!(iso.hc(&["send", &address, "still-here"]).status.success());
+    wait_until(cx, &window, "the terminal still answers", |w, cx| {
+        screen(w, cx, &address).contains("still-here")
+    });
+    assert_eq!(window.read_with(cx, |w, cx| w.unsent_comments(cx)), 1);
+
+    // Asked again, enter closes the terminal and the diff pane.
+    cx.dispatch_action(sh1ft::window::CloseTab);
+    assert!(window.read_with(cx, |w, _| w.close_diff_pending()));
+    cx.simulate_keystrokes("enter");
+    wait_until(cx, &window, "the tab closed", |w, _| {
+        !leaves(w).iter().any(|l| both.contains(l))
+            && w.diff_view(&address).is_none()
+            && w.workspace().pane(&address).is_none()
+    });
+}
+
+/// A merge request at work when the owner quits: the window says the quit waits for its push,
+/// then quits once it ends.
+#[gpui::test]
+fn quit_says_it_waits_for_the_merge_request(cx: &mut TestAppContext) {
+    use std::sync::atomic::Ordering;
+    use std::sync::{Arc, Mutex};
+
+    use sh1ft::api::handlers::{ApiHandler, AppHandler, UI_QUEUE};
+    use sh1ft::api::mr::ForgeAccess;
+    use sh1ft::api::tokens::{FILE, Tokens};
+    use sh1ft::window::MR_WAIT_NOTICE;
+
+    let (iso, window, cx) = open_with_core(cx);
+    let forge = ForgeAccess {
+        store: Arc::new(sh1ft_forge::MemoryStore::new()),
+        connect: Arc::new(|_, _| Err(sh1ft_forge::ForgeError::Network)),
+    };
+    let (ui, _requests) = smol::channel::bounded(UI_QUEUE);
+    let tokens = Arc::new(Mutex::new(Tokens::load(iso.dir.path().join(FILE))));
+    let handler = AppHandler::new(ui, tokens, forge);
+    let jobs = handler.mr_jobs();
+    cx.update(|_, cx| cx.set_global(ApiHandler(handler)));
+    // A merge request's blocking job, as `open_mr` counts it.
+    jobs.store(1, Ordering::SeqCst);
+    cx.dispatch_action(Quit);
+    assert!(window.read_with(cx, |w, _| w.quitting()));
+    wait_until(cx, &window, "the notice", |w, _| {
+        w.banner().map(|b| b.text.as_str()) == Some(MR_WAIT_NOTICE)
+    });
+    let run = sh1ft::core::run_dir(&iso.paths);
+    cx.run_until_parked();
+    assert!(!run.join("clean-quit").exists(), "the quit waits");
+    jobs.store(0, Ordering::SeqCst);
+    wait_for(cx, "the clean-quit marker", || {
+        run.join("clean-quit").exists()
+    });
+}
+
 /// A GitLab on 127.0.0.1 that answers every request with the project, its default branch
 /// `main`. Returns its API base.
 fn gitlab_project_stub() -> String {
@@ -1372,7 +1485,11 @@ fn quit_waits_for_merge_requests_without_a_server() {
 
     let jobs = Arc::new(AtomicUsize::new(0));
     let start = Instant::now();
-    block_on(sh1ft::window::api_work_settled(None, Some(jobs.clone())));
+    block_on(sh1ft::window::api_work_settled(
+        None,
+        Some(jobs.clone()),
+        || {},
+    ));
     assert!(start.elapsed() < Duration::from_millis(200));
 
     jobs.store(1, Ordering::SeqCst);
@@ -1382,7 +1499,7 @@ fn quit_waits_for_merge_requests_without_a_server() {
         ending.store(0, Ordering::SeqCst);
     });
     let start = Instant::now();
-    block_on(sh1ft::window::api_work_settled(None, Some(jobs)));
+    block_on(sh1ft::window::api_work_settled(None, Some(jobs), || {}));
     assert!(
         start.elapsed() >= Duration::from_millis(350),
         "{:?}",
