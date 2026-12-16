@@ -32,6 +32,20 @@ Sources:
 
 The release pages show no year; 2026 follows from the Codex PR merge date (October 9, 2026).
 
+## Agents can call sh1ft
+
+Every pane sh1ft opens carries `SH1FT_SOCKET`, `SH1FT_TOKEN` and the `sh1ft` command on `PATH`
+([lifecycle](herdr-core/lifecycle.md)), so an agent in it drives sh1ft with a plain shell
+command, no hook and no MCP server: `sh1ft diff` opens its task's diff beside its pane for the
+owner's review (the owner's comments come back as a paste with `r`), `sh1ft diff --print` reads
+it, and `sh1ft mr open` pushes its branch and opens or finds the merge request
+([forge](forge.md)). The agent commits with git itself: sh1ft never commits for it. A token
+works only while its pane lives and only for that pane's repository.
+
+Checked end to end on 2026-12-16 with Claude Code on a throwaway gitlab.com project: commit,
+`sh1ft diff`, a comment sent with `r`, the agent's fix, `sh1ft mr open` (push and merge
+request), `m` in the diff pane finding the same merge request, a closed pane's token refused.
+
 ## Hooks can reach the agent's tty
 
 Not used, since every agent is native, but proven in case an agent ever needs it. A hook cannot

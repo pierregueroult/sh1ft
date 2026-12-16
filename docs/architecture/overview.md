@@ -9,6 +9,7 @@ Status: proof of concept. Facts below were checked against the vendored sources 
 sh1ft.app (one .dmg, nothing else to install)
 ├── sh1ft            GPUI client: windows, input, rendering
 │   └── libghostty-vt   one Terminal per attached stream (static library, same thread as its owner)
+│   └── api.sock        local API for the programs in its panes (the `sh1ft` command)
 └── herdr-core       bundled server binary, started by the client
         │  Unix socket, framed JSON-RPC + raw terminal streams
         ▼
@@ -33,12 +34,16 @@ sh1ft.app (one .dmg, nothing else to install)
 | Runtime | `herdr-core` (separate process) | PTYs, lifecycle, status (OSC 7501), persistence |
 | Terminal | `libghostty-vt` | VT parsing, screen, scrollback, key encoding |
 | UI | `gpui` | windows, layout, text rendering, input events |
+| Local API | `sh1ft-api`, `sh1ft-cli` | the `sh1ft` command's wire format and binary; one token per pane ([lifecycle](../integrations/herdr-core/lifecycle.md)) |
+| Git | `sh1ft-git` | a task's diff against the default branch, the guarded push |
+| Forge | `sh1ft-forge` | GitLab merge requests over REST, the token in the Keychain ([forge](../integrations/forge.md)) |
 | Config | `sh1ft-config` | sh1ft's JSON settings, keymap and themes ([config](../integrations/config.md)) |
 | Context engine | not started | indexing and cross-session context |
 
 Crates: `sh1ft` (app, window, panes, palette, keymap), `sh1ft-term` (terminal view, selection,
 copy mode, search), `sh1ft-hc` (core protocol client), `sh1ft-config`, `sh1ft-agents` (agent
-hooks). A tab is a tree of splits (`layout.rs`); each leaf is one core terminal, and the tab
+hooks), `sh1ft-api` and `sh1ft-cli` (local API and the `sh1ft` command), `sh1ft-git`,
+`sh1ft-forge`. A tab is a tree of splits (`layout.rs`); each leaf is one core terminal, and the tab
 order and layouts are kept in `ui.json`.
 
 The layers stay decoupled: the runtime is reached only through its socket protocol, the terminal
@@ -50,3 +55,4 @@ layer only sees bytes in and screen state out, and the UI only talks to the term
 - [0002 - The client speaks the herdr-core protocol itself](decisions/0002-client-speaks-the-core-protocol.md)
 - [0003 - One .dmg, nothing else to install](decisions/0003-single-dmg-distribution.md)
 - [0004 - macOS first](decisions/0004-macos-first.md)
+- [0005 - Quitting stops the terminals](decisions/0005-quitting-stops-the-terminals.md)
