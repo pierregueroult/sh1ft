@@ -10,11 +10,14 @@ fn main() {
         .with_assets(sh1ft::assets::Assets)
         .run(|cx: &mut App| {
             sh1ft::window::bind_keys(cx);
-            cx.on_action(|_: &sh1ft::window::Quit, cx| cx.quit());
+            // Reached when no focused element took `Quit`: the workspace's quit, or a plain quit
+            // before the workspace shows.
+            sh1ft::app::install_quit(cx);
             sh1ft::settings::init(cx);
             sh1ft::appearance::init(cx);
             load_config(cx);
-            // Closing the window quits; terminals keep running in the core.
+            // Closing the window quits. The workspace holds the close until it has stopped the
+            // terminals and the core; a window closing without one has nothing to stop.
             cx.on_window_closed(|cx| {
                 if cx.windows().is_empty() {
                     cx.quit();

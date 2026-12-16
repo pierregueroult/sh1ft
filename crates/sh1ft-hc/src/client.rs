@@ -181,6 +181,13 @@ impl Client {
         Ok(())
     }
 
+    /// Stops the core and its programs; the connection ends with it. Kept terminals still
+    /// there come back with new shells at the next start: kill and remove them first.
+    pub async fn server_stop(&self) -> Result<(), HcError> {
+        let _: Value = self.call("server.stop", json!({})).await?;
+        Ok(())
+    }
+
     /// [`Client::call`], failing with [`HcError::Timeout`] when no answer came after `after`.
     pub async fn call_within<P: Serialize, R: DeserializeOwned>(
         &self,

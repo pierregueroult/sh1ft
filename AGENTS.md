@@ -64,7 +64,8 @@ Discoveries and decisions live in @docs/. Read the relevant page before touching
 update it in the same change when a fact changes.
 
 - `docs/architecture/overview.md` - processes, layers, how they talk
-- `docs/architecture/decisions/` - numbered decisions (vendoring, protocol, single .dmg, macOS first)
+- `docs/architecture/decisions/` - numbered decisions (vendoring, protocol, single .dmg, macOS first,
+  quitting stops the terminals)
 - `docs/integrations/herdr-core/protocol.md` - wire format, methods, reattach, keyboard
 - `docs/integrations/herdr-core/lifecycle.md` - binary, paths, isolation, launchd, updates
 - `docs/integrations/libghostty-vt.md` - API, thread safety, Zig 0.15 constraint

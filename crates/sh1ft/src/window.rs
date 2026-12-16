@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 
 use futures::StreamExt;
 use futures::channel::mpsc;
+use futures::future::{self, Either};
 use gpui::{
     App, Bounds, Context, Div, Entity, FocusHandle, Focusable, KeyDownEvent, MouseButton,
     MouseMoveEvent, Pixels, Point, Render, Size, Subscription, Window, actions, div, point,
@@ -15,7 +16,9 @@ use sh1ft_hc::{AttachRequest, Client, RunRequest, Stream, StreamEvent, Subscribe
 use sh1ft_term::{TermInput, TermIo, TerminalEvent, TerminalView, ViewOptions};
 
 use crate::appearance::ConfigState;
-use crate::core::{CorePaths, ensure_core};
+use crate::core::{
+    CorePaths, STOP_TIMEOUT, ensure_core, mark_clean_quit, run_dir, stop_everything,
+};
 use crate::keymap::{Command, KeymapView, Prefix, PrefixOutcome};
 use crate::layout::{Dir, Direction, Rect};
 use crate::palette::{self, Entry, Palette as PaletteState, Shown};
@@ -161,6 +164,10 @@ pub struct WorkspaceWindow {
     confirm: Option<(Entity<TerminalView>, String)>,
     /// The command palette or the config problems, while open.
     palette: Option<Shown>,
+    /// A quit held for the user's answer: the agents still working when it was asked.
+    quit_confirm: Option<usize>,
+    /// The terminals and the core are being stopped: the app quits next.
+    quitting: bool,
 }
 
 /// How long the prefix waits before it shows its keys: a quick hand never sees them.
@@ -287,6 +294,15 @@ impl WorkspaceWindow {
             cx.notify();
         })
         .detach();
+        // Closing the window quits sh1ft: the quit decides, and stops the terminals first.
+        let this = cx.entity().downgrade();
+        window.on_window_should_close(cx, move |_, cx| {
+            this.update(cx, |w, cx| {
+                w.request_quit(cx);
+                false
+            })
+            .unwrap_or(true)
+        });
         #[cfg(target_os = "macos")]
         crate::macos::ask_to_notify();
         let focus = cx.focus_handle();
@@ -320,6 +336,8 @@ impl WorkspaceWindow {
             dragging: None,
             confirm: None,
             palette: None,
+            quit_confirm: None,
+            quitting: false,
             prefix: cx
                 .try_global::<ConfigState>()
                 .and_then(|state| Prefix::for_config(&state.config)),
@@ -455,7 +473,7 @@ impl WorkspaceWindow {
     /// The core went away: starts it again in the background, retrying with a growing wait,
     /// then picks the workspace back up on the new connection.
     fn core_lost(&mut self, generation: u64, window: &mut Window, cx: &mut Context<Self>) {
-        if generation != self.generation || self.reconnecting.is_some() {
+        if generation != self.generation || self.reconnecting.is_some() || self.quitting {
             return;
         }
         let Some(launch) = self.settings.core.clone() else {
@@ -551,6 +569,94 @@ impl WorkspaceWindow {
             "escape" => self.answer_paste(false, window, cx),
             _ => {}
         }
+    }
+
+    /// Panes whose agent works or waits on the user: quitting would stop them.
+    pub fn busy_agents(&self) -> usize {
+        self.workspace
+            .panes
+            .iter()
+            .filter(|p| {
+                p.status
+                    .as_ref()
+                    .is_some_and(|s| matches!(s.state.as_str(), "working" | "blocked"))
+            })
+            .count()
+    }
+
+    /// The terminals and the core are being stopped: nothing new starts.
+    pub fn quitting(&self) -> bool {
+        self.quitting
+    }
+
+    /// A quit waits for the user's answer.
+    pub fn quit_pending(&self) -> bool {
+        self.quit_confirm.is_some()
+    }
+
+    /// `Quit`, or the window closing: asks first while agents work, else quits.
+    pub fn request_quit(&mut self, cx: &mut Context<Self>) {
+        if self.quitting || self.quit_confirm.is_some() {
+            return;
+        }
+        let busy = self.busy_agents();
+        if busy == 0 {
+            self.quit(cx);
+            return;
+        }
+        self.palette = None;
+        self.quit_confirm = Some(busy);
+        cx.notify();
+    }
+
+    /// Quits, or gives the focus back to the terminal in front.
+    fn answer_quit(&mut self, accept: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.quit_confirm.take().is_none() {
+            return;
+        }
+        if accept {
+            self.quit(cx);
+        } else {
+            self.refocus(window, cx);
+        }
+        cx.notify();
+    }
+
+    /// While a quit waits, enter quits, escape stays and other keys do nothing.
+    fn quit_confirm_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        cx.stop_propagation();
+        match event.keystroke.key.as_str() {
+            "enter" => self.answer_quit(true, window, cx),
+            "escape" => self.answer_quit(false, window, cx),
+            _ => {}
+        }
+    }
+
+    /// Stops every terminal and the core, leaves the clean-quit marker, then quits the app. A
+    /// core that fails or takes longer than [`STOP_TIMEOUT`] gets no marker: the next launch
+    /// reattaches what still runs, as after a crash.
+    fn quit(&mut self, cx: &mut Context<Self>) {
+        self.quitting = true;
+        // A reconnect under way would start a core after this one stopped.
+        self.reconnecting = None;
+        let client = self.client.clone();
+        let run = self.settings.core.as_ref().map(|core| run_dir(&core.paths));
+        cx.spawn(async move |_, cx| {
+            api_work_settled().await;
+            let stop = cx.background_spawn(async move { stop_everything(&client).await });
+            let timer = cx.background_executor().timer(STOP_TIMEOUT);
+            let stopped = matches!(future::select(stop, timer).await, Either::Left((Ok(()), _)));
+            if stopped && let Some(run) = run {
+                let _ = mark_clean_quit(&run);
+            }
+            let _ = cx.update(|cx| cx.quit());
+        })
+        .detach();
     }
 
     pub(crate) fn prefix_chip(&self) -> Option<String> {
@@ -669,6 +775,10 @@ impl WorkspaceWindow {
     /// The prefix machine sees every key the keymap did not bind, before the focused pane: GPUI
     /// runs a bound key's action first.
     fn prefix_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.quit_confirm.is_some() {
+            self.quit_confirm_key(event, window, cx);
+            return;
+        }
         if self.confirm.is_some() {
             self.confirm_key(event, window, cx);
             return;
@@ -1090,6 +1200,10 @@ impl WorkspaceWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // The quit has listed the terminals it stops: one started now would outlive it.
+        if self.quitting {
+            return;
+        }
         let request = RunRequest {
             argv: vec![self.settings.shell.clone(), "-l".into()],
             cwd: Some(cwd),
@@ -1118,6 +1232,10 @@ impl WorkspaceWindow {
     /// Opens a pin: its tab when its terminal runs, else its recipe in a new terminal.
     pub(crate) fn open_pin(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
         let mut running = false;
+        // Selecting a running pin is fine while quitting; starting its recipe is not.
+        if self.quitting && !self.workspace.pin_running(i) {
+            return;
+        }
         self.select_with(window, cx, |ws| running = ws.select_pin(i));
         if running {
             return;
@@ -1464,6 +1582,7 @@ impl Render for WorkspaceWindow {
                 };
                 w.set_sidebar_mode(mode, window, cx);
             }))
+            .on_action(cx.listener(|w, _: &Quit, _, cx| w.request_quit(cx)))
             .on_action(cx.listener(|_, _: &OpenConfig, _, cx| open_config(cx)))
             .on_action(cx.listener(|_, _: &OpenKeymap, _, cx| open_keymap(cx)))
             .on_mouse_move(cx.listener(|w, e: &MouseMoveEvent, window, cx| {
@@ -1517,6 +1636,7 @@ impl Render for WorkspaceWindow {
                     .as_ref()
                     .map(|(_, text)| paste_dialog(text, &c, cx)),
             )
+            .children(self.quit_confirm.map(|busy| quit_dialog(busy, &c, cx)))
     }
 }
 
@@ -1563,32 +1683,47 @@ fn view_options(cx: &App) -> ViewOptions {
     }
 }
 
+/// Waits for the local API's work in flight (a diff, a push) before the terminals stop, at most
+/// 10 s. No API serves requests yet: there is nothing to wait for.
+async fn api_work_settled() {}
+
+/// What the quit asks while `busy` agents work.
+pub fn quit_question(busy: usize) -> String {
+    match busy {
+        1 => "1 agent is still working. Quit anyway?".to_owned(),
+        n => format!("{n} agents are still working. Quit anyway?"),
+    }
+}
+
 /// Lines of a held paste shown in its dialog.
 const PREVIEW_LINES: usize = 5;
 
-/// The question over a risky paste: what it holds, Paste or Cancel.
-fn paste_dialog(text: &str, c: &theme::Chrome, cx: &mut Context<WorkspaceWindow>) -> Div {
-    let lines = text.lines().count().max(1);
-    let mut preview: Vec<String> = text
-        .lines()
-        .take(PREVIEW_LINES)
-        .map(str::to_owned)
-        .collect();
-    if lines > PREVIEW_LINES {
-        preview.push(format!("… {} more", lines - PREVIEW_LINES));
-    }
-    let button = |id: &'static str, label: &'static str, primary: bool| {
-        div()
-            .id(id)
-            .px(px(10.))
-            .py(px(4.))
-            .rounded(px(theme::CHIP_RADIUS))
-            .text_size(px(theme::TEXT_BODY))
-            .when(primary, |b| b.bg(c.accent).text_color(c.glass.opacity(1.)))
-            .when(!primary, |b| b.bg(c.hover).text_color(c.text))
-            .cursor_pointer()
-            .child(label)
-    };
+/// One of a dialog's two answers; the primary one is the accent.
+fn dialog_button(
+    c: &theme::Chrome,
+    id: &'static str,
+    label: &'static str,
+    primary: bool,
+) -> gpui::Stateful<Div> {
+    div()
+        .id(id)
+        .px(px(10.))
+        .py(px(4.))
+        .rounded(px(theme::CHIP_RADIUS))
+        .text_size(px(theme::TEXT_BODY))
+        .when(primary, |b| b.bg(c.accent).text_color(c.glass.opacity(1.)))
+        .when(!primary, |b| b.bg(c.hover).text_color(c.text))
+        .cursor_pointer()
+        .child(label)
+}
+
+/// A modal question over the window: `content`, then the answers on the right.
+fn dialog(
+    c: &theme::Chrome,
+    content: Div,
+    cancel: impl IntoElement,
+    accept: impl IntoElement,
+) -> Div {
     let backdrop = gpui::hsla(0., 0., 0., 0.25);
     div()
         .absolute()
@@ -1606,43 +1741,97 @@ fn paste_dialog(text: &str, c: &theme::Chrome, cx: &mut Context<WorkspaceWindow>
                 .flex()
                 .flex_col()
                 .gap(px(12.))
-                .child(
-                    div()
-                        .text_size(px(theme::TEXT_BODY))
-                        .text_color(c.text)
-                        .child(format!("Paste {lines} lines?")),
-                )
-                .child(
-                    div()
-                        .text_size(px(theme::TEXT_XS))
-                        .text_color(c.muted)
-                        .child("The program did not ask for bracketed paste: each line runs as if typed."),
-                )
-                .child(
-                    div()
-                        .p(px(8.))
-                        .rounded(px(theme::CHIP_RADIUS))
-                        .bg(c.surface)
-                        .text_size(px(theme::TEXT_XS))
-                        .text_color(c.muted)
-                        .flex()
-                        .flex_col()
-                        .children(preview.into_iter().map(|line| {
-                            div().overflow_hidden().whitespace_nowrap().text_ellipsis().child(line)
-                        })),
-                )
+                .child(content)
                 .child(
                     div()
                         .flex()
                         .flex_row()
                         .justify_end()
                         .gap(px(8.))
-                        .child(button("paste-cancel", "Cancel  ⎋", false).on_click(
-                            cx.listener(|w, _, window, cx| w.answer_paste(false, window, cx)),
-                        ))
-                        .child(button("paste-accept", "Paste  ⏎", true).on_click(
-                            cx.listener(|w, _, window, cx| w.answer_paste(true, window, cx)),
-                        )),
+                        .child(cancel)
+                        .child(accept),
                 ),
         )
+}
+
+/// The question before quitting while agents work: Quit or Cancel.
+fn quit_dialog(busy: usize, c: &theme::Chrome, cx: &mut Context<WorkspaceWindow>) -> Div {
+    let content = div()
+        .flex()
+        .flex_col()
+        .gap(px(12.))
+        .child(
+            div()
+                .text_size(px(theme::TEXT_BODY))
+                .text_color(c.text)
+                .child(quit_question(busy)),
+        )
+        .child(
+            div()
+                .text_size(px(theme::TEXT_XS))
+                .text_color(c.muted)
+                .child("Quitting stops every terminal."),
+        );
+    dialog(
+        c,
+        content,
+        dialog_button(c, "quit-cancel", "Cancel  ⎋", false)
+            .on_click(cx.listener(|w, _, window, cx| w.answer_quit(false, window, cx))),
+        dialog_button(c, "quit-accept", "Quit  ⏎", true)
+            .on_click(cx.listener(|w, _, window, cx| w.answer_quit(true, window, cx))),
+    )
+}
+
+/// The question over a risky paste: what it holds, Paste or Cancel.
+fn paste_dialog(text: &str, c: &theme::Chrome, cx: &mut Context<WorkspaceWindow>) -> Div {
+    let lines = text.lines().count().max(1);
+    let mut preview: Vec<String> = text
+        .lines()
+        .take(PREVIEW_LINES)
+        .map(str::to_owned)
+        .collect();
+    if lines > PREVIEW_LINES {
+        preview.push(format!("… {} more", lines - PREVIEW_LINES));
+    }
+    let content = div()
+        .flex()
+        .flex_col()
+        .gap(px(12.))
+        .child(
+            div()
+                .text_size(px(theme::TEXT_BODY))
+                .text_color(c.text)
+                .child(format!("Paste {lines} lines?")),
+        )
+        .child(
+            div()
+                .text_size(px(theme::TEXT_XS))
+                .text_color(c.muted)
+                .child("The program did not ask for bracketed paste: each line runs as if typed."),
+        )
+        .child(
+            div()
+                .p(px(8.))
+                .rounded(px(theme::CHIP_RADIUS))
+                .bg(c.surface)
+                .text_size(px(theme::TEXT_XS))
+                .text_color(c.muted)
+                .flex()
+                .flex_col()
+                .children(preview.into_iter().map(|line| {
+                    div()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .child(line)
+                })),
+        );
+    dialog(
+        c,
+        content,
+        dialog_button(c, "paste-cancel", "Cancel  ⎋", false)
+            .on_click(cx.listener(|w, _, window, cx| w.answer_paste(false, window, cx))),
+        dialog_button(c, "paste-accept", "Paste  ⏎", true)
+            .on_click(cx.listener(|w, _, window, cx| w.answer_paste(true, window, cx))),
+    )
 }

@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use futures::StreamExt;
 use futures::executor::block_on;
-use sh1ft::core::ensure_core;
+use sh1ft::core::{ensure_core, stop_everything};
 use sh1ft_hc::{AttachRequest, Client, RunRequest, StreamEvent};
 use support::{Isolated, hc_bin};
 
@@ -119,4 +119,55 @@ fn core_env_drops_hc_and_herdr_vars() {
     let mut kept: Vec<String> = sh1ft::core::core_env(&env).into_keys().collect();
     kept.sort();
     assert_eq!(kept, ["HOME", "PATH", "SHC_KEEP"]);
+}
+
+/// Two kept shells, as sh1ft runs them.
+fn two_kept_shells(client: &Client) -> Vec<String> {
+    (0..2)
+        .map(|i| {
+            let req = RunRequest {
+                argv: vec!["/bin/sh".into()],
+                name: Some(format!("kept-{i}")),
+                keep: true,
+                ..RunRequest::default()
+            };
+            block_on(client.run(req)).unwrap().address
+        })
+        .collect()
+}
+
+/// A clean quit leaves nothing for the next start: kept terminals would get new shells.
+#[test]
+fn stop_everything_leaves_nothing() {
+    let iso = Isolated::new();
+    let client = block_on(ensure_core(&hc_bin(), &iso.paths, &iso.env)).unwrap();
+    two_kept_shells(&client);
+    block_on(stop_everything(&client)).unwrap();
+    assert!(
+        sh1ft_hc::Client::connect(&iso.paths.socket).is_err(),
+        "the core exited"
+    );
+    drop(client);
+    let again = block_on(ensure_core(&hc_bin(), &iso.paths, &iso.env)).unwrap();
+    let left = block_on(again.list(true)).unwrap();
+    assert!(left.is_empty(), "{left:?}");
+}
+
+/// A client that goes away without a clean quit (a crash, `kill -9`) leaves its terminals
+/// running for the next one.
+#[test]
+fn killed_client_keeps_terminals() {
+    let iso = Isolated::new();
+    let client = block_on(ensure_core(&hc_bin(), &iso.paths, &iso.env)).unwrap();
+    let mut started = two_kept_shells(&client);
+    drop(client);
+    let again = block_on(ensure_core(&hc_bin(), &iso.paths, &iso.env)).unwrap();
+    let mut live: Vec<String> = block_on(again.list(false))
+        .unwrap()
+        .into_iter()
+        .map(|t| t.address)
+        .collect();
+    started.sort();
+    live.sort();
+    assert_eq!(live, started);
 }

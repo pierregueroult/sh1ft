@@ -17,8 +17,11 @@ sh1ft.app (one .dmg, nothing else to install)
 ```
 
 - **herdr-core is the single owner of PTYs.** The client never spawns shells itself.
-- **The client is disposable.** Closing or crashing sh1ft leaves every terminal running; the
-  next attach gets a full repaint from the core ([protocol](../integrations/herdr-core/protocol.md#reattach)).
+- **Quitting stops the terminals, a crash keeps them.** Quitting sh1ft or closing its window
+  kills every terminal and stops the core, after asking when agents still work
+  ([decision 0005](decisions/0005-quitting-stops-the-terminals.md)). A crash or `kill -9` leaves
+  every terminal running; the next launch reattaches them and the core repaints each one
+  ([protocol](../integrations/herdr-core/protocol.md#reattach)).
 - **Two terminal emulators, one per process.** The core keeps the authoritative screen with its
   own ghostty build; the client keeps a view-side `Terminal` fed by the stream. They are built
   from different ghostty commits ([decision 0002](decisions/0002-client-speaks-the-core-protocol.md)).

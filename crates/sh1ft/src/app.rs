@@ -3,9 +3,9 @@
 
 use std::path::PathBuf;
 
-use gpui::{Context, Entity, Window, div, prelude::*};
+use gpui::{App, Context, Entity, Window, div, prelude::*};
 
-use crate::core::{CorePaths, ensure_core, hc_binary, login_env};
+use crate::core::{CorePaths, ensure_core, hc_binary, login_env, run_dir, take_clean_quit};
 use crate::settings::AgentPath;
 use crate::window::{CoreLaunch, WindowSettings, WorkspaceWindow};
 use crate::workspace::Workspace;
@@ -26,6 +26,8 @@ impl Root {
             let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into());
             let env = login_env(PathBuf::from(&shell).as_path());
             let paths = CorePaths::for_user()?;
+            // A clean quit stopped every terminal: there is nothing to reattach.
+            let clean_quit = take_clean_quit(&run_dir(&paths));
             let bin = hc_binary()?;
             let client = ensure_core(&bin, &paths, &env).await?;
             let shell = env.get("SHELL").cloned().unwrap_or(shell);
@@ -35,7 +37,7 @@ impl Root {
                 .unwrap_or_else(|| paths.root.clone());
             let path = env.get("PATH").cloned();
             let core = CoreLaunch { bin, paths, env };
-            anyhow::Ok((client, core, shell, home, path))
+            anyhow::Ok((client, core, shell, home, path, clean_quit))
         });
         // Light and dark follow the system; a config edited elsewhere applies when the window
         // comes back to the front.
@@ -59,13 +61,16 @@ impl Root {
             let result = connecting.await;
             let _ = this.update_in(cx, |root, window, cx| {
                 root.state = match result {
-                    Ok((client, core, shell, home, path)) => {
+                    Ok((client, core, shell, home, path, clean_quit)) => {
                         // Agents are found where the login shell finds them.
                         if let Some(path) = path {
                             cx.set_global(AgentPath(path.into()));
                         }
                         let ui_path = core.paths.root.join("ui.json");
-                        let workspace = Workspace::load(&ui_path);
+                        let mut workspace = Workspace::load(&ui_path);
+                        if clean_quit {
+                            workspace.forget_terminals();
+                        }
                         let settings = WindowSettings {
                             shell,
                             home,
@@ -87,6 +92,50 @@ impl Root {
             state: State::Connecting,
         }
     }
+}
+
+impl Root {
+    /// A root already holding its workspace (tests start their own core).
+    pub fn ready(workspace: Entity<WorkspaceWindow>) -> Root {
+        Root {
+            state: State::Ready(workspace),
+        }
+    }
+
+    /// The workspace, once the core is connected.
+    pub fn workspace(&self) -> Option<Entity<WorkspaceWindow>> {
+        match &self.state {
+            State::Ready(workspace) => Some(workspace.clone()),
+            State::Connecting | State::Failed(_) => None,
+        }
+    }
+}
+
+/// Makes [`quit`] the app's global `Quit` handler. GPUI runs a global action listener while it
+/// holds the window out of the app, where the window cannot be read: the quit runs once that
+/// update is over.
+pub fn install_quit(cx: &mut App) {
+    cx.on_action(|_: &crate::window::Quit, cx| cx.defer(quit));
+}
+
+/// `Quit` as the app's global handler: with nothing focused GPUI hands it to the app only. It
+/// goes to the workspace (sh1ft has one window), which asks while agents work and stops the
+/// terminals; without a workspace there is nothing to stop and the app quits at once.
+pub fn quit(cx: &mut App) {
+    match find_workspace(cx) {
+        Some(workspace) => workspace.update(cx, |w, cx| w.request_quit(cx)),
+        None => cx.quit(),
+    }
+}
+
+/// The workspace of the first window holding one, under a `Root` or on its own (tests).
+fn find_workspace(cx: &App) -> Option<Entity<WorkspaceWindow>> {
+    cx.windows().into_iter().find_map(|window| {
+        if let Some(root) = window.downcast::<Root>() {
+            return root.read(cx).ok()?.workspace();
+        }
+        window.downcast::<WorkspaceWindow>()?.entity(cx).ok()
+    })
 }
 
 impl Render for Root {

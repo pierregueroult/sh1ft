@@ -7,7 +7,9 @@ use std::time::{Duration, Instant};
 use futures::executor::block_on;
 use gpui::{Entity, TestAppContext, VisualTestContext};
 use sh1ft::core::ensure_core;
-use sh1ft::window::{ClosePane, CoreLaunch, NewTab, SplitRight, WindowSettings, WorkspaceWindow};
+use sh1ft::window::{
+    ClosePane, CoreLaunch, NewTab, Quit, SplitRight, WindowSettings, WorkspaceWindow,
+};
 use sh1ft::workspace::{ViewState, Workspace};
 use support::{Isolated, hc_bin};
 
@@ -816,4 +818,193 @@ fn config_problems_show_a_notice_with_a_count(cx: &mut TestAppContext) {
     cx.run_until_parked();
     let notice = window.read_with(cx, |w, cx| w.notice(cx).map(|n| n.to_string()));
     assert_eq!(notice.as_deref(), Some("2 config problems"));
+}
+
+/// Runs the app's tasks, with the core's threads delivering, until `done` holds.
+fn wait_for(cx: &mut VisualTestContext, what: &str, done: impl Fn() -> bool) {
+    let start = Instant::now();
+    loop {
+        cx.run_until_parked();
+        if done() {
+            return;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(20),
+            "timed out: {what}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// The core answers on its socket.
+fn core_answers(iso: &Isolated) -> bool {
+    sh1ft_hc::Client::connect(&iso.paths.socket).is_ok()
+}
+
+/// Quitting stops every terminal and the core, leaves the clean-quit marker, and the window
+/// does not start the core again.
+#[gpui::test]
+fn quit_stops_every_terminal(cx: &mut TestAppContext) {
+    let (iso, window, cx) = open_with_core(cx);
+    let (_first, _second) = tab_split_right(cx, &window);
+    let run = sh1ft::core::run_dir(&iso.paths);
+    cx.dispatch_action(Quit);
+    assert!(
+        !window.read_with(cx, |w, _| w.quit_pending()),
+        "nothing to ask"
+    );
+    wait_for(cx, "the clean-quit marker", || {
+        run.join("clean-quit").exists()
+    });
+    assert!(!core_answers(&iso), "the core stopped");
+    // The reconnect waits on the app's clock: move it past a few attempts.
+    for _ in 0..10 {
+        cx.executor().advance_clock(Duration::from_millis(500));
+        cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(!core_answers(&iso), "no core started again after the quit");
+    // The next start finds nothing to reattach.
+    let client = block_on(ensure_core(&hc_bin(), &iso.paths, &iso.env)).unwrap();
+    let left = block_on(client.list(true)).unwrap();
+    assert!(left.is_empty(), "{left:?}");
+}
+
+/// An agent at work: quitting asks first. Escape keeps everything, enter quits.
+#[gpui::test]
+fn quit_with_a_working_agent_asks_first(cx: &mut TestAppContext) {
+    let (iso, window, cx) = open_with_core(cx);
+    cx.dispatch_action(NewTab);
+    wait_until(cx, &window, "a first pane", |w, _| {
+        w.selected_view().is_some()
+    });
+    let address = window.read_with(cx, |w, _| {
+        w.workspace().focused_address().unwrap().to_owned()
+    });
+    let status = "printf '\\033]7501;state=working:app=test\\033\\\\'";
+    assert!(iso.hc(&["send", &address, status]).status.success());
+    wait_until(cx, &window, "one agent working", |w, _| {
+        w.busy_agents() == 1
+    });
+    cx.dispatch_action(Quit);
+    wait_until(cx, &window, "the quit asks first", |w, _| w.quit_pending());
+    cx.simulate_keystrokes("escape");
+    assert!(!window.read_with(cx, |w, _| w.quit_pending()));
+    cx.run_until_parked();
+    assert!(core_answers(&iso), "escape keeps the core");
+    assert!(window.read_with(cx, |w, _| w.workspace().pane(&address).is_some()));
+    cx.dispatch_action(Quit);
+    wait_until(cx, &window, "the quit asks again", |w, _| w.quit_pending());
+    cx.simulate_keystrokes("enter");
+    let run = sh1ft::core::run_dir(&iso.paths);
+    wait_for(cx, "the clean-quit marker", || {
+        run.join("clean-quit").exists()
+    });
+    assert!(!core_answers(&iso), "the core stopped");
+}
+
+#[test]
+fn quit_question_counts_the_agents() {
+    use sh1ft::window::quit_question;
+    assert_eq!(quit_question(1), "1 agent is still working. Quit anyway?");
+    assert_eq!(quit_question(2), "2 agents are still working. Quit anyway?");
+}
+
+/// A new tab asked for while the quit stops the terminals starts nothing: a kept terminal
+/// created after the stop listed them would come back at the next start.
+#[gpui::test]
+fn new_tab_while_quitting_starts_nothing(cx: &mut TestAppContext) {
+    let (iso, window, cx) = open_with_core(cx);
+    cx.dispatch_action(NewTab);
+    wait_until(cx, &window, "a first pane", |w, _| {
+        w.selected_view().is_some()
+    });
+    let address = window.read_with(cx, |w, _| {
+        w.workspace().focused_address().unwrap().to_owned()
+    });
+    // Slow to die: the kill has to go past hangup and terminate, which keeps the quit busy.
+    let stubborn = "trap '' HUP TERM; while :; do /bin/sleep 1; done";
+    assert!(iso.hc(&["send", &address, stubborn]).status.success());
+    std::thread::sleep(Duration::from_millis(300));
+    cx.dispatch_action(Quit);
+    assert!(window.read_with(cx, |w, _| w.quitting()));
+    cx.dispatch_action(NewTab);
+    let run = sh1ft::core::run_dir(&iso.paths);
+    wait_for(cx, "the clean-quit marker", || {
+        run.join("clean-quit").exists()
+    });
+    let client = block_on(ensure_core(&hc_bin(), &iso.paths, &iso.env)).unwrap();
+    let left = block_on(client.list(true)).unwrap();
+    assert!(left.is_empty(), "{left:?}");
+}
+
+/// The app's global `Quit` handler (what GPUI calls with nothing focused) goes through the
+/// workspace's quit: it asks while agents work, it never quits behind the terminals' back.
+#[gpui::test]
+fn global_quit_goes_through_the_workspace(cx: &mut TestAppContext) {
+    let (iso, window, cx) = open_with_core(cx);
+    cx.dispatch_action(NewTab);
+    wait_until(cx, &window, "a first pane", |w, _| {
+        w.selected_view().is_some()
+    });
+    let address = window.read_with(cx, |w, _| {
+        w.workspace().focused_address().unwrap().to_owned()
+    });
+    let status = "printf '\\033]7501;state=working:app=test\\033\\\\'";
+    assert!(iso.hc(&["send", &address, status]).status.success());
+    wait_until(cx, &window, "one agent working", |w, _| {
+        w.busy_agents() == 1
+    });
+    cx.cx.update(sh1ft::app::quit);
+    cx.run_until_parked();
+    assert!(
+        window.read_with(cx, |w, _| w.quit_pending()),
+        "it asks first"
+    );
+    assert!(!window.read_with(cx, |w, _| w.quitting()));
+    cx.simulate_keystrokes("enter");
+    let run = sh1ft::core::run_dir(&iso.paths);
+    wait_for(cx, "the clean-quit marker", || {
+        run.join("clean-quit").exists()
+    });
+}
+
+/// With nothing focused GPUI gives `Quit` to the app's global handler only, while the window is
+/// still held: the handler must still reach the workspace's quit, not quit behind its back.
+#[gpui::test]
+fn unfocused_quit_goes_through_the_workspace(cx: &mut TestAppContext) {
+    use gpui::AppContext as _;
+    cx.executor().allow_parking();
+    cx.update(sh1ft::window::bind_keys);
+    cx.update(sh1ft::app::install_quit);
+    let iso = Isolated::new();
+    let client = block_on(ensure_core(&hc_bin(), &iso.paths, &iso.env)).unwrap();
+    let settings = WindowSettings {
+        shell: "/bin/sh".into(),
+        home: iso.dir.path().to_path_buf(),
+        ui_path: None,
+        first_shell: false,
+        core: Some(CoreLaunch {
+            bin: hc_bin(),
+            paths: iso.paths.clone(),
+            env: iso.env.clone(),
+        }),
+    };
+    let (root, cx) = cx.add_window_view(|window, cx| {
+        let workspace =
+            cx.new(|cx| WorkspaceWindow::new(client, Workspace::default(), settings, window, cx));
+        sh1ft::app::Root::ready(workspace)
+    });
+    let window = root.read_with(cx, |root, _| root.workspace().unwrap());
+    cx.update(|window, _| window.blur());
+    cx.run_until_parked();
+    cx.dispatch_action(Quit);
+    assert!(
+        window.read_with(cx, |w, _| w.quitting()),
+        "the workspace's quit ran"
+    );
+    let run = sh1ft::core::run_dir(&iso.paths);
+    wait_for(cx, "the clean-quit marker", || {
+        run.join("clean-quit").exists()
+    });
 }

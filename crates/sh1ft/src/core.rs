@@ -250,6 +250,60 @@ pub async fn ensure_core(
     Ok(client)
 }
 
+/// The marker a clean quit leaves in the run folder.
+const CLEAN_QUIT: &str = "clean-quit";
+/// How long a clean quit may take to stop the terminals and the core before sh1ft quits
+/// anyway, leaving them as a crash would.
+pub const STOP_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// sh1ft's private run folder: the one holding the core's socket.
+pub fn run_dir(paths: &CorePaths) -> PathBuf {
+    paths
+        .socket
+        .parent()
+        .map_or_else(|| paths.root.join("run"), Path::to_path_buf)
+}
+
+/// Records that sh1ft quit cleanly: the next launch has no terminal to reattach.
+pub fn mark_clean_quit(run: &Path) -> std::io::Result<()> {
+    std::fs::write(run.join(CLEAN_QUIT), b"")
+}
+
+/// Whether the last run quit cleanly; removes the marker. No marker means it crashed or was
+/// killed, and its terminals may still run in the core.
+pub fn take_clean_quit(run: &Path) -> bool {
+    std::fs::remove_file(run.join(CLEAN_QUIT)).is_ok()
+}
+
+/// Kills every terminal, removes it (`terminal.rm` takes only finished ones), then stops the
+/// core and waits for it to exit. A kept terminal left in the core would get a new shell at its
+/// next start.
+pub async fn stop_everything(client: &Client) -> Result<()> {
+    let terminals = client.list(true).await?;
+    let stops = terminals.iter().map(|t| async move {
+        if t.state != "finished" {
+            gone_is_fine(client.kill(&t.address).await)?;
+        }
+        // The window removes the terminals it started as they finish: it may get there first.
+        gone_is_fine(client.rm(&t.address).await)
+    });
+    for stopped in future::join_all(stops).await {
+        stopped?;
+    }
+    client.server_stop().await?;
+    // The core answers, then exits: done once it hangs up, so the next start finds no core.
+    client.closed().await;
+    Ok(())
+}
+
+/// A terminal already gone is what stopping it wanted.
+fn gone_is_fine(result: Result<(), sh1ft_hc::HcError>) -> Result<(), sh1ft_hc::HcError> {
+    match result {
+        Err(sh1ft_hc::HcError::Rpc { kind, .. }) if kind == "not_found" => Ok(()),
+        other => other,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -282,6 +336,24 @@ mod tests {
         let holder = paths.socket.as_os_str().len() + ".holder.".len() + 8 + ".sock".len();
         assert!(holder <= 103, "{holder}");
         assert!(paths.root.starts_with(&home), "app data stays under home");
+    }
+
+    #[test]
+    fn clean_quit_marker_round_trip() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert!(!take_clean_quit(tmp.path()), "no marker yet");
+        mark_clean_quit(tmp.path()).unwrap();
+        assert!(take_clean_quit(tmp.path()), "the marker is there");
+        assert!(!take_clean_quit(tmp.path()), "taking it removed it");
+    }
+
+    #[test]
+    fn run_dir_holds_the_socket() {
+        let paths = CorePaths::new(Path::new("/Users/ana"), Path::new("/var/folders/x/T"));
+        assert_eq!(
+            run_dir(&paths),
+            Path::new("/Users/ana/Library/Application Support/sh1ft/run")
+        );
     }
 
     #[test]

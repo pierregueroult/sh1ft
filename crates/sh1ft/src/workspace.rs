@@ -358,6 +358,19 @@ impl Workspace {
         ws
     }
 
+    /// Drops every terminal `ui.json` named, for a launch after a clean quit: they were all
+    /// stopped. Pins keep their recipes, the sidebar and the awake mode stay.
+    pub fn forget_terminals(&mut self) {
+        self.panes.clear();
+        self.tabs.clear();
+        self.selected = None;
+        self.before_pin = None;
+        self.pending.clear();
+        for pin in &mut self.pins {
+            pin.address = None;
+        }
+    }
+
     /// What `ui.json` keeps.
     pub fn saved(&self) -> Saved {
         Saved {
@@ -1822,6 +1835,34 @@ mod tests {
         assert_eq!(ws.tabs[0].layout, Layout::Leaf("t1".into()));
         assert_eq!(sel(&ws), Some("t1"));
         assert!(ws.pane("t9").is_none());
+    }
+
+    /// After a clean quit the saved terminals are gone: their layout goes, the pins' recipes,
+    /// the sidebar and the awake mode stay, and no pin claims a terminal a new core may reuse.
+    #[test]
+    fn forget_terminals_keeps_the_preferences() {
+        let (_dir, path) = write(serde_json::json!({
+            "version": 2,
+            "tabs": [
+                {"layout": split(Dir::Row, "t1", "t2"), "focused": "t2"},
+                {"layout": Layout::Leaf("t3".into()), "focused": "t3"},
+            ],
+            "selected": 1,
+            "sidebar": {"mode": "agents", "open": {"work": false}},
+            "pins": [{"recipe": {"argv": ["htop"], "cwd": "/x"}, "address": "t3"}],
+            "awake": "on",
+        }));
+        let mut ws = Workspace::load(&path);
+        let (sidebar, awake) = (ws.sidebar.clone(), ws.awake);
+        ws.forget_terminals();
+        assert!(ws.tabs.is_empty() && ws.panes.is_empty());
+        assert_eq!(ws.selected, None);
+        assert_eq!(ws.sidebar, sidebar);
+        assert_eq!(ws.awake, awake);
+        assert_eq!(ws.pins.len(), 1);
+        assert_eq!(ws.pins[0].recipe.argv, ["htop"]);
+        assert_eq!(ws.pins[0].address, None);
+        assert!(!ws.pin_running(0));
     }
 
     /// A hand-edited or corrupt v2 file: a pane in two tabs, a ratio out of range, a focus on no

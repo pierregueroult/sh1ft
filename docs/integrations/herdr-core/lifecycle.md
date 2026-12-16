@@ -33,7 +33,8 @@ and others read `XDG_CONFIG_HOME`: to check before setting them.
 
 ## Starting and stopping
 
-- `hc server start|stop|status|restart`. `stop` parks kept terminals; the next `start` resumes them.
+- `hc server start|stop|status|restart`. `stop` parks kept terminals; the next `start` resumes them
+  (sh1ft removes them first when it quits, see [Quitting](#quitting)).
 - On macOS, a core started by an app runs as a **one-shot launchd job**, so it gets its own
   coalition: with `setsid` alone, macOS can kill it when the app quits (module comment in
   `macos_launchd.rs`). In spike 01, after `server stop`, `launchctl list` showed nothing left.
@@ -79,6 +80,25 @@ and others read `XDG_CONFIG_HOME`: to check before setting them.
 - A test that is killed (a hung mutation run) skips its `Drop` and leaves its isolated core
   running under `/tmp/hc*`: stop it with that folder's `HC_SOCKET`, `HC_SESSION` (the name under
   `state/herdr-core/`) and `XDG_STATE_HOME`, then `herdr-core server stop`.
+
+## Quitting
+
+Decision [0005](../../architecture/decisions/0005-quitting-stops-the-terminals.md).
+
+- A quit (`Quit` or closing the window) runs `core::stop_everything`: `terminal.list` with
+  `all`, then for each terminal `terminal.kill` (unless finished) and `terminal.rm`, then
+  `server.stop`, then it waits for the core to hang up. `server.stop` alone would park kept
+  terminals (sh1ft's shells are `keep: true`) and the next start would give them new shells.
+- A terminal the window already removed answers `not_found`: that counts as stopped.
+- Once the stop has begun the window starts no terminal (new tab, split, pin recipe): one
+  created after `terminal.list` would be parked by `server.stop` and come back at the next start.
+- After a clean stop, sh1ft writes `clean-quit` in the run folder (`core::run_dir`, the socket's
+  folder). The next launch takes it (`core::take_clean_quit`) and drops the terminals saved in
+  `ui.json`, so a new core reusing an address (`t1`) is never mistaken for an old one.
+- Stopping is bounded by `STOP_TIMEOUT` (10 s): a core that fails or hangs gets no marker, and
+  the next launch reattaches what still runs, as after a crash.
+- Checked against isolated cores in `crates/sh1ft/tests/core.rs` and `tests/window.rs`. Not
+  yet checked by hand in the bundled app: quit then relaunch, and `kill -9` then relaunch.
 
 ## Not checked yet
 
