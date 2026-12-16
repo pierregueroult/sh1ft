@@ -4948,6 +4948,7 @@ dependencies = [
  "sh1ft-agents",
  "sh1ft-api",
  "sh1ft-config",
+ "sh1ft-git",
  "sh1ft-hc",
  "sh1ft-term",
  "smol",
@@ -4969,6 +4970,20 @@ dependencies = [
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "sh1ft-cli"
+version = "0.0.0"
+dependencies = [
+ "futures",
+ "gpui",
+ "serde",
+ "serde_json",
+ "sh1ft",
+ "sh1ft-api",
+ "smol",
+ "tempfile",
 ]
 
 [[package]]

@@ -19,6 +19,7 @@ use serde_json::Value;
 use sh1ft_api::{Call, ErrorCode, PROTOCOL_VERSION, Request, Response};
 use smol::Async;
 use smol::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use smol::lock::Semaphore;
 
 use super::tokens::Tokens;
 
@@ -50,6 +51,9 @@ pub struct Limits {
     pub read_deadline: Duration,
     /// The time a client has to take the answer.
     pub write_deadline: Duration,
+    /// Connections served at once; past it, the next is accepted once one ends (it waits in
+    /// the socket's backlog meanwhile).
+    pub max_connections: usize,
 }
 
 impl Default for Limits {
@@ -58,6 +62,7 @@ impl Default for Limits {
             max_line: 64 * 1024,
             read_deadline: Duration::from_secs(10),
             write_deadline: Duration::from_secs(10),
+            max_connections: 64,
         }
     }
 }
@@ -111,10 +116,19 @@ pub fn serve_with(
         limits,
         in_flight: in_flight.clone(),
     });
+    let slots = Arc::new(Semaphore::new(limits.max_connections.max(1)));
     let accept = smol::spawn(async move {
         loop {
+            let slot = slots.acquire_arc().await;
             match listener.accept().await {
-                Ok((stream, _)) => smol::spawn(serve_one(stream, shared.clone())).detach(),
+                Ok((stream, _)) => {
+                    let shared = shared.clone();
+                    smol::spawn(async move {
+                        serve_one(stream, shared).await;
+                        drop(slot);
+                    })
+                    .detach();
+                }
                 // Out of descriptors, most likely: give the open connections time to end.
                 Err(_) => {
                     smol::Timer::after(Duration::from_millis(100)).await;

@@ -60,7 +60,7 @@ impl Root {
             let server = serve(
                 shell_env.socket.clone(),
                 tokens.0.clone(),
-                Arc::new(AppHandler::new(ui)),
+                Arc::new(AppHandler::new(ui, tokens.0.clone())),
             )
             .ok();
             let api = Api {

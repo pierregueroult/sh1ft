@@ -1,0 +1,22 @@
+[package]
+name = "sh1ft-cli"
+version = "0.0.0"
+edition.workspace = true
+publish.workspace = true
+description = "The sh1ft command, run inside sh1ft panes"
+
+[[bin]]
+name = "sh1ft-cli"
+path = "src/main.rs"
+
+[dependencies]
+serde = "1"
+serde_json = "1"
+sh1ft-api = { path = "../sh1ft-api" }
+
+[dev-dependencies]
+futures = "0.3"
+gpui = { version = "=0.2.2", features = ["test-support"] }
+sh1ft = { path = "../sh1ft" }
+smol = "2"
+tempfile = "3"

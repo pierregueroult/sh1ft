@@ -633,6 +633,20 @@ impl WorkspaceWindow {
                 })
                 .detach();
             }
+            // The folder the terminal started in (`cwd`), never its foreground process's: when
+            // the `sh1ft` command asks, the command itself is in the foreground.
+            UiRequest::SpawnFolder { terminal, reply } => {
+                let client = self.client.clone();
+                cx.background_spawn(async move {
+                    let folder = client.list(false).await.ok().and_then(|list| {
+                        list.into_iter()
+                            .find(|t| t.address == terminal)
+                            .and_then(|t| t.cwd)
+                    });
+                    let _ = reply.send(folder);
+                })
+                .detach();
+            }
             UiRequest::DiffShow { reply, .. } => {
                 let _ = reply.send(Err(not_available()));
             }

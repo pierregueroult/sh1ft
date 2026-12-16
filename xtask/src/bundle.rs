@@ -4,6 +4,7 @@
 //! sh1ft.app/Contents/
 //!   Info.plist                       dev.sh1ft.app
 //!   MacOS/sh1ft
+//!   Helpers/bin/sh1ft-cli            the `sh1ft` command, linked into each pane's PATH
 //!   Helpers/Herdr Core.app/Contents/
 //!     Info.plist                     dev.sh1ft.herdr-core, LSUIElement (no Dock icon)
 //!     MacOS/herdr-core
@@ -21,37 +22,70 @@ pub fn app_path(root: &Path) -> PathBuf {
 
 pub fn run(root: &Path) -> Result<PathBuf, String> {
     let core_bin = core::run(root)?;
-    let client = build_client(root)?;
+    let built = build_client(root)?;
     let app = app_path(root);
     if app.exists() {
         fs::remove_dir_all(&app).map_err(|e| format!("remove {}: {e}", app.display()))?;
     }
     let contents = app.join("Contents");
+    for (from, to) in layout(root, &built, &core_bin, &contents) {
+        place(&from, &to)?;
+    }
     let helper = contents.join("Helpers/Herdr Core.app/Contents");
-    let resources = root.join("crates/sh1ft/resources");
-    place(&client, &contents.join("MacOS/sh1ft"))?;
-    place(&resources.join("Info.plist"), &contents.join("Info.plist"))?;
-    place(&core_bin, &helper.join("MacOS/herdr-core"))?;
-    place(
-        &resources.join("HerdrCore-Info.plist"),
-        &helper.join("Info.plist"),
-    )?;
     for plist in [contents.join("Info.plist"), helper.join("Info.plist")] {
         run_tool(Command::new("plutil").arg("-lint").arg(&plist))?;
     }
     Ok(app)
 }
 
-/// Builds the release client with Zig 0.15 first in `PATH` (its ghostty needs it).
-fn build_client(root: &Path) -> Result<PathBuf, String> {
+/// The release binaries `build_client` makes.
+struct Built {
+    client: PathBuf,
+    cli: PathBuf,
+}
+
+/// Each file of the bundle: where it comes from, where it goes under `contents`.
+fn layout(root: &Path, built: &Built, core_bin: &Path, contents: &Path) -> Vec<(PathBuf, PathBuf)> {
+    let resources = root.join("crates/sh1ft/resources");
+    let helper = contents.join("Helpers/Herdr Core.app/Contents");
+    vec![
+        (built.client.clone(), contents.join("MacOS/sh1ft")),
+        (resources.join("Info.plist"), contents.join("Info.plist")),
+        (built.cli.clone(), contents.join("Helpers/bin/sh1ft-cli")),
+        (core_bin.to_path_buf(), helper.join("MacOS/herdr-core")),
+        (
+            resources.join("HerdrCore-Info.plist"),
+            helper.join("Info.plist"),
+        ),
+    ]
+}
+
+/// Builds the release client and the `sh1ft` command with Zig 0.15 first in `PATH` (the
+/// client's ghostty needs it).
+fn build_client(root: &Path) -> Result<Built, String> {
     let zig_dir = zig::zig_bin_dir("0.15")?;
     run_tool(
         Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
             .current_dir(root)
             .env("PATH", zig::path_with(&zig_dir))
-            .args(["build", "--release", "-p", "sh1ft", "--bin", "sh1ft"]),
+            .args([
+                "build",
+                "--release",
+                "-p",
+                "sh1ft",
+                "--bin",
+                "sh1ft",
+                "-p",
+                "sh1ft-cli",
+                "--bin",
+                "sh1ft-cli",
+            ]),
     )?;
-    Ok(root.join("target/release/sh1ft"))
+    let release = root.join("target/release");
+    Ok(Built {
+        client: release.join("sh1ft"),
+        cli: release.join("sh1ft-cli"),
+    })
 }
 
 fn place(from: &Path, to: &Path) -> Result<(), String> {
@@ -69,5 +103,34 @@ pub fn run_tool(command: &mut Command) -> Result<(), String> {
         Ok(())
     } else {
         Err(format!("{:?} failed: {status}", command.get_program()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_command_ships_in_helpers_bin() {
+        let root = Path::new("/w");
+        let built = Built {
+            client: root.join("target/release/sh1ft"),
+            cli: root.join("target/release/sh1ft-cli"),
+        };
+        let contents = Path::new("/w/target/sh1ft.app/Contents");
+        let files = layout(root, &built, Path::new("/w/core"), contents);
+        assert!(files.contains(&(
+            root.join("target/release/sh1ft-cli"),
+            contents.join("Helpers/bin/sh1ft-cli"),
+        )));
+        assert!(files.contains(&(
+            root.join("target/release/sh1ft"),
+            contents.join("MacOS/sh1ft"),
+        )));
+        assert!(files.contains(&(
+            PathBuf::from("/w/core"),
+            contents.join("Helpers/Herdr Core.app/Contents/MacOS/herdr-core"),
+        )));
+        assert_eq!(files.len(), 5);
     }
 }

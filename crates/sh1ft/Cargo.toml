@@ -15,6 +15,7 @@ serde_json = "1"
 sh1ft-agents = { path = "../sh1ft-agents" }
 sh1ft-api = { path = "../sh1ft-api" }
 sh1ft-config = { path = "../sh1ft-config" }
+sh1ft-git = { path = "../sh1ft-git" }
 sh1ft-hc = { path = "../sh1ft-hc" }
 sh1ft-term = { path = "../sh1ft-term" }
 smol = "2"

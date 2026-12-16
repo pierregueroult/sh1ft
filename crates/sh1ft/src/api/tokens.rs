@@ -10,11 +10,12 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 /// The tokens file in the run folder.
 pub const FILE: &str = "api-tokens.json";
 
-/// Token to terminal. Kept in a 0600 file so the shells reattached after a crash, which still
-/// hold the token the last run issued, keep working.
+/// Token to terminal, and to the repository the token acts on once known. Kept in a 0600 file so
+/// the shells reattached after a crash, which still hold the token the last run issued, keep
+/// working on the same repository.
 pub struct Tokens {
     file: PathBuf,
-    bound: BTreeMap<String, String>,
+    bound: BTreeMap<String, Binding>,
     /// Issued for a terminal being started: not known to callers until bound.
     issued: HashSet<String>,
 }
@@ -73,12 +74,62 @@ impl Issued {
     }
 }
 
+/// What a token stands for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Binding {
+    terminal: String,
+    /// The canonical `git-common-dir` of the token's repository, once bound.
+    repo: Option<PathBuf>,
+}
+
+/// A binding in the file: the terminal alone until a repository is bound, as the file was
+/// before repositories were.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(untagged)]
+enum Stored {
+    Terminal(String),
+    Bound { terminal: String, repo: PathBuf },
+}
+
+impl From<Stored> for Binding {
+    fn from(stored: Stored) -> Binding {
+        match stored {
+            Stored::Terminal(terminal) => Binding {
+                terminal,
+                repo: None,
+            },
+            Stored::Bound { terminal, repo } => Binding {
+                terminal,
+                repo: Some(repo),
+            },
+        }
+    }
+}
+
+impl From<&Binding> for Stored {
+    fn from(binding: &Binding) -> Stored {
+        match &binding.repo {
+            None => Stored::Terminal(binding.terminal.clone()),
+            Some(repo) => Stored::Bound {
+                terminal: binding.terminal.clone(),
+                repo: repo.clone(),
+            },
+        }
+    }
+}
+
 impl Tokens {
     /// The tokens kept in `file`; a missing or unreadable file holds none.
     pub fn load(file: PathBuf) -> Tokens {
         let bound = std::fs::read(&file)
             .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .and_then(|bytes| serde_json::from_slice::<BTreeMap<String, Stored>>(&bytes).ok())
+            .map(|stored| {
+                stored
+                    .into_iter()
+                    .map(|(token, entry)| (token, Binding::from(entry)))
+                    .collect()
+            })
             .unwrap_or_default();
         Tokens {
             file,
@@ -102,7 +153,13 @@ impl Tokens {
                 "the token was not issued",
             ));
         }
-        self.bound.insert(token.to_owned(), terminal.to_owned());
+        self.bound.insert(
+            token.to_owned(),
+            Binding {
+                terminal: terminal.to_owned(),
+                repo: None,
+            },
+        );
         self.save()
     }
 
@@ -113,13 +170,40 @@ impl Tokens {
 
     /// The terminal a token stands for.
     pub fn terminal_of(&self, token: &str) -> Option<&str> {
-        self.bound.get(token).map(String::as_str)
+        self.bound.get(token).map(|b| b.terminal.as_str())
+    }
+
+    /// The token bound to `terminal`. Each shell starts with a token of its own, so a terminal
+    /// has one at most.
+    pub fn token_of_terminal(&self, terminal: &str) -> Option<&str> {
+        self.bound
+            .iter()
+            .find(|(_, b)| b.terminal == terminal)
+            .map(|(token, _)| token.as_str())
+    }
+
+    /// Binds a bound token to the repository `common_dir` (canonical), and saves. The binding
+    /// goes with the token.
+    pub fn bind_repo(&mut self, token: &str, common_dir: &Path) -> io::Result<()> {
+        let Some(binding) = self.bound.get_mut(token) else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "the token is not bound",
+            ));
+        };
+        binding.repo = Some(common_dir.to_path_buf());
+        self.save()
+    }
+
+    /// The repository a token acts on, once bound.
+    pub fn repo_of(&self, token: &str) -> Option<&Path> {
+        self.bound.get(token)?.repo.as_deref()
     }
 
     /// Drops a gone terminal's tokens, and saves if there were any.
     pub fn forget_terminal(&mut self, terminal: &str) {
         let before = self.bound.len();
-        self.bound.retain(|_, t| t != terminal);
+        self.bound.retain(|_, b| b.terminal != terminal);
         if self.bound.len() != before {
             // Best effort: the token is gone from memory, so this run refuses it already; an
             // unsaved file only keeps it until the next launch drops the terminals not alive.
@@ -131,7 +215,7 @@ impl Tokens {
     /// terminal the core no longer runs may get its address back on a new one.
     pub fn retain_terminals(&mut self, alive: impl Fn(&str) -> bool) {
         let before = self.bound.len();
-        self.bound.retain(|_, t| alive(t));
+        self.bound.retain(|_, b| alive(&b.terminal));
         if self.bound.len() != before {
             // Best effort, as in `forget_terminal`: memory is what the server checks.
             let _ = self.save();
@@ -159,7 +243,12 @@ impl Tokens {
             .create_new(true)
             .mode(0o600)
             .open(&tmp)?;
-        let json = serde_json::to_vec(&self.bound).map_err(io::Error::other)?;
+        let stored: BTreeMap<&str, Stored> = self
+            .bound
+            .iter()
+            .map(|(token, binding)| (token.as_str(), Stored::from(binding)))
+            .collect();
+        let json = serde_json::to_vec(&stored).map_err(io::Error::other)?;
         out.write_all(&json)?;
         out.sync_all()?;
         std::fs::rename(&tmp, &self.file)
@@ -258,6 +347,49 @@ mod tests {
         let token = tokens.issue();
         tokens.discard(&token);
         assert!(tokens.bind(&token, "t1").is_err(), "a discarded token");
+    }
+
+    #[test]
+    fn repo_binding_is_kept_and_goes_with_the_token() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join(FILE);
+        let mut tokens = Tokens::load(file.clone());
+        let (a, b) = (tokens.issue(), tokens.issue());
+        tokens.bind(&a, "t1").unwrap();
+        tokens.bind(&b, "t2").unwrap();
+        assert_eq!(tokens.repo_of(&a), None);
+        assert!(
+            tokens.bind_repo("made-up", Path::new("/r/.git")).is_err(),
+            "an unknown token binds nothing"
+        );
+        tokens.bind_repo(&a, Path::new("/r/.git")).unwrap();
+        assert_eq!(tokens.repo_of(&a), Some(Path::new("/r/.git")));
+        assert_eq!(tokens.token_of_terminal("t1"), Some(a.as_str()));
+        assert_eq!(tokens.token_of_terminal("t3"), None);
+
+        let reloaded = Tokens::load(file.clone());
+        assert_eq!(reloaded.repo_of(&a), Some(Path::new("/r/.git")));
+        assert_eq!(reloaded.terminal_of(&a), Some("t1"));
+        assert_eq!(reloaded.repo_of(&b), None);
+        assert_eq!(reloaded.terminal_of(&b), Some("t2"));
+        let mode = std::fs::metadata(&file).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+
+        tokens.forget_terminal("t1");
+        assert_eq!(tokens.repo_of(&a), None);
+        let left = std::fs::read_to_string(&file).unwrap();
+        assert!(!left.contains("/r/.git"), "the binding went with the token");
+    }
+
+    /// A file written before repositories were bound: token to terminal.
+    #[test]
+    fn terminal_only_file_still_loads() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join(FILE);
+        std::fs::write(&file, r#"{"abc":"t1"}"#).unwrap();
+        let tokens = Tokens::load(file);
+        assert_eq!(tokens.terminal_of("abc"), Some("t1"));
+        assert_eq!(tokens.repo_of("abc"), None);
     }
 
     #[test]

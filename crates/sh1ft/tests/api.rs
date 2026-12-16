@@ -361,3 +361,382 @@ fn work_in_flight_is_counted() {
     assert!(start.elapsed() < Duration::from_secs(4), "still in flight");
     assert_eq!(server.handle.in_flight(), 0);
 }
+
+/// Past the cap, a connection waits for a slot instead of being refused.
+#[test]
+fn connections_over_the_cap_wait() {
+    let (open, gate) = smol::channel::bounded::<()>(1);
+    let limits = Limits {
+        max_connections: 1,
+        ..Limits::default()
+    };
+    let server = start_with(
+        Stub {
+            gate: Mutex::new(Some(gate)),
+            ..Stub::default()
+        },
+        limits,
+    );
+    let (socket, token) = (server.socket.clone(), server.token.clone());
+    let held = std::thread::spawn(move || call(&socket, &token, Call::DiffGet { cwd: "/".into() }));
+    let start = Instant::now();
+    while server.handle.in_flight() == 0 {
+        assert!(start.elapsed() < Duration::from_secs(5), "never in flight");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let (socket, token) = (server.socket.clone(), server.token.clone());
+    let (done, answered) = std::sync::mpsc::channel();
+    let waiting = std::thread::spawn(move || {
+        let response = call(&socket, &token, Call::Hello);
+        let _ = done.send(());
+        response
+    });
+    assert!(
+        answered.recv_timeout(Duration::from_millis(300)).is_err(),
+        "answered while the only slot was taken"
+    );
+    open.send_blocking(()).unwrap();
+    assert!(held.join().unwrap().error.is_none());
+    let response = waiting.join().unwrap();
+    assert!(response.error.is_none(), "{response:?}");
+}
+
+#[test]
+fn default_cap_is_64() {
+    assert_eq!(Limits::default().max_connections, 64);
+}
+
+// The app's handler behind the socket: the task's folder against the token's repository.
+
+mod app {
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+    use std::sync::{Arc, Mutex, Once};
+
+    use sh1ft::api::handlers::{AppHandler, UI_QUEUE, UiRequest, not_available};
+    use sh1ft::api::server::{ServerHandle, serve};
+    use sh1ft::api::tokens::{FILE, Tokens};
+    use sh1ft_api::{Call, DiffGetResult, ErrorCode, Response};
+
+    use super::{call, code};
+
+    /// Variables a git hook exports that would redirect `git -C` to the hook's repository.
+    const REPO_VARS: [&str; 3] = ["GIT_DIR", "GIT_INDEX_FILE", "GIT_WORK_TREE"];
+
+    /// Keeps the owner's git config out of the handler's own `git` calls.
+    fn isolate() {
+        static ONCE: Once = Once::new();
+        ONCE.call_once(|| {
+            // SAFETY: runs once, before any test of this module runs git; the server tests of
+            // this file read no environment.
+            unsafe {
+                std::env::set_var("GIT_CONFIG_GLOBAL", "/dev/null");
+                std::env::set_var("GIT_CONFIG_NOSYSTEM", "1");
+                for var in REPO_VARS {
+                    std::env::remove_var(var);
+                }
+            }
+        });
+    }
+
+    fn git(dir: &Path, args: &[&str]) {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args([
+                "-c",
+                "user.name=Hôtel Vaulnaire",
+                "-c",
+                "user.email=vaulnaire@example.invalid",
+                "-c",
+                "init.defaultBranch=main",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env_remove(REPO_VARS[0])
+            .env_remove(REPO_VARS[1])
+            .env_remove(REPO_VARS[2])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    /// A repository `name` in `parent` with one commit, then an uncommitted edit.
+    fn repo(parent: &Path, name: &str) -> PathBuf {
+        let path = parent.join(name);
+        std::fs::create_dir(&path).unwrap();
+        git(&path, &["init", "-q", "-b", "main"]);
+        std::fs::write(path.join("rooms.txt"), "Chambre 11\n").unwrap();
+        git(&path, &["add", "-A"]);
+        git(&path, &["commit", "-q", "-m", "list the rooms"]);
+        std::fs::write(path.join("rooms.txt"), "Chambre 11\nChambre 12\n").unwrap();
+        path
+    }
+
+    struct App {
+        dir: tempfile::TempDir,
+        socket: PathBuf,
+        tokens: Arc<Mutex<Tokens>>,
+        /// Bound to terminal `t1`.
+        token: String,
+        _server: ServerHandle,
+    }
+
+    /// The app's handler on a socket, with a window that says `t1` runs, spawned in `spawn`.
+    fn start(spawn: impl Fn(&Path) -> Option<PathBuf>) -> App {
+        isolate();
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("api.sock");
+        let mut tokens = Tokens::load(dir.path().join(FILE));
+        let token = tokens.issue();
+        tokens.bind(&token, "t1").unwrap();
+        let tokens = Arc::new(Mutex::new(tokens));
+        let (ui, requests) = smol::channel::bounded(UI_QUEUE);
+        let spawned = spawn(dir.path());
+        std::thread::spawn(move || {
+            while let Ok(request) = requests.recv_blocking() {
+                match request {
+                    UiRequest::Live { terminal, reply } => {
+                        let _ = reply.send(terminal == "t1");
+                    }
+                    UiRequest::SpawnFolder { terminal, reply } => {
+                        let _ = reply.send(spawned.clone().filter(|_| terminal == "t1"));
+                    }
+                    UiRequest::DiffShow { reply, .. } => {
+                        let _ = reply.send(Err(not_available()));
+                    }
+                    UiRequest::MrOpen { reply, .. } => {
+                        let _ = reply.send(Err(not_available()));
+                    }
+                }
+            }
+        });
+        let server = serve(
+            socket.clone(),
+            tokens.clone(),
+            Arc::new(AppHandler::new(ui, tokens.clone())),
+        )
+        .unwrap();
+        App {
+            dir,
+            socket,
+            tokens,
+            token,
+            _server: server,
+        }
+    }
+
+    impl App {
+        fn diff_get(&self, cwd: &Path) -> Response {
+            call(
+                &self.socket,
+                &self.token,
+                Call::DiffGet {
+                    cwd: cwd.to_path_buf(),
+                },
+            )
+        }
+
+        fn diff_show(&self, cwd: &Path) -> Response {
+            call(
+                &self.socket,
+                &self.token,
+                Call::DiffShow {
+                    cwd: cwd.to_path_buf(),
+                },
+            )
+        }
+
+        fn bound_repo(&self) -> Option<PathBuf> {
+            self.tokens
+                .lock()
+                .unwrap()
+                .repo_of(&self.token)
+                .map(Path::to_path_buf)
+        }
+    }
+
+    fn unified(response: Response) -> DiffGetResult {
+        assert!(response.error.is_none(), "{response:?}");
+        serde_json::from_value(response.result.unwrap()).unwrap()
+    }
+
+    fn common_dir(repo: &Path) -> PathBuf {
+        repo.join(".git").canonicalize().unwrap()
+    }
+
+    #[test]
+    fn diff_get_refuses_other_repository() {
+        let app = start(|dir| Some(repo(dir, "hotel-vaulnaire-demo")));
+        let a = app.dir.path().join("hotel-vaulnaire-demo");
+        let b = repo(app.dir.path(), "auberge-marnegrise-demo");
+        let result = unified(app.diff_get(&a));
+        assert!(result.unified.contains("+Chambre 12"), "{}", result.unified);
+        assert_eq!(result.files.len(), 1);
+        assert_eq!(result.files[0].path, "rooms.txt");
+        assert_eq!((result.files[0].added, result.files[0].removed), (1, 0));
+        let response = app.diff_get(&b);
+        assert_eq!(
+            code(&response),
+            Some(ErrorCode::OutsideTask),
+            "{response:?}"
+        );
+        // A subfolder of the task is the task.
+        std::fs::create_dir(a.join("docs")).unwrap();
+        assert!(app.diff_get(&a.join("docs")).error.is_none());
+    }
+
+    #[test]
+    fn diff_get_accepts_worktree() {
+        let app = start(|dir| Some(repo(dir, "hotel-vaulnaire-demo")));
+        let a = app.dir.path().join("hotel-vaulnaire-demo");
+        let worktree = app.dir.path().join("hotel-vaulnaire-wt");
+        git(
+            &a,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "fix-rooms",
+                worktree.to_str().unwrap(),
+            ],
+        );
+        std::fs::write(worktree.join("spa.txt"), "Spa\n").unwrap();
+        let result = unified(app.diff_get(&worktree));
+        assert!(result.unified.contains("+Spa"), "{}", result.unified);
+        assert_eq!(app.bound_repo(), Some(common_dir(&a)));
+    }
+
+    /// The command runs from a shell spawned in A, the core's foreground process (the command
+    /// itself) sits in B: the binding is A's, from the spawn folder, before any request.
+    #[test]
+    fn outside_task_when_cli_is_foreground() {
+        let app = start(|dir| Some(repo(dir, "hotel-vaulnaire-demo")));
+        let a = app.dir.path().join("hotel-vaulnaire-demo");
+        let b = repo(app.dir.path(), "auberge-marnegrise-demo");
+        let response = app.diff_get(&b);
+        assert_eq!(
+            code(&response),
+            Some(ErrorCode::OutsideTask),
+            "{response:?}"
+        );
+        assert_eq!(app.bound_repo(), Some(common_dir(&a)));
+        let reloaded = Tokens::load(app.dir.path().join(FILE));
+        assert_eq!(
+            reloaded.repo_of(&app.token),
+            Some(common_dir(&a).as_path()),
+            "the binding is saved"
+        );
+    }
+
+    #[test]
+    fn first_request_binds_a_home_shell() {
+        let app = start(|dir| {
+            let home = dir.join("home");
+            std::fs::create_dir(&home).unwrap();
+            Some(home)
+        });
+        let a = repo(app.dir.path(), "hotel-vaulnaire-demo");
+        let b = repo(app.dir.path(), "auberge-marnegrise-demo");
+        let home = app.dir.path().join("home");
+        let response = app.diff_get(&home);
+        assert_eq!(code(&response), Some(ErrorCode::NotInRepo), "{response:?}");
+        assert_eq!(app.bound_repo(), None, "no repository, no binding");
+        assert!(app.diff_get(&a).error.is_none());
+        assert_eq!(app.bound_repo(), Some(common_dir(&a)));
+        let response = app.diff_get(&b);
+        assert_eq!(
+            code(&response),
+            Some(ErrorCode::OutsideTask),
+            "{response:?}"
+        );
+        assert!(app.diff_get(&a).error.is_none());
+    }
+
+    /// The window cannot say where the terminal started: the first request binds.
+    #[test]
+    fn unknown_spawn_folder_binds_the_first_request() {
+        let app = start(|_| None);
+        let a = repo(app.dir.path(), "hotel-vaulnaire-demo");
+        let b = repo(app.dir.path(), "auberge-marnegrise-demo");
+        assert!(app.diff_get(&b).error.is_none());
+        let response = app.diff_get(&a);
+        assert_eq!(
+            code(&response),
+            Some(ErrorCode::OutsideTask),
+            "{response:?}"
+        );
+    }
+
+    #[test]
+    fn diff_show_checks_the_repository() {
+        let app = start(|dir| Some(repo(dir, "hotel-vaulnaire-demo")));
+        let a = app.dir.path().join("hotel-vaulnaire-demo");
+        let b = repo(app.dir.path(), "auberge-marnegrise-demo");
+        let response = app.diff_show(&b);
+        assert_eq!(
+            code(&response),
+            Some(ErrorCode::OutsideTask),
+            "{response:?}"
+        );
+        let outside = app.dir.path().join("plain");
+        std::fs::create_dir(&outside).unwrap();
+        let response = app.diff_show(&outside);
+        assert_eq!(code(&response), Some(ErrorCode::NotInRepo), "{response:?}");
+        // Past the check: the pane comes with the diff view.
+        let response = app.diff_show(&a);
+        let error = response.error.unwrap();
+        assert_eq!(error.code, ErrorCode::Internal);
+        assert_eq!(error.message, "not available yet");
+    }
+
+    #[test]
+    fn mr_open_checks_the_repository() {
+        let app = start(|dir| Some(repo(dir, "hotel-vaulnaire-demo")));
+        let b = repo(app.dir.path(), "auberge-marnegrise-demo");
+        let response = call(
+            &app.socket,
+            &app.token,
+            Call::MrOpen {
+                cwd: b,
+                title: None,
+                description: None,
+                draft: false,
+            },
+        );
+        assert_eq!(
+            code(&response),
+            Some(ErrorCode::OutsideTask),
+            "{response:?}"
+        );
+    }
+
+    #[test]
+    fn relative_folder_is_refused() {
+        let app = start(|dir| Some(repo(dir, "hotel-vaulnaire-demo")));
+        let response = app.diff_get(Path::new("hotel-vaulnaire-demo"));
+        assert_eq!(code(&response), Some(ErrorCode::BadRequest), "{response:?}");
+        assert_eq!(app.bound_repo(), None);
+    }
+
+    #[test]
+    fn detached_head_is_refused() {
+        let app = start(|dir| Some(repo(dir, "hotel-vaulnaire-demo")));
+        let a = app.dir.path().join("hotel-vaulnaire-demo");
+        git(&a, &["checkout", "-q", "--detach"]);
+        let response = app.diff_get(&a);
+        assert_eq!(
+            code(&response),
+            Some(ErrorCode::DetachedHead),
+            "{response:?}"
+        );
+    }
+}

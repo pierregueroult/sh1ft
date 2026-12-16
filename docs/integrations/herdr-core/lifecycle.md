@@ -85,7 +85,9 @@ and others read `XDG_CONFIG_HOME`: to check before setting them.
   `path_helper` moves the system folders ahead of `<run folder>/bin`; `sh1ft` is still found,
   no system folder has one. Terminals sh1ft did not start (adopted) get no token.
 - The tokens (`api::tokens`) map token to terminal in `<run folder>/api-tokens.json`, 0600,
-  written through a temporary file and a rename. A token is issued before `terminal.run`, bound
+  written through a temporary file and a rename. Once known, a token's entry also holds its
+  repository (`{"terminal": ..., "repo": <canonical git-common-dir>}`; a bare terminal string
+  until then), saved the same way and dropped with the token. A token is issued before `terminal.run`, bound
   to the address it returns, dropped if it fails. A pane that goes drops its terminal's tokens;
   a clean quit clears them all after the stop, before `clean-quit`. After a crash the file
   keeps the tokens of the terminals the core still runs (reattached shells still hold theirs);
@@ -97,7 +99,23 @@ and others read `XDG_CONFIG_HOME`: to check before setting them.
   10 s to send it. Checked in order: the `version` (`version_mismatch`), the shape
   (`bad_request`), the token bound to a terminal, and that terminal in the core's live list
   (`terminal.list`, asked by the window on its current connection): else `unauthorized`. The
-  word `owner` is just an unknown token: the owner's identity exists only in-process.
+  word `owner` is just an unknown token: the owner's identity exists only in-process. At most
+  64 connections are served at once; the next waits in the socket's backlog for a slot.
+- A call naming a folder (`diff.show`, `diff.get`, `mr.open`; the command sends its own working
+  folder, absolute) acts only on that folder's repository when it is the one bound to the
+  token (`api::handlers::task_for`), else `outside_task`; any worktree of it is the same
+  repository. The binding is the repository of the terminal's spawn folder (`TerminalInfo.cwd`
+  from `terminal.list`, asked by the window; never `foreground.cwd`, which is the command
+  itself when it runs), else, when that folder is in no repository (a shell opened in `$HOME`)
+  or the window cannot say within 5 s, the repository of the first request that names one.
+  Outside a repository: `not_in_repo`; on a detached HEAD: `detached_head`. A call that runs
+  git answers `internal` "git did not answer in 30 seconds" past that deadline; the git process
+  already started still runs to its end on the blocking pool.
+- The `sh1ft` command (crate `sh1ft-cli`): `sh1ft hello`, `sh1ft diff` (`diff.show`),
+  `sh1ft diff --print` (`diff.get`, prints the unified diff), `sh1ft mr open [--title T]
+  [--description D] [--draft]`; `--json` prints the raw result instead of plain text, never
+  colored. Exit codes: 0 success, 1 refused or failed (`sh1ft: <message> (<code>)` on stderr),
+  2 usage, 3 no `SH1FT_SOCKET` or `SH1FT_TOKEN` (`sh1ft: run this inside a sh1ft pane`).
 - A test that is killed (a hung mutation run) skips its `Drop` and leaves its isolated core
   running under `/tmp/hc*`: stop it with that folder's `HC_SOCKET`, `HC_SESSION` (the name under
   `state/herdr-core/`) and `XDG_STATE_HOME`, then `herdr-core server stop`.
