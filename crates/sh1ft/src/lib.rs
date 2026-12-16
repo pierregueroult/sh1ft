@@ -22,5 +22,6 @@ pub mod settings;
 mod sidebar;
 pub mod tab;
 pub mod theme;
+mod topbar;
 pub mod window;
 pub mod workspace;

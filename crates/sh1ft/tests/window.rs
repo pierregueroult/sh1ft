@@ -8,8 +8,8 @@ use futures::executor::block_on;
 use gpui::{Entity, TestAppContext, VisualTestContext};
 use sh1ft::core::ensure_core;
 use sh1ft::window::{
-    ClosePane, CoreLaunch, NewTab, Quit, ResizeDown, ResizeUp, SplitDown, SplitRight,
-    WindowSettings, WorkspaceWindow,
+    ClosePane, CoreLaunch, MinimizePane, NewTab, Quit, ResizeDown, ResizeUp, RestorePane,
+    SplitDown, SplitRight, WindowSettings, WorkspaceWindow, Zoom,
 };
 use sh1ft::workspace::{ViewState, Workspace};
 use support::{Isolated, hc_bin};
@@ -443,6 +443,11 @@ fn the_terminal_area_leaves_room_for_the_bar(cx: &mut TestAppContext) {
         w.workspace().focused_address().unwrap().to_owned()
     });
     let card = window.read_with(cx, |w, _| w.pane_rect(&address)).unwrap();
+    // The window's top bar sits above the cards.
+    assert_eq!(
+        card.origin.y,
+        gpui::px(sh1ft::theme::GAP + sh1ft::theme::PANE_BAR)
+    );
     let (_, line_h) = cx.update(|window, cx| sh1ft_term::cell_size(window, cx));
     let expected =
         ((f32::from(card.size.height) - sh1ft::theme::PANE_BAR) / f32::from(line_h)).floor();
@@ -726,6 +731,116 @@ fn copy_mode_and_search_reach_the_focused_pane(cx: &mut TestAppContext) {
     );
     cx.simulate_keystrokes("escape");
     assert!(view.read_with(cx, |v, _| v.search_query().is_none()));
+}
+
+/// Minimize takes the focused pane to the shelf, never the last one; `cmd-alt-1` brings the
+/// first chip back, focused. While a pane fills the task, the others show as chips too.
+#[gpui::test]
+fn minimize_then_restore_brings_the_pane_back(cx: &mut TestAppContext) {
+    let (_iso, window, cx) = open(cx);
+    let (first, second) = tab_split_right(cx, &window);
+    let chips = |w: &WorkspaceWindow| w.workspace().shelf_chips();
+    let focused = |w: &WorkspaceWindow| w.workspace().focused_leaf().map(str::to_owned);
+    cx.dispatch_action(MinimizePane);
+    cx.run_until_parked();
+    window.read_with(cx, |w, _| {
+        assert_eq!(leaves(w), std::slice::from_ref(&first));
+        assert_eq!(chips(w), std::slice::from_ref(&second));
+        assert_eq!(focused(w), Some(first.clone()));
+    });
+    cx.dispatch_action(MinimizePane);
+    cx.run_until_parked();
+    assert_eq!(
+        window.read_with(cx, |w, _| leaves(w)),
+        std::slice::from_ref(&first),
+        "the last pane stays"
+    );
+    cx.simulate_keystrokes("cmd-alt-1");
+    cx.run_until_parked();
+    window.read_with(cx, |w, _| {
+        assert_eq!(leaves(w), [first.clone(), second.clone()]);
+        assert!(chips(w).is_empty());
+        assert_eq!(focused(w), Some(second.clone()));
+        assert!(w.has_view(&second));
+    });
+    cx.dispatch_action(Zoom);
+    cx.run_until_parked();
+    assert_eq!(
+        window.read_with(cx, |w, _| chips(w)),
+        std::slice::from_ref(&first)
+    );
+    cx.dispatch_action(RestorePane(0));
+    cx.run_until_parked();
+    window.read_with(cx, |w, _| {
+        assert!(!w.workspace().selected_tab().unwrap().zoomed);
+        assert!(chips(w).is_empty());
+        assert_eq!(focused(w), Some(first.clone()));
+    });
+}
+
+/// `+ Add` lists the diff, nvim and a shell, then the other tasks' panes: picking one moves it
+/// here, and its task, left empty, goes.
+#[gpui::test]
+fn add_moves_another_tasks_pane_here(cx: &mut TestAppContext) {
+    let (_iso, window, cx) = open(cx);
+    cx.dispatch_action(NewTab);
+    wait_until(cx, &window, "a first task", |w, _| {
+        w.selected_view().is_some()
+    });
+    cx.dispatch_action(NewTab);
+    wait_until(cx, &window, "a second task, selected", |w, _| {
+        w.workspace().tabs.len() == 2
+            && w.workspace().selected_index() == Some(1)
+            && w.selected_view().is_some()
+    });
+    let (moved, here) = window.read_with(cx, |w, _| {
+        let tabs = &w.workspace().tabs;
+        (tabs[0].focused.clone(), tabs[1].focused.clone())
+    });
+    cx.simulate_keystrokes("cmd-alt-s");
+    assert_eq!(
+        window.read_with(cx, |w, _| w.palette_query().map(str::to_owned)),
+        Some(String::new())
+    );
+    cx.simulate_keystrokes("down down down enter");
+    cx.run_until_parked();
+    window.read_with(cx, |w, _| {
+        assert!(!w.palette_open());
+        assert_eq!(w.workspace().tabs.len(), 1);
+        assert_eq!(leaves(w), [here.clone(), moved.clone()]);
+        assert_eq!(w.workspace().focused_leaf(), Some(moved.as_str()));
+    });
+}
+
+/// `+ Add` with a diff pane focused splits inside the task, never a new one.
+#[gpui::test]
+fn add_beside_a_focused_diff_stays_in_the_task(cx: &mut TestAppContext) {
+    let (iso, window, cx) = open(cx);
+    cx.dispatch_action(NewTab);
+    wait_until(cx, &window, "a first pane", |w, _| {
+        w.selected_view().is_some()
+    });
+    let address = window.read_with(cx, |w, _| {
+        w.workspace().focused_address().unwrap().to_owned()
+    });
+    let dir = iso.dir.path().to_path_buf();
+    let opened =
+        cx.update(|win, cx| window.update(cx, |w, cx| w.show_diff(&address, dir.clone(), win, cx)));
+    assert_eq!(opened, Some(true));
+    let diff = sh1ft::diff::diff_leaf(&address);
+    assert_eq!(
+        window.read_with(cx, |w, _| w.workspace().focused_leaf().map(str::to_owned)),
+        Some(diff.clone())
+    );
+    cx.dispatch_action(sh1ft::window::AddPane);
+    cx.simulate_keystrokes("s h e l l enter");
+    wait_until(cx, &window, "a third pane in the task", |w, _| {
+        leaves(w).len() == 3 && leaves(w).iter().all(|l| *l == diff || w.has_view(l))
+    });
+    window.read_with(cx, |w, _| {
+        assert_eq!(w.workspace().tabs.len(), 1, "no new task");
+        assert_eq!(leaves(w)[..2], [address.clone(), diff.clone()]);
+    });
 }
 
 /// The palette finds an action by a few letters and runs it on enter.

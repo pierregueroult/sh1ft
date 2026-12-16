@@ -586,6 +586,12 @@ impl Workspace {
         self.selected_tab().map(|t| t.focused.as_str())
     }
 
+    /// The selected task's terminal, as [`Workspace::tab_pane`] picks it: the focused one, the
+    /// one a focused diff pane follows, else the task's first.
+    pub fn focused_terminal(&self) -> Option<&Pane> {
+        self.tab_pane(self.selected_tab()?)
+    }
+
     /// The pane a tab stands for in lists: its focused terminal, else the terminal of its
     /// focused diff pane, else its first terminal.
     pub fn tab_pane(&self, tab: &Tab) -> Option<&Pane> {
@@ -676,10 +682,10 @@ impl Workspace {
         }
     }
 
-    /// Splits the focused pane for the terminal `new`: placed now if it is already here alone in
-    /// its own tab (its `created` came first), else when it appears.
+    /// Splits the focused leaf (a terminal or a diff pane) for the terminal `new`: placed now if
+    /// it is already here alone in its own tab (its `created` came first), else when it appears.
     pub fn split_focused(&mut self, dir: Dir, new: &str) {
-        let Some(beside) = self.focused_address().map(str::to_owned) else {
+        let Some(beside) = self.focused_leaf().map(str::to_owned) else {
             return;
         };
         if beside == new {
@@ -894,9 +900,9 @@ impl Workspace {
     }
 
     /// Moves a pane to task `to`: out of its own task (tree or shelf), in right of the pane
-    /// `to` has focused, which takes the focus, and `to` is selected. A task left empty goes
-    /// and its number is free again. False when the pane is already in `to` or either is
-    /// unknown.
+    /// `to` has focused, which takes the focus, and `to` is selected. A terminal's diff pane in
+    /// the same task comes along, right of it. A task left empty goes and its number is free
+    /// again. False when the pane is already in `to` or either is unknown.
     pub fn move_leaf(&mut self, leaf: &str, to: u64) -> bool {
         let Some(from) = self.tab_of(leaf).map(|t| t.id) else {
             return false;
@@ -904,12 +910,20 @@ impl Workspace {
         if from == to || !self.tabs.iter().any(|t| t.id == to) {
             return false;
         }
+        let diff = Some(diff_leaf(leaf))
+            .filter(|d| self.pane(leaf).is_some() && self.tab_of(d).is_some_and(|t| t.id == from));
         self.remove_leaf(leaf);
+        if let Some(d) = &diff {
+            self.remove_leaf(d);
+        }
         let Some(tab) = self.tab_mut(to) else {
             return false;
         };
         let focused = tab.focused.clone();
         tab.layout.insert(&focused, Dir::Row, leaf, true);
+        if let Some(d) = &diff {
+            tab.layout.insert(leaf, Dir::Row, d, true);
+        }
         tab.focused = leaf.to_owned();
         tab.zoomed = false;
         self.selected = Some(to);
@@ -1798,6 +1812,42 @@ mod tests {
         let target = ws.tab_mut(two).unwrap();
         assert!(target.layout.contains(&name));
         assert_eq!(diff_target(&target.focused), Some("b"));
+    }
+
+    #[test]
+    fn moving_a_terminal_takes_its_diff_along() {
+        let mut ws = two_tasks();
+        let (one, two) = (ws.tabs[0].id, ws.tabs[1].id);
+        assert_eq!(ws.open_diff("b"), Some(true));
+        let name = diff_leaf("b");
+        assert!(ws.move_leaf("b", two));
+        assert_eq!(ws.tab_mut(one).unwrap().layout, Layout::Leaf("a".into()));
+        let target = ws.tab_mut(two).unwrap();
+        assert_eq!(target.visible(), ["c", "b", name.as_str()]);
+        assert_eq!(target.focused, "b");
+        // A task holding only the terminal and its diff goes with them.
+        let mut ws = two_tasks();
+        let (one, two) = (ws.tabs[0].id, ws.tabs[1].id);
+        assert_eq!(ws.open_diff("c"), Some(true));
+        assert!(ws.move_leaf("c", one));
+        assert_eq!(ws.tabs.len(), 1);
+        assert!(ws.tab_mut(two).is_none());
+        // Right of the focused `a`, its diff right of it.
+        assert_eq!(order(&ws), ["a", "c", diff_leaf("c").as_str(), "b"]);
+    }
+
+    #[test]
+    fn a_split_beside_a_focused_diff_stays_in_its_task() {
+        let mut ws = two_tasks();
+        assert_eq!(ws.open_diff("b"), Some(true));
+        let name = diff_leaf("b");
+        assert_eq!(ws.focused_leaf(), Some(name.as_str()));
+        assert_eq!(ws.focused_terminal().map(|p| p.address.as_str()), Some("b"));
+        ws.split_focused(Dir::Row, "n");
+        ws.apply(&CoreEvent::Created(info("n", "live")));
+        assert_eq!(ws.tabs.len(), 2, "no new task");
+        assert_eq!(ws.tabs[0].visible(), ["a", "b", name.as_str(), "n"]);
+        assert_eq!(ws.focused_leaf(), Some("n"));
     }
 
     #[test]

@@ -279,11 +279,17 @@ fn a_bad_binding_drops_alone() {
         "keymap.json",
         r#"{"bindings": [{ "context": "Workspace", "bindings": {
             "cmd-k": "zoom", "cmd-j": "fly", "cmd-l": ["goto_tab", 11],
-            "hyper-x": "zoom", "cmd-m": ["send_text", 4], "cmd-n": "goto_tab" } }]}"#,
+            "hyper-x": "zoom", "cmd-m": ["send_text", 4], "cmd-n": "goto_tab",
+            "cmd-o": ["goto_tab", 10], "cmd-p": "restore_pane", "cmd-q": ["restore_pane", 10],
+            "cmd-r": ["restore_pane", 2], "cmd-s": "minimize_pane", "cmd-t": "add_pane" } }]}"#,
     );
     let config = home.load();
-    assert_eq!(config.keybinds.len(), 1);
-    assert_eq!(config.problems.len(), 5, "{:?}", config.problems);
+    assert_eq!(config.keybinds.len(), 4, "{:?}", config.keybinds);
+    assert_eq!(config.problems.len(), 8, "{:?}", config.problems);
+    assert!(config.keybinds.contains(&(
+        Trigger::parse("cmd-r").unwrap(),
+        BindAction::Action("restore_pane".into(), Some(2))
+    )));
 }
 
 #[test]

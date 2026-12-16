@@ -13,7 +13,7 @@
 
 use serde_json_lenient::Value;
 
-use crate::{ACTIONS, BindAction, Config, Trigger};
+use crate::{ACTIONS, BindAction, Config, NUMBERED, Trigger};
 
 /// Puts the bindings of `value` in `config`; each one sh1ft cannot use is a message.
 pub(crate) fn apply(value: &Value, config: &mut Config, problems: &mut Vec<String>) {
@@ -81,7 +81,7 @@ pub(crate) fn apply(value: &Value, config: &mut Config, problems: &mut Vec<Strin
 fn action_of(value: &Value) -> Result<BindAction, String> {
     match value {
         Value::Null => Ok(BindAction::Unbind),
-        Value::String(name) if name == "goto_tab" || name == "send_text" => {
+        Value::String(name) if NUMBERED.contains(&name.as_str()) || name == "send_text" => {
             Err(format!("{name} takes an argument: [{name:?}, ...]"))
         }
         Value::String(name) if ACTIONS.contains(&name.as_str()) => {
@@ -89,15 +89,18 @@ fn action_of(value: &Value) -> Result<BindAction, String> {
         }
         Value::String(name) => Err(format!("unknown action {name:?}")),
         Value::Array(pair) => match pair.as_slice() {
-            [Value::String(name), Value::Number(n)] if name == "goto_tab" => n
+            [Value::String(name), Value::Number(n)] if NUMBERED.contains(&name.as_str()) => n
                 .as_u64()
-                .filter(|n| (1..=10).contains(n))
+                .filter(|n| (1..=9).contains(n))
                 .map(|n| BindAction::Action(name.clone(), Some(n as u32)))
-                .ok_or_else(|| format!("goto_tab takes a tab from 1 to 10, not {n}")),
+                .ok_or_else(|| format!("{name} takes a number from 1 to 9, not {n}")),
             [Value::String(name), Value::String(text)] if name == "send_text" => {
                 Ok(BindAction::Text(text.clone()))
             }
-            _ => Err("expected [\"goto_tab\", 1 to 10] or [\"send_text\", \"text\"]".into()),
+            _ => Err(
+                "expected [\"goto_tab\", 1 to 9], [\"restore_pane\", 1 to 9] or [\"send_text\", \"text\"]"
+                    .into(),
+            ),
         },
         other => Err(format!("expected an action, not {other}")),
     }

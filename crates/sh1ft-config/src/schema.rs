@@ -6,7 +6,7 @@ use serde_json::json;
 
 use crate::settings::Settings;
 use crate::theme::ThemeFile;
-use crate::{ACTIONS, KEY_NAMES};
+use crate::{ACTIONS, KEY_NAMES, NUMBERED};
 
 /// Each schema's file name and text.
 pub fn all() -> Vec<(&'static str, String)> {
@@ -26,7 +26,7 @@ fn keymap() -> serde_json::Value {
     let plain: Vec<&str> = ACTIONS
         .iter()
         .copied()
-        .filter(|a| *a != "goto_tab")
+        .filter(|a| !NUMBERED.contains(a))
         .collect();
     let block = json!({
         "type": "object",
@@ -49,11 +49,11 @@ fn keymap() -> serde_json::Value {
                     "anyOf": [
                         { "description": "An action.", "enum": plain },
                         {
-                            "description": "Go to a tab, 1 to 10.",
+                            "description": "Go to the task with that number, or bring back that shelved pane: 1 to 9.",
                             "type": "array",
                             "prefixItems": [
-                                { "const": "goto_tab" },
-                                { "type": "integer", "minimum": 1, "maximum": 10 }
+                                { "enum": NUMBERED },
+                                { "type": "integer", "minimum": 1, "maximum": 9 }
                             ],
                             "minItems": 2,
                             "maxItems": 2

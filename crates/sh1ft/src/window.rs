@@ -33,6 +33,7 @@ use crate::keymap::{Command, KeymapView, Prefix, PrefixOutcome};
 use crate::layout::{Dir, Direction, Rect};
 use crate::palette::{self, Entry, Palette as PaletteState, Shown};
 use crate::panes::{self, DividerDrag};
+use crate::recipe::{Recipe, launch_argv};
 use crate::sidebar;
 use crate::theme;
 use crate::workspace::{self, Effect, LABEL, Saved, ViewState, Workspace};
@@ -85,6 +86,8 @@ actions!(
         NextWaiting,
         KeepAwake,
         ShowDiff,
+        AddPane,
+        MinimizePane,
     ]
 );
 
@@ -92,6 +95,11 @@ actions!(
 #[derive(Clone, PartialEq, Debug, gpui::Action)]
 #[action(namespace = sh1ft, no_json)]
 pub struct GotoTab(pub usize);
+
+/// Brings back the selected task's shelf chip at that index, from 0.
+#[derive(Clone, PartialEq, Debug, gpui::Action)]
+#[action(namespace = sh1ft, no_json)]
+pub struct RestorePane(pub usize);
 
 /// Writes text to the focused pane's program, as if typed.
 #[derive(Clone, PartialEq, Debug, gpui::Action)]
@@ -275,15 +283,16 @@ fn rounded_rect(path: &mut gpui::PathBuilder, origin: Point<Pixels>, r: &Rect, r
     path.close();
 }
 
-/// Where the terminals' area starts in the window: right of the sidebar, a gap down.
-pub(crate) const CENTER_ORIGIN: (f32, f32) = (sidebar::WIDTH, theme::GAP);
+/// Where the terminals' area starts in the window: right of the sidebar, a gap and the top bar
+/// down.
+pub(crate) const CENTER_ORIGIN: (f32, f32) = (sidebar::WIDTH, theme::GAP + theme::PANE_BAR);
 
 /// The window minus the sidebar, inset by a gap on its other three sides (shadcn's
-/// `m-2 ml-0`).
+/// `m-2 ml-0`), under the top bar: where the panes lie.
 fn center_of(window: &Window) -> Size<Pixels> {
     let mut center = window.viewport_size();
     center.width -= px(sidebar::WIDTH + theme::GAP);
-    center.height -= px(2. * theme::GAP);
+    center.height -= px(2. * theme::GAP + theme::PANE_BAR);
     center
 }
 
@@ -1094,6 +1103,13 @@ impl WorkspaceWindow {
         cx.notify();
     }
 
+    /// `+ Add` and `cmd-alt-s`: the palette in its `Add` mode.
+    pub(crate) fn open_add_palette(&mut self, cx: &mut Context<Self>) {
+        let entries = palette::add_entries(&self.workspace, workspace::now_ms());
+        self.palette = Some(Shown::Commands(PaletteState::add(entries)));
+        cx.notify();
+    }
+
     pub(crate) fn close_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.palette.take().is_some() {
             self.refocus(window, cx);
@@ -1194,6 +1210,12 @@ impl WorkspaceWindow {
             Entry::OpenConfig => open_config(cx),
             Entry::Problems(_) => self.show_problems(cx),
             Entry::AddGitLabToken => self.open_token_input(cx),
+            Entry::AddDiff { terminal } => self.show_diff_of(&terminal, window, cx),
+            Entry::AddNvim => self.run_beside(vec!["nvim".into()], window, cx),
+            Entry::AddShell => self.run_shell(Some(Dir::Row), window, cx),
+            Entry::MovePane { leaf, to, .. } => self.select_with(window, cx, |ws| {
+                ws.move_leaf(&leaf, to);
+            }),
         }
     }
 
@@ -1626,18 +1648,30 @@ impl WorkspaceWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let cwd = self
-            .workspace
-            .focused_pane()
-            .and_then(|p| p.cwd.clone())
-            .unwrap_or_else(|| self.settings.home.clone());
-        self.start_shell(split, cwd, window, cx);
+        let cwd = self.focused_cwd();
+        self.start(split, Recipe { argv: vec![], cwd }, window, cx);
     }
 
-    fn start_shell(
+    /// `+ Add`'s programs: `argv` through the login shell, in the focused pane's folder, right
+    /// of it.
+    fn run_beside(&mut self, argv: Vec<String>, window: &mut Window, cx: &mut Context<Self>) {
+        let cwd = self.focused_cwd();
+        self.start(Some(Dir::Row), Recipe { argv, cwd }, window, cx);
+    }
+
+    /// The focused terminal's folder (the one a focused diff pane follows, else the task's
+    /// first terminal), else home.
+    fn focused_cwd(&self) -> PathBuf {
+        self.workspace
+            .focused_terminal()
+            .and_then(|p| p.cwd.clone())
+            .unwrap_or_else(|| self.settings.home.clone())
+    }
+
+    fn start(
         &mut self,
         split: Option<Dir>,
-        cwd: PathBuf,
+        recipe: Recipe,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1647,8 +1681,8 @@ impl WorkspaceWindow {
         }
         let (env, issued) = new_shell_env(cx);
         let request = RunRequest {
-            argv: vec![self.settings.shell.clone(), "-l".into()],
-            cwd: Some(cwd),
+            argv: launch_argv(&self.settings.shell, &recipe),
+            cwd: Some(recipe.cwd),
             env,
             labels: BTreeMap::from([(LABEL.into(), "1".into())]),
             keep: true,
@@ -1835,6 +1869,20 @@ impl WorkspaceWindow {
         });
     }
 
+    /// `cmd-shift-m`: the focused pane goes to the shelf, as its bar's minimize button does.
+    fn minimize_focused(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(leaf) = self.workspace.focused_leaf().map(str::to_owned) {
+            self.minimize_leaf(&leaf, window, cx);
+        }
+    }
+
+    /// A shelf chip, clicked or `cmd-alt-<i + 1>`: its pane comes back, focused.
+    pub(crate) fn restore_chip(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.select_with(window, cx, |ws| {
+            ws.restore(i);
+        });
+    }
+
     /// A pane bar's close button: `cmd-w` on `leaf`.
     pub(crate) fn close_from_bar(
         &mut self,
@@ -1945,6 +1993,7 @@ impl Render for WorkspaceWindow {
             .h_full()
             .flex()
             .flex_col()
+            .child(crate::topbar::top_bar(self, &c, cx))
             .child(body);
         let notice = self
             .notice(cx)
@@ -2019,6 +2068,13 @@ impl Render for WorkspaceWindow {
                 cx.listener(|w, goto: &GotoTab, window, cx| w.select_index(goto.0, window, cx)),
             )
             .on_action(cx.listener(|w, _: &Palette, _, cx| w.open_palette(cx)))
+            .on_action(cx.listener(|w, _: &AddPane, _, cx| w.open_add_palette(cx)))
+            .on_action(
+                cx.listener(|w, _: &MinimizePane, window, cx| w.minimize_focused(window, cx)),
+            )
+            .on_action(cx.listener(|w, restore: &RestorePane, window, cx| {
+                w.restore_chip(restore.0, window, cx)
+            }))
             .on_action(cx.listener(|w, _: &NextWaiting, window, cx| {
                 if let Some(address) = crate::sections::next_waiting(&w.workspace) {
                     w.select_address(&address, window, cx);

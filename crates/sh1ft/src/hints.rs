@@ -169,13 +169,16 @@ mod tests {
         assert!(list.contains(&hint("a", "Go to Next Agent Waiting")));
         assert!(list.contains(&hint("H", "Resize Pane Left")));
         assert!(list.contains(&hint("r", "Reload Config")));
+        assert!(list.contains(&hint("+", "Add Pane")));
+        assert!(list.contains(&hint("m", "Minimize Pane")));
+        assert!(list.contains(&hint("z", "Fill Pane")));
     }
 
     #[test]
     fn the_tab_keys_fold_into_one_line_per_row() {
         let list = defaults();
         let tabs: Vec<&Hint> = list.iter().filter(|h| h.label == "Go to Tab").collect();
-        assert_eq!(tabs, [&hint("1…0", "Go to Tab"), &hint("&…à", "Go to Tab")]);
+        assert_eq!(tabs, [&hint("1…9", "Go to Tab"), &hint("&…ç", "Go to Tab")]);
     }
 
     #[test]

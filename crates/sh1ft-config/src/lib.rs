@@ -12,7 +12,7 @@ mod theme;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-pub use keys::{ACTIONS, BindAction, KEY_NAMES, Trigger};
+pub use keys::{ACTIONS, BindAction, KEY_NAMES, NUMBERED, Trigger};
 pub use theme::{BUILT_IN, default_theme, parse_color};
 
 /// What "Open Config File" creates.

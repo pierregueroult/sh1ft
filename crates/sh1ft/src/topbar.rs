@@ -1,0 +1,281 @@
+//! The bar above the panes: the selected task's title chip at the left, its shelf's chips and
+//! `+ Add` at the right. Drawn every frame from the workspace alone: no disk, no git.
+
+use std::path::PathBuf;
+
+use gpui::{Context, Div, MouseButton, Stateful, div, prelude::*, px};
+
+use crate::panebar::bar_text;
+use crate::sections::{TaskRow, task_row};
+use crate::theme::{self, Chrome};
+use crate::window::WorkspaceWindow;
+use crate::workspace::{Workspace, now_ms};
+
+/// A shelf chip's words: its pane's bar title, and whether that pane waits for the owner.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Chip {
+    pub title: String,
+    /// The bar's muted line, when another chip has the same title.
+    pub place: Option<String>,
+    pub waits: bool,
+}
+
+/// The selected task's chips, in [`Workspace::shelf_chips`] order: the shelved panes, then the
+/// panes a fill hides. Chips with the same title also carry their bar's muted line.
+pub(crate) fn chips(ws: &Workspace, now_ms: u64) -> Vec<Chip> {
+    let texts: Vec<_> = ws
+        .shelf_chips()
+        .iter()
+        .map(|leaf| (leaf.clone(), bar_text(ws, leaf, now_ms)))
+        .collect();
+    texts
+        .iter()
+        .map(|(leaf, text)| {
+            let twin = texts.iter().filter(|(_, t)| t.title == text.title).count() > 1;
+            Chip {
+                title: text.title.clone(),
+                place: Some(text.sub.clone()).filter(|sub| twin && !sub.is_empty()),
+                waits: ws
+                    .pane(leaf)
+                    .and_then(|p| p.status.as_ref())
+                    .is_some_and(|s| s.state == "blocked"),
+            }
+        })
+        .collect()
+}
+
+/// The title chip's words: the task's title, then `<agent> on <place>` muted (the place alone
+/// without an agent).
+pub(crate) fn title_words(row: &TaskRow) -> (String, String) {
+    let muted = match &row.agent {
+        Some(agent) if !row.place.is_empty() => format!("{agent} on {}", row.place),
+        Some(agent) => agent.clone(),
+        None => row.place.clone(),
+    };
+    (row.title.clone(), muted)
+}
+
+/// The top bar, on the window's backdrop.
+pub(crate) fn top_bar(w: &WorkspaceWindow, c: &Chrome, cx: &mut Context<WorkspaceWindow>) -> Div {
+    let ws = w.workspace();
+    let now = now_ms();
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let title = ws
+        .selected_tab()
+        .map(|tab| title_words(&task_row(ws, tab, now, home.as_deref())));
+    let chips = chips(ws, now)
+        .into_iter()
+        .enumerate()
+        .map(|(i, chip)| shelf_chip(i, chip, c, cx));
+    div()
+        .flex_none()
+        .flex()
+        .flex_row()
+        .items_center()
+        .h(px(theme::PANE_BAR))
+        .gap(px(6.))
+        .text_size(px(theme::TEXT_BODY))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .children(title.map(|(title, muted)| title_chip(title, muted, c))),
+        )
+        // Too many chips clip rather than push `+ Add` out of the window.
+        .child(
+            div()
+                .min_w_0()
+                .overflow_hidden()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(6.))
+                .children(chips),
+        )
+        .child(add_button(c, cx))
+}
+
+fn chip(c: &Chrome) -> Div {
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(6.))
+        .h(px(theme::PANE_BAR - theme::GAP))
+        .px(px(theme::ROW_INSET))
+        .rounded(px(theme::CHIP_RADIUS))
+        .bg(c.card)
+        .whitespace_nowrap()
+}
+
+fn title_chip(title: String, muted: String, c: &Chrome) -> Div {
+    chip(c)
+        .min_w_0()
+        .overflow_hidden()
+        .child(div().flex_none().text_color(c.text).child(title))
+        .child(
+            div()
+                .min_w_0()
+                .overflow_hidden()
+                .text_ellipsis()
+                .text_size(px(theme::TEXT_XS))
+                .text_color(c.muted)
+                .child(muted),
+        )
+}
+
+fn shelf_chip(
+    i: usize,
+    chip_words: Chip,
+    c: &Chrome,
+    cx: &mut Context<WorkspaceWindow>,
+) -> Stateful<Div> {
+    let hover = c.hover;
+    chip(c)
+        .id(("shelf", i))
+        .flex_none()
+        .cursor_pointer()
+        .hover(move |d| d.bg(hover))
+        .when(chip_words.waits, |d| {
+            d.child(
+                div()
+                    .flex_none()
+                    .size(px(6.))
+                    .rounded_full()
+                    .bg(c.status(Some("blocked"))),
+            )
+        })
+        .child(div().text_color(c.text).child(chip_words.title))
+        .children(chip_words.place.map(|place| {
+            div()
+                .text_size(px(theme::TEXT_XS))
+                .text_color(c.muted)
+                .child(place)
+        }))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(cx.listener(move |w, _, window, cx| w.restore_chip(i, window, cx)))
+}
+
+fn add_button(c: &Chrome, cx: &mut Context<WorkspaceWindow>) -> Stateful<Div> {
+    let hover = c.hover;
+    chip(c)
+        .id("add-pane")
+        .flex_none()
+        .cursor_pointer()
+        .hover(move |d| d.bg(hover))
+        .text_color(c.accent)
+        .child("+ Add")
+        .on_click(cx.listener(|w, _, _, cx| w.open_add_palette(cx)))
+}
+
+#[cfg(test)]
+mod tests {
+    use sh1ft_hc::{CoreEvent, Status, TerminalInfo};
+
+    use super::*;
+    use crate::sections::RowState;
+
+    fn terminal(address: &str, state: Option<&str>) -> TerminalInfo {
+        TerminalInfo {
+            address: address.into(),
+            state: "live".into(),
+            status: state.map(|state| Status {
+                state: state.into(),
+                app: "claude-code".into(),
+                ..Status::default()
+            }),
+            ..TerminalInfo::default()
+        }
+    }
+
+    #[test]
+    fn the_shelf_shows_its_panes_and_who_waits() {
+        let mut ws = Workspace::default();
+        ws.apply(&CoreEvent::Snapshot(vec![
+            terminal("a", None),
+            terminal("b", Some("blocked")),
+            terminal("c", None),
+        ]));
+        let here = ws.tabs[0].id;
+        assert!(chips(&ws, 0).is_empty(), "an empty shelf: no chip");
+        ws.move_leaf("b", here);
+        ws.move_leaf("c", here);
+        ws.focus("b");
+        ws.minimize_focused();
+        let shelf = chips(&ws, 0);
+        assert_eq!(
+            shelf,
+            [Chip {
+                title: "Claude Code".into(),
+                place: None,
+                waits: true,
+            }]
+        );
+        // Filled: the other visible panes show as chips too, after the shelf.
+        ws.focus("a");
+        ws.toggle_zoom();
+        let all = chips(&ws, 0);
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0], shelf[0]);
+        assert!(!all[1].waits);
+    }
+
+    #[test]
+    fn twin_chips_say_where_they_are() {
+        let mut ws = Workspace::default();
+        let shell = |address: &str, cwd: &str| TerminalInfo {
+            cwd: Some(cwd.into()),
+            ..terminal(address, None)
+        };
+        ws.apply(&CoreEvent::Snapshot(vec![
+            shell("a", "/tmp/one"),
+            shell("b", "/tmp/two"),
+            shell("c", "/tmp/three"),
+        ]));
+        for pane in &mut ws.panes {
+            pane.program = Some("zsh".into());
+        }
+        ws.panes[2].program = Some("htop".into());
+        let here = ws.tabs[0].id;
+        ws.move_leaf("b", here);
+        ws.move_leaf("c", here);
+        ws.focus("c");
+        ws.toggle_zoom();
+        let shelf = chips(&ws, 0);
+        assert_eq!(shelf.len(), 2);
+        assert_eq!(
+            (shelf[0].title.as_str(), shelf[1].title.as_str()),
+            ("zsh", "zsh")
+        );
+        assert_eq!(shelf[0].place.as_deref(), Some("one"));
+        assert_eq!(shelf[1].place.as_deref(), Some("two"));
+        // A title of its own needs no place.
+        ws.focus("a");
+        ws.toggle_zoom();
+        assert!(chips(&ws, 0).iter().all(|chip| chip.place.is_none()));
+    }
+
+    #[test]
+    fn the_title_chip_says_whose_agent_works_where() {
+        let mut row = TaskRow {
+            repo: "sh1ft".into(),
+            state: String::new(),
+            state_kind: RowState::Quiet,
+            key: None,
+            title: "Fix the shelf".into(),
+            place: "feat/task-view".into(),
+            fact: None,
+            agent: Some("Claude Code".into()),
+        };
+        assert_eq!(
+            title_words(&row),
+            (
+                "Fix the shelf".into(),
+                "Claude Code on feat/task-view".into()
+            )
+        );
+        row.agent = None;
+        assert_eq!(title_words(&row).1, "feat/task-view");
+    }
+}

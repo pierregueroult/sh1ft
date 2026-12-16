@@ -1,17 +1,21 @@
 //! The command palette: every action with its key, the open tabs, the config file and its
-//! problems, filtered by a fuzzy query.
+//! problems, filtered by a fuzzy query. In its `Add` mode, what `+ Add` puts in the task.
 
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use gpui::{Context, Div, div, prelude::*, px};
 use sh1ft_config::{BindAction, Problem};
 
+use crate::diff::diff_target;
 use crate::fuzzy;
 use crate::keymap::{Command, KeymapView, command};
+use crate::panebar::bar_text;
+use crate::sections::{agent_pane, task_row};
+use crate::tab::Tab;
 use crate::theme::{self, Chrome};
-use crate::window::WorkspaceWindow;
-use crate::workspace::{Workspace, display_title};
+use crate::window::{RestorePane, WorkspaceWindow};
+use crate::workspace::{Pane, Workspace, display_title, now_ms};
 
 /// One line of the palette.
 #[derive(Debug, Clone, PartialEq)]
@@ -32,6 +36,23 @@ pub enum Entry {
     Problems(usize),
     /// Asks for a GitLab host and its token, kept in the Keychain.
     AddGitLabToken,
+    /// `+ Add`: the diff of the task's agent (else its terminal), beside it.
+    AddDiff {
+        terminal: String,
+    },
+    /// `+ Add`: nvim in the focused pane's folder, right of it.
+    AddNvim,
+    /// `+ Add`: a shell right of the focused pane.
+    AddShell,
+    /// `+ Add`: another task's pane, moved into task `to`.
+    MovePane {
+        leaf: String,
+        to: u64,
+        /// The pane's bar title.
+        title: String,
+        /// Its task's title.
+        task: String,
+    },
 }
 
 impl Entry {
@@ -46,19 +67,25 @@ impl Entry {
             Entry::OpenConfig => "Open Config File".into(),
             Entry::AddGitLabToken => "Add GitLab Token".into(),
             Entry::Problems(n) => format!("Show Config Problems ({n})"),
+            Entry::AddDiff { .. } => "Diff".into(),
+            Entry::AddNvim => "nvim".into(),
+            Entry::AddShell => "Shell".into(),
+            Entry::MovePane { title, task, .. } => format!("{title}  {task}"),
         }
     }
 }
 
 /// The actions the palette offers, by binding name, with their label.
-pub(crate) const ACTIONS: [(&str, &str); 27] = [
+pub(crate) const ACTIONS: [(&str, &str); 29] = [
     ("new_tab", "New Tab"),
     ("show_diff", "Show diff"),
     ("split_right", "Split Right"),
     ("split_down", "Split Down"),
     ("close_pane", "Close Pane"),
     ("close_tab", "Close Tab"),
-    ("zoom", "Zoom Pane"),
+    ("zoom", "Fill Pane"),
+    ("add_pane", "Add Pane"),
+    ("minimize_pane", "Minimize Pane"),
     ("focus_left", "Focus Pane Left"),
     ("focus_right", "Focus Pane Right"),
     ("focus_up", "Focus Pane Up"),
@@ -81,7 +108,8 @@ pub(crate) const ACTIONS: [(&str, &str); 27] = [
     ("keep_awake", "Keep Awake: Cycle Mode"),
 ];
 
-/// Everything the palette lists: actions, then tabs, then the config.
+/// Everything the palette lists: actions, the shelf's chips to restore, then tabs, then the
+/// config.
 pub fn entries(workspace: &Workspace, keymap: &KeymapView, problems: usize) -> Vec<Entry> {
     let actions = ACTIONS.iter().filter_map(|&(name, label)| {
         let run = command(&BindAction::Action(name.into(), None))?;
@@ -92,6 +120,21 @@ pub fn entries(workspace: &Workspace, keymap: &KeymapView, problems: usize) -> V
             run,
         })
     });
+    let now = now_ms();
+    let restores = workspace
+        .shelf_chips()
+        .into_iter()
+        .enumerate()
+        .map(|(i, leaf)| {
+            let run = Command::Action(Box::new(RestorePane(i)));
+            Entry::Action {
+                name: "restore_pane",
+                label: format!("Restore Pane: {}", bar_text(workspace, &leaf, now).title),
+                binding: keymap.binding(&run),
+                run,
+            }
+        })
+        .collect::<Vec<_>>();
     let tabs = workspace.tabs.iter().filter_map(|tab| {
         let pane = workspace.tab_pane(tab)?;
         Some(Entry::Tab {
@@ -106,16 +149,75 @@ pub fn entries(workspace: &Workspace, keymap: &KeymapView, problems: usize) -> V
     });
     let problems = (problems > 0).then_some(Entry::Problems(problems));
     actions
+        .chain(restores)
         .chain(tabs)
         .chain([Entry::OpenConfig, Entry::AddGitLabToken])
         .chain(problems)
         .collect()
 }
 
+/// What `+ Add` offers, in order: the diff of the selected task's agent (none without a
+/// terminal), nvim, a shell, then each pane of every other task. Read from the workspace alone.
+pub fn add_entries(ws: &Workspace, now_ms: u64) -> Vec<Entry> {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let tab = ws.selected_tab();
+    let diff = tab
+        .and_then(|t| visible_terminal(ws, t))
+        .filter(|p| p.cwd.is_some())
+        .map(|p| Entry::AddDiff {
+            terminal: p.address.clone(),
+        });
+    let moves = tab.map_or_else(Vec::new, |here| {
+        ws.tabs
+            .iter()
+            .filter(|other| other.id != here.id)
+            .flat_map(|other| {
+                let task = task_row(ws, other, now_ms, home.as_deref()).title;
+                // A diff pane moves with its terminal, never alone.
+                let terminals = other
+                    .leaves()
+                    .into_iter()
+                    .filter(|l| diff_target(l).is_none());
+                terminals.map(move |leaf| Entry::MovePane {
+                    leaf: leaf.to_owned(),
+                    to: here.id,
+                    title: bar_text(ws, leaf, now_ms).title,
+                    task: task.clone(),
+                })
+            })
+            .collect()
+    });
+    diff.into_iter()
+        .chain([Entry::AddNvim, Entry::AddShell])
+        .chain(moves)
+        .collect()
+}
+
+/// The terminal whose diff `+ Add` offers, among those in view: the task's agent, else the
+/// focused terminal ([`Workspace::tab_pane`]'s order), else the first one in view.
+fn visible_terminal<'a>(ws: &'a Workspace, tab: &Tab) -> Option<&'a Pane> {
+    let visible = tab.visible();
+    let shown = |p: &&Pane| visible.contains(&p.address.as_str());
+    agent_pane(ws, tab)
+        .filter(shown)
+        .or_else(|| ws.tab_pane(tab).filter(shown))
+        .or_else(|| visible.iter().find_map(|leaf| ws.pane(leaf)))
+}
+
+/// What the command list is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    /// Every command, tab and config entry.
+    Commands,
+    /// `+ Add`: a pane to put in the selected task.
+    Add,
+}
+
 pub struct Palette {
     pub query: String,
     pub selected: usize,
     pub entries: Vec<Entry>,
+    pub mode: Mode,
 }
 
 impl Palette {
@@ -124,6 +226,15 @@ impl Palette {
             query: String::new(),
             selected: 0,
             entries,
+            mode: Mode::Commands,
+        }
+    }
+
+    /// The palette in its `Add` mode, over [`add_entries`].
+    pub fn add(entries: Vec<Entry>) -> Palette {
+        Palette {
+            mode: Mode::Add,
+            ..Palette::new(entries)
         }
     }
 
@@ -294,6 +405,7 @@ fn entry_row(entry: &Entry, selected: bool, c: &Chrome) -> Div {
     let (label, detail) = match entry {
         Entry::Action { label, binding, .. } => (label.clone(), binding.clone()),
         Entry::Tab { title, folder, .. } => (title.clone(), folder.clone()),
+        Entry::MovePane { title, task, .. } => (title.clone(), Some(task.clone())),
         other => (other.text(), None),
     };
     row(c, selected)
@@ -320,9 +432,10 @@ fn commands(p: &Palette, c: &Chrome) -> Div {
     let shown = p.shown();
     let start = p.selected.saturating_sub(ROWS - 1);
     let input = if p.query.is_empty() {
-        div()
-            .text_color(c.muted)
-            .child("Run a command or go to a tab…")
+        div().text_color(c.muted).child(match p.mode {
+            Mode::Commands => "Run a command or go to a tab…",
+            Mode::Add => "Add a pane to this task…",
+        })
     } else {
         div().text_color(c.text).child(format!("{}▏", p.query))
     };
@@ -574,6 +687,147 @@ mod tests {
         assert_eq!(token_shown(&input), "••••••••••••");
         assert!(!format!("{input:?}").contains("SECRET"));
         assert!(token_prompt(&input).contains("api scope"));
+    }
+
+    fn three_tasks() -> Workspace {
+        use sh1ft_hc::{CoreEvent, TerminalInfo};
+        let terminal = |address: &str| TerminalInfo {
+            address: address.into(),
+            state: "live".into(),
+            cwd: Some("/tmp".into()),
+            ..TerminalInfo::default()
+        };
+        let mut ws = Workspace::default();
+        ws.apply(&CoreEvent::Snapshot(vec![
+            terminal("a"),
+            terminal("b"),
+            terminal("c"),
+        ]));
+        ws
+    }
+
+    #[test]
+    fn add_lists_diff_nvim_shell_then_other_panes() {
+        let mut ws = three_tasks();
+        let here = ws.tabs[1].id;
+        ws.select(here);
+        let list = add_entries(&ws, 0);
+        assert_eq!(
+            list[..3],
+            [
+                Entry::AddDiff {
+                    terminal: "b".into()
+                },
+                Entry::AddNvim,
+                Entry::AddShell,
+            ]
+        );
+        let moves: Vec<(&str, u64)> = list[3..]
+            .iter()
+            .map(|e| match e {
+                Entry::MovePane { leaf, to, .. } => (leaf.as_str(), *to),
+                other => panic!("not a move: {other:?}"),
+            })
+            .collect();
+        assert_eq!(moves, [("a", here), ("c", here)]);
+        assert_eq!(
+            list.iter().map(Entry::text).take(3).collect::<Vec<_>>(),
+            ["Diff", "nvim", "Shell"]
+        );
+        let p = Palette::add(list);
+        assert_eq!(p.mode, Mode::Add);
+        assert!(matches!(p.chosen(), Some(Entry::AddDiff { .. })));
+    }
+
+    #[test]
+    fn add_moves_terminals_never_diff_panes() {
+        let mut ws = three_tasks();
+        ws.open_diff("a").unwrap();
+        let here = ws.tabs[1].id;
+        ws.select(here);
+        let moved: Vec<String> = add_entries(&ws, 0)
+            .into_iter()
+            .filter_map(|e| match e {
+                Entry::MovePane { leaf, .. } => Some(leaf),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(moved, ["a", "c"]);
+    }
+
+    #[test]
+    fn the_diff_entry_follows_a_visible_terminal() {
+        use sh1ft_hc::{CoreEvent, Status, TerminalInfo};
+        let mut ws = three_tasks();
+        ws.apply(&CoreEvent::Snapshot(vec![
+            TerminalInfo {
+                address: "a".into(),
+                state: "live".into(),
+                cwd: Some("/tmp".into()),
+                ..TerminalInfo::default()
+            },
+            TerminalInfo {
+                address: "b".into(),
+                state: "live".into(),
+                cwd: Some("/tmp".into()),
+                status: Some(Status {
+                    state: "working".into(),
+                    app: "claude-code".into(),
+                    ..Status::default()
+                }),
+                ..TerminalInfo::default()
+            },
+        ]));
+        let here = ws.tabs[0].id;
+        ws.move_leaf("b", here);
+        assert_eq!(
+            add_entries(&ws, 0)[0],
+            Entry::AddDiff {
+                terminal: "b".into()
+            },
+            "the agent first"
+        );
+        ws.minimize_focused();
+        assert_eq!(
+            add_entries(&ws, 0)[0],
+            Entry::AddDiff {
+                terminal: "a".into()
+            },
+            "a shelved agent gives way to a terminal in view"
+        );
+    }
+
+    #[test]
+    fn add_offers_no_diff_without_a_terminal() {
+        let list = add_entries(&Workspace::default(), 0);
+        assert_eq!(list, [Entry::AddNvim, Entry::AddShell]);
+    }
+
+    #[test]
+    fn the_palette_restores_each_shelved_pane_and_says_fill() {
+        let mut ws = three_tasks();
+        let here = ws.tabs[0].id;
+        ws.move_leaf("b", here);
+        ws.minimize_focused();
+        let keymap = KeymapView::from_config(&Config::default());
+        let list = entries(&ws, &keymap, 0);
+        let restore = list.iter().find_map(|e| match e {
+            Entry::Action {
+                name: "restore_pane",
+                label,
+                binding,
+                run,
+            } => Some((label.clone(), binding.clone(), run.clone())),
+            _ => None,
+        });
+        let (label, binding, run) = restore.expect("a restore entry");
+        assert!(label.starts_with("Restore Pane: "), "{label}");
+        assert_eq!(binding.as_deref(), Some("⌥⌘1"));
+        assert!(matches!(run, Command::Action(a) if a.partial_eq(&crate::window::RestorePane(0))));
+        let labels: Vec<String> = list.iter().map(Entry::text).collect();
+        for wanted in ["Fill Pane", "Add Pane", "Minimize Pane"] {
+            assert!(labels.iter().any(|l| l == wanted), "{wanted}");
+        }
     }
 
     #[test]

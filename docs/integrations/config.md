@@ -98,9 +98,21 @@ applies nothing; the other files still apply.
 `new_tab`, `close_pane`, `close_tab`, `split_right`, `split_down`, `focus_left|down|up|right`,
 `resize_left|down|up|right`, `zoom`, `next_tab`, `prev_tab`, `copy_mode`, `search`, `palette`,
 `copy`, `paste`, `reload_config`, `open_config`, `open_keymap`, `settings`, `quit`,
-`next_waiting`, `keep_awake`, `show_diff`;
-`["goto_tab", N]` (1 to 10)
-and `["send_text", "..."]` (JSON escapes).
+`next_waiting`, `keep_awake`, `show_diff`, `add_pane`, `minimize_pane`;
+`["goto_tab", N]` (the task numbered N, 1 to 9), `["restore_pane", N]` (the Nth chip of the
+shelf, 1 to 9) and `["send_text", "..."]` (JSON escapes).
+
+- `add_pane` opens the palette in its Add mode (the top bar's `+ Add` does the same): the diff
+  of the task's agent in view (else of a terminal in view; absent without one), `nvim` and a
+  `Shell` right of the focused pane (a diff pane too) in its terminal's folder, then every
+  terminal of the other tasks (its title, then its task's): picking one moves it into this
+  task with its diff pane, and a task left with no pane goes.
+- `minimize_pane` takes the focused pane to the task's shelf, in the top bar; its terminal keeps
+  running. The last pane in view stays.
+- `restore_pane` brings a shelf chip's pane back where it was, focused. While a pane fills the
+  task (`zoom`, `Fill Pane` in the palette), the other panes show as chips after the shelf's:
+  restoring one ends the fill and focuses it. The palette lists each chip as `Restore Pane:
+  <title>`.
 
 Pins and the sidebar's Terminals/Agents switch are gone. `ui.json`, where the window keeps its
 tabs, is at version 3; a version 2 file still loads: a pin whose terminal was running is an
@@ -132,13 +144,16 @@ the default theme's for that appearance; a theme not found is the default with a
 | `cmd-d` / `cmd-shift-d` | split right / split down |
 | `cmd-alt-<arrow>` | focus |
 | `cmd-ctrl-<arrow>` | resize |
-| `cmd-shift-enter` | zoom |
+| `cmd-shift-enter` | fill: the focused pane takes the task, again to undo (`Fill Pane`) |
 | `cmd-shift-]`, `cmd-shift-[`, `ctrl-tab`, `ctrl-shift-tab` | next / previous tab |
 | `cmd-1` .. `cmd-9` | go to tab |
 | `cmd-f` / `cmd-shift-c` / `cmd-shift-p` | search / copy mode / palette |
 | `cmd-c` / `cmd-v` | copy / paste |
 | `cmd-,` / `cmd-shift-,` / `cmd-q` | settings / reload config / quit |
 | `cmd-shift-a` | go to the next agent waiting for you |
+| `cmd-alt-s` | `+ Add`: a pane for this task |
+| `cmd-shift-m` | minimize the focused pane to the shelf |
+| `cmd-alt-1` .. `cmd-alt-9` | bring back the shelf's 1st .. 9th chip |
 
 `keep_awake` has no default key: the sidebar's cup and the palette cycle it. `show_diff` has
 none either: the palette ("Show diff"), `sh1ft diff` in a pane and the "diff" control on a
@@ -147,7 +162,11 @@ finished agent's row open the diff pane beside the terminal.
 These default keys sit where Ghostty's do on a US keyboard, and move with the key on another
 layout: on a French Mac `cmd-1` is `⌘&`, `cmd-shift-]` is `⌘⇧$` and `cmd-shift-,` is `⌘⇧;`
 (GPUI's key equivalents, `keymap::key_bindings`). A binding from `keymap.json` stays the
-character it names. The bindings are installed again when the keyboard layout changes.
+character it names. `cmd-alt-<n>` moves the same way: with cmd down, GPUI on macOS names
+the key by what cmd alone types on the layout, alt left out (`parse_keystroke` in GPUI's
+`platform/mac/events.rs`), so on a French Mac `cmd-alt-1` is `⌥⌘&`, never the character alt
+types there; it needs no `cmd-ctrl-<n>` fallback. `cmd-alt-s` is the same key on both
+layouts. The bindings are installed again when the keyboard layout changes.
 
 ## Prefix mode
 
@@ -158,11 +177,15 @@ The cmd keys above stay bound. After the prefix:
 | `c` | new tab | `x` | close pane |
 | `-` | split right | `_` | split down |
 | `h` `j` `k` `l` | focus | `H` `J` `K` `L` | resize (repeatable) |
-| `z` | zoom | `n` / `p` | next / previous tab |
+| `z` | fill (zoom) | `n` / `p` | next / previous tab |
 | `[` | copy mode | `/` | search |
 | `:` | palette | `r` | reload config |
-| `a` | next agent waiting | | |
-| `1` .. `0` | go to tab 1 .. 10 | `&` `é` `"` `'` `(` `§` `è` `!` `ç` `à` | the same on AZERTY |
+| `a` | next agent waiting | `+` | `+ Add` |
+| `m` | minimize the pane | | |
+| `1` .. `9` | go to task 1 .. 9 | `&` `é` `"` `'` `(` `§` `è` `!` `ç` | the same on AZERTY |
+
+The shelf's chips have no key after the prefix: click them, use `cmd-alt-<n>`, or pick
+`Restore Pane: <title>` in the palette.
 
 The prefix twice sends it to the program; `escape` cancels. The pane shows a chip with the prefix
 while it waits.

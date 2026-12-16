@@ -32,7 +32,13 @@ pub const ACTIONS: &[&str] = &[
     "next_waiting",
     "keep_awake",
     "show_diff",
+    "add_pane",
+    "minimize_pane",
+    "restore_pane",
 ];
+
+/// The actions that take a number from 1 to 9: `["goto_tab", 3]`, `["restore_pane", 1]`.
+pub const NUMBERED: &[&str] = &["goto_tab", "restore_pane"];
 
 /// GPUI's names for the keys that are not one character.
 pub const KEY_NAMES: &[&str] = &[
@@ -148,7 +154,7 @@ impl Trigger {
 /// What a binding does.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BindAction {
-    /// One of [`ACTIONS`], with its argument (`["goto_tab", 3]`).
+    /// One of [`ACTIONS`], with its argument for one of [`NUMBERED`] (`["goto_tab", 3]`).
     Action(String, Option<u32>),
     /// Text sent to the program (`["send_text", "ls\n"]`).
     Text(String),

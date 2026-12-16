@@ -10,10 +10,10 @@ use sh1ft_term::{Copy, Paste};
 
 use crate::diff;
 use crate::window::{
-    ClosePane, CloseTab, CopyMode, FocusDown, FocusLeft, FocusRight, FocusUp, GotoTab, KeepAwake,
-    NewTab, NextTab, NextWaiting, OpenConfig, OpenKeymap, OpenSettings, Palette, PrevTab, Quit,
-    ReloadConfig, ResizeDown, ResizeLeft, ResizeRight, ResizeUp, Search, SendText, ShowDiff,
-    SplitDown, SplitRight, Zoom,
+    AddPane, ClosePane, CloseTab, CopyMode, FocusDown, FocusLeft, FocusRight, FocusUp, GotoTab,
+    KeepAwake, MinimizePane, NewTab, NextTab, NextWaiting, OpenConfig, OpenKeymap, OpenSettings,
+    Palette, PrevTab, Quit, ReloadConfig, ResizeDown, ResizeLeft, ResizeRight, ResizeUp,
+    RestorePane, Search, SendText, ShowDiff, SplitDown, SplitRight, Zoom,
 };
 
 /// What a key does.
@@ -79,7 +79,7 @@ fn action(name: &str, arg: Option<u32>) -> Option<Box<dyn Action>> {
         "zoom" => Box::new(Zoom),
         "next_tab" => Box::new(NextTab),
         "prev_tab" => Box::new(PrevTab),
-        "goto_tab" => Box::new(GotoTab(arg?.checked_sub(1)? as usize)),
+        "goto_tab" => Box::new(GotoTab(nth(arg?)?)),
         "copy_mode" => Box::new(CopyMode),
         "search" => Box::new(Search),
         "palette" => Box::new(Palette),
@@ -93,8 +93,16 @@ fn action(name: &str, arg: Option<u32>) -> Option<Box<dyn Action>> {
         "next_waiting" => Box::new(NextWaiting),
         "keep_awake" => Box::new(KeepAwake),
         "show_diff" => Box::new(ShowDiff),
+        "add_pane" => Box::new(AddPane),
+        "minimize_pane" => Box::new(MinimizePane),
+        "restore_pane" => Box::new(RestorePane(nth(arg?)?)),
         _ => return None,
     })
+}
+
+/// A numbered action's argument, 1 to 9, from 0.
+fn nth(arg: u32) -> Option<usize> {
+    (1..=9).contains(&arg).then(|| arg as usize - 1)
 }
 
 /// The command a binding runs; None for `null`, which only removes a default.
@@ -110,13 +118,13 @@ fn named(name: &str) -> Command {
     command(&BindAction::Action(name.into(), None)).expect("a known action")
 }
 
-fn goto(n: u32) -> Command {
-    command(&BindAction::Action("goto_tab".into(), Some(n))).expect("tabs 1 to 10")
+fn numbered(name: &str, n: u32) -> Command {
+    command(&BindAction::Action(name.into(), Some(n))).expect("a number from 1 to 9")
 }
 
 /// The default mode's bindings, as GPUI keystrokes (Ghostty's macOS defaults).
 pub fn default_bindings() -> Vec<(&'static str, Command)> {
-    const NAMED: [(&str, &str); 27] = [
+    const NAMED: [(&str, &str); 29] = [
         ("cmd-t", "new_tab"),
         ("cmd-w", "close_pane"),
         ("cmd-shift-w", "close_tab"),
@@ -145,20 +153,44 @@ pub fn default_bindings() -> Vec<(&'static str, Command)> {
         ("cmd-<", "reload_config"),
         ("cmd-q", "quit"),
         ("cmd-shift-a", "next_waiting"),
+        ("cmd-alt-s", "add_pane"),
+        ("cmd-shift-m", "minimize_pane"),
     ];
     const TABS: [&str; 9] = [
         "cmd-1", "cmd-2", "cmd-3", "cmd-4", "cmd-5", "cmd-6", "cmd-7", "cmd-8", "cmd-9",
     ];
+    // The shelf's chips, by the same digit keys: they move with the layout as `cmd-1` does.
+    const SHELF: [&str; 9] = [
+        "cmd-alt-1",
+        "cmd-alt-2",
+        "cmd-alt-3",
+        "cmd-alt-4",
+        "cmd-alt-5",
+        "cmd-alt-6",
+        "cmd-alt-7",
+        "cmd-alt-8",
+        "cmd-alt-9",
+    ];
     NAMED
         .iter()
         .map(|(key, name)| (*key, named(name)))
-        .chain(TABS.iter().zip(1..).map(|(key, n)| (*key, goto(n))))
+        .chain(
+            TABS.iter()
+                .zip(1..)
+                .map(|(key, n)| (*key, numbered("goto_tab", n))),
+        )
+        .chain(
+            SHELF
+                .iter()
+                .zip(1..)
+                .map(|(key, n)| (*key, numbered("restore_pane", n))),
+        )
         .collect()
 }
 
 /// The prefix mode's keys after the prefix: (key, command, repeatable).
 pub fn prefix_defaults() -> Vec<(&'static str, Command, bool)> {
-    const NAMED: [(&str, &str); 19] = [
+    const NAMED: [(&str, &str); 21] = [
         ("c", "new_tab"),
         ("x", "close_pane"),
         ("-", "split_right"),
@@ -178,10 +210,14 @@ pub fn prefix_defaults() -> Vec<(&'static str, Command, bool)> {
         ("/", "search"),
         (":", "palette"),
         ("a", "next_waiting"),
+        ("+", "add_pane"),
+        ("m", "minimize_pane"),
     ];
-    const DIGITS: [&str; 10] = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "0"];
+    // Tasks are numbered 1 to 9: no `0`. The shelf's chips have no key here: click them, or
+    // pick them in the palette.
+    const DIGITS: [&str; 9] = ["1", "2", "3", "4", "5", "6", "7", "8", "9"];
     // The same row on a French AZERTY keyboard, unshifted.
-    const AZERTY: [&str; 10] = ["&", "é", "\"", "'", "(", "§", "è", "!", "ç", "à"];
+    const AZERTY: [&str; 9] = ["&", "é", "\"", "'", "(", "§", "è", "!", "ç"];
     NAMED
         .iter()
         .map(|(key, name)| (*key, named(name), repeatable(name)))
@@ -190,13 +226,13 @@ pub fn prefix_defaults() -> Vec<(&'static str, Command, bool)> {
             DIGITS
                 .iter()
                 .zip(1..)
-                .map(|(key, n)| (*key, goto(n), false)),
+                .map(|(key, n)| (*key, numbered("goto_tab", n), false)),
         )
         .chain(
             AZERTY
                 .iter()
                 .zip(1..)
-                .map(|(key, n)| (*key, goto(n), false)),
+                .map(|(key, n)| (*key, numbered("goto_tab", n), false)),
         )
         .collect()
 }
@@ -586,7 +622,8 @@ mod tests {
 
     use super::*;
     use crate::window::{
-        GotoTab, NewTab, NextTab, PrevTab, ReloadConfig, ResizeLeft, SplitRight, Zoom,
+        AddPane, GotoTab, MinimizePane, NewTab, NextTab, PrevTab, ReloadConfig, ResizeLeft,
+        RestorePane, SplitRight, Zoom,
     };
 
     fn key(text: &str) -> Keystroke {
@@ -714,11 +751,52 @@ mod tests {
         p.on_key(&key("ctrl-a"), now);
         assert!(runs(p.on_key(&typed("é", "é"), now), &GotoTab(1)));
         p.on_key(&key("ctrl-a"), now);
-        assert!(runs(p.on_key(&typed("à", "à"), now), &GotoTab(9)));
-        p.on_key(&key("ctrl-a"), now);
-        assert!(runs(p.on_key(&typed("0", "0"), now), &GotoTab(9)));
+        assert!(runs(p.on_key(&typed("ç", "ç"), now), &GotoTab(8)));
         p.on_key(&key("ctrl-a"), now);
         assert!(runs(p.on_key(&typed("1", "1"), now), &GotoTab(0)));
+    }
+
+    /// Tasks are numbered 1 to 9: no key and no binding goes to a tenth.
+    #[test]
+    fn goto_tab_stops_at_nine() {
+        assert!(action("goto_tab", Some(9)).is_some());
+        assert!(action("goto_tab", Some(10)).is_none());
+        let keys: Vec<&str> = prefix_defaults().into_iter().map(|(k, _, _)| k).collect();
+        assert!(!keys.contains(&"0") && !keys.contains(&"à"), "{keys:?}");
+        let mut p = prefix();
+        let now = Instant::now();
+        p.on_key(&key("ctrl-a"), now);
+        assert_eq!(p.on_key(&typed("0", "0"), now), PrefixOutcome::Consumed);
+    }
+
+    #[test]
+    fn default_keys_minimize_add_and_restore() {
+        let us = key_bindings(&Config::default(), &|_| None);
+        assert!(fires(&us, "cmd-shift-m", &MinimizePane));
+        assert!(fires(&us, "cmd-alt-s", &AddPane));
+        assert!(fires(&us, "cmd-alt-1", &RestorePane(0)));
+        assert!(fires(&us, "cmd-alt-3", &RestorePane(2)));
+        assert!(fires(&us, "cmd-alt-9", &RestorePane(8)));
+        let keys: HashMap<&str, Command> = prefix_defaults()
+            .into_iter()
+            .map(|(key, command, _)| (key, command))
+            .collect();
+        assert_eq!(keys["+"], named("add_pane"));
+        assert_eq!(keys["m"], named("minimize_pane"));
+    }
+
+    /// With cmd down, GPUI on macOS names the key by what cmd alone types on the layout, alt left
+    /// out (`parse_keystroke` in its `platform/mac/events.rs`): cmd-alt with the `1` key is
+    /// `cmd-alt-&` on a French Mac, as cmd with it is `cmd-&`. The binding moves there too.
+    #[test]
+    fn azerty_restore_keys_follow_the_layout() {
+        let fr = key_bindings(&Config::default(), &french);
+        assert!(fires(&fr, "cmd-alt-&", &RestorePane(0)));
+        assert!(fires(&fr, "cmd-alt-é", &RestorePane(1)));
+        assert!(fires(&fr, "cmd-&", &GotoTab(0)));
+        assert!(fires(&fr, "cmd-alt-s", &AddPane));
+        assert!(fires(&fr, "cmd-shift-m", &MinimizePane));
+        assert!(!fires(&fr, "cmd-alt-1", &RestorePane(0)), "the key moved");
     }
 
     #[test]
@@ -811,6 +889,17 @@ mod tests {
             "cmd-<",
             "cmd-q",
             "cmd-shift-a",
+            "cmd-alt-s",
+            "cmd-shift-m",
+            "cmd-alt-1",
+            "cmd-alt-2",
+            "cmd-alt-3",
+            "cmd-alt-4",
+            "cmd-alt-5",
+            "cmd-alt-6",
+            "cmd-alt-7",
+            "cmd-alt-8",
+            "cmd-alt-9",
         ];
         let bound: Vec<Keystroke> = default_bindings().iter().map(|(k, _)| key(k)).collect();
         for shortcut in spec {
@@ -823,7 +912,7 @@ mod tests {
     #[test]
     fn the_config_and_the_app_know_the_same_actions() {
         for name in sh1ft_config::ACTIONS {
-            let arg = (*name == "goto_tab").then_some(1);
+            let arg = matches!(*name, "goto_tab" | "restore_pane").then_some(1);
             assert!(action(name, arg).is_some(), "{name} does nothing here");
         }
         for name in ["next_waiting", "keep_awake"] {
