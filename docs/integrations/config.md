@@ -180,7 +180,7 @@ a key goes to the prefix, not to the diff pane.
 | `g` | read the diff again | `escape` | close the diff pane |
 
 `r` pastes the comments into the terminal with `terminal.send`, never forced: an agent that is
-`blocked` refuses them, the refusal shows in the pane's header and the comments stay. To an
+`blocked` refuses them, the refusal shows under the pane's bar and the comments stay. To an
 agent that is `working` the pane asks first. A terminal gone leaves the pane open with
 "terminal closed"; `r` and `m` then do nothing. The diff is read again when the agent's status
 moves to `done`. Diff panes are never saved in `ui.json`. A file whose patch is over 4 MiB
@@ -188,16 +188,17 @@ moves to `done`. Diff panes are never saved in `ui.json`. A file whose patch is 
 show"; when the whole patch is over 4 MiB, the files are read one by one within one shared
 4 MiB, and those past it show as "too large to show" too.
 
-The header counts the comments waiting to be sent. A comment whose line a refresh no longer
-shows is still sent and listed under "Earlier comments" at the end. Closing a diff pane that
-holds unsent comments (`escape`, close pane, or the sidebar's close button) asks "Discard N
-unsent comments?" first. Close tab asks the same once, before anything of the tab closes, N
-being the unsent comments of all its diff panes: escape keeps the whole tab (its terminals keep
-running), enter kills its terminals and closes its diff panes. One question at a time: a close
-asked while another question waits does nothing, everything stays open, ask it again once the
-first is answered (the dialog takes the keys and the clicks, so this matters only to closes
-that do not come from them). Without unsent comments every close is immediate. Quitting folds
-the count into its own question.
+The pane's bar reads `against <base branch>` (or "uncommitted changes" without one) and counts
+the comments waiting to be sent. A comment whose line a refresh no longer shows is still sent
+and listed under "Earlier comments" at the end. Closing a diff pane that holds unsent comments
+(`escape`, close pane, or the sidebar's close button) asks "Discard N unsent comments?" first.
+Close tab asks the same once, before anything of the tab closes, N being the unsent comments of
+all its diff panes: escape keeps the whole tab (its terminals keep running), enter kills its
+terminals and closes its diff panes. One question at a time: a close asked while another
+question waits does nothing, everything stays open, ask it again once the first is answered (the
+dialog takes the keys and the clicks, so this matters only to closes that do not come from
+them). Without unsent comments every close is immediate. Quitting folds the count into its own
+question.
 
 ## Copy mode
 

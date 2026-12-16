@@ -165,7 +165,7 @@ pub(crate) struct TaskRow {
 
 pub(crate) fn task_row(ws: &Workspace, tab: &Tab, now_ms: u64, home: Option<&Path>) -> TaskRow {
     let agent = agent_pane(ws, tab);
-    let pane = agent.or_else(|| ws.pane(&tab.focused));
+    let pane = agent.or_else(|| focused_terminal(ws, tab));
     let project = pane.and_then(|p| p.project.as_ref());
     let (state, state_kind) =
         agent.map_or((String::new(), RowState::Quiet), |p| row_state(p, now_ms));
@@ -200,6 +200,14 @@ pub(crate) fn task_row(ws: &Workspace, tab: &Tab, now_ms: u64, home: Option<&Pat
             .map(|s| agent_name(&s.app))
             .filter(|name| !name.is_empty()),
     }
+}
+
+/// The terminal a task's row speaks for without an agent: the focused one; for a focused diff
+/// pane, the terminal it follows; else the task's first terminal.
+fn focused_terminal<'a>(ws: &'a Workspace, tab: &Tab) -> Option<&'a Pane> {
+    ws.pane(&tab.focused)
+        .or_else(|| crate::diff::diff_target(&tab.focused).and_then(|t| ws.pane(t)))
+        .or_else(|| tab.leaves().into_iter().find_map(|leaf| ws.pane(leaf)))
 }
 
 /// A repository's name: its folder's, even at home; [`folder_label`] for a folder without one.
@@ -811,6 +819,32 @@ mod tests {
             ws.tabs[0].number = number;
             assert_eq!(task_row(&ws, &ws.tabs[0], 0, None).key, None, "{number}");
         }
+    }
+
+    #[test]
+    fn a_task_focused_on_its_diff_speaks_for_its_terminal() {
+        let mut ws = Workspace::default();
+        ws.apply(&CoreEvent::Snapshot(vec![terminal("a", None, None)]));
+        let checkout = PathBuf::from("/x/proj");
+        with_project(
+            &mut ws,
+            "a",
+            Project {
+                checkout: checkout.clone(),
+                repo: checkout.join(".git"),
+                branch: Some("feat".into()),
+            },
+        );
+        assert_eq!(ws.open_diff("a"), Some(true));
+        assert_eq!(
+            ws.tabs[0].focused,
+            crate::diff::diff_leaf("a"),
+            "the diff has the focus"
+        );
+        let row = task_row(&ws, &ws.tabs[0], 0, None);
+        assert_eq!(row.repo, "proj");
+        assert_eq!(row.title, "a");
+        assert_eq!(row.place, "feat");
     }
 
     #[test]

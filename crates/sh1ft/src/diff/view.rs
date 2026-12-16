@@ -1,4 +1,4 @@
-//! The diff pane's view: the header, the file list, then the selected file's hunks with the
+//! The diff pane's view: the file list, then the selected file's hunks with the
 //! comments under their lines. Git runs on the background executor, never on the UI thread.
 
 use std::collections::{HashMap, HashSet};
@@ -19,10 +19,10 @@ use crate::theme::{self, Chrome};
 const HINTS: &str =
     "j/k file · n/p hunk · ↑/↓ line · c comment · r send to agent · m open MR · g refresh";
 
-/// What the header says while the merge request is being opened.
+/// The notice while the merge request is being opened.
 pub const OPENING_MR: &str = "Opening the merge request…";
 
-/// What the header says once the terminal is gone.
+/// What the bar says once the terminal is gone.
 pub const TERMINAL_CLOSED: &str = "terminal closed";
 
 /// Files shown at once in the list before it scrolls.
@@ -43,7 +43,7 @@ enum Row {
 /// The group heading of the comments whose line or file is gone.
 const EARLIER: &str = "Earlier comments";
 
-/// The header's notice lines: a send's notice (a refusal) first, so a stale read error never
+/// The notice lines under the bar: a send's notice (a refusal) first, so a stale read error never
 /// hides it; "reading" only when nothing else is to say.
 fn notice_lines(error: Option<&str>, notice: Option<&str>, loading: bool) -> Vec<String> {
     let mut lines: Vec<String> = notice.into_iter().chain(error).map(str::to_owned).collect();
@@ -53,7 +53,21 @@ fn notice_lines(error: Option<&str>, notice: Option<&str>, loading: bool) -> Vec
     lines
 }
 
-/// How many comments wait to be sent, for the header.
+/// The diff bar's muted line: what the diff is against, whether the terminal still runs, the
+/// comments waiting. The line counts follow it in their own colors ([`DiffView::bar_counts`]).
+fn bar_line(base_branch: Option<&str>, live: bool, comments: usize) -> String {
+    let mut parts = vec![base_branch.map_or_else(
+        || "uncommitted changes".to_owned(),
+        |name| format!("against {}", review::sanitize(name)),
+    )];
+    if !live {
+        parts.push(TERMINAL_CLOSED.to_owned());
+    }
+    parts.extend(comment_count(comments));
+    parts.join(" · ")
+}
+
+/// How many comments wait to be sent, for the bar.
 fn comment_count(n: usize) -> Option<String> {
     match n {
         0 => None,
@@ -71,7 +85,7 @@ pub struct DiffView {
     loading: bool,
     /// Why the diff could not be read.
     error: Option<String>,
-    /// The header's notice: a refused send, a send under way.
+    /// The notice under the bar: a refused send, a send under way.
     notice: Option<String>,
     status: Option<Status>,
     /// The terminal still runs: send and open MR act.
@@ -106,6 +120,7 @@ impl DiffView {
                 terminal,
                 Diff {
                     base: None,
+                    base_branch: None,
                     files: Vec::new(),
                     on_demand: false,
                 },
@@ -141,7 +156,7 @@ impl DiffView {
         self.notice.as_deref()
     }
 
-    /// The header's notice lines, in their order on screen.
+    /// The notice lines, in their order on screen.
     pub fn notices(&self) -> Vec<String> {
         notice_lines(self.error.as_deref(), self.notice.as_deref(), self.loading)
     }
@@ -285,7 +300,7 @@ impl DiffView {
         Some((format_comments(&self.state.comments), n))
     }
 
-    /// The send's end: the comments sent go, or all stay with the refusal in the header.
+    /// The send's end: the comments sent go, or all stay with the refusal in a notice.
     pub fn send_done(&mut self, result: Result<(), String>, cx: &mut Context<Self>) {
         let Some(n) = self.sending.take() else {
             return;
@@ -301,7 +316,7 @@ impl DiffView {
         cx.notify();
     }
 
-    /// `m`: the folder to open the merge request from, the header saying so; `None` while one
+    /// `m`: the folder to open the merge request from, a notice saying so; `None` while one
     /// is being opened or once the terminal is gone.
     pub fn begin_mr(&mut self, cx: &mut Context<Self>) -> Option<PathBuf> {
         if !self.live || self.opening_mr {
@@ -313,7 +328,7 @@ impl DiffView {
         Some(self.cwd.clone())
     }
 
-    /// The merge request's end: `notice` in the header (a refusal), or none.
+    /// The merge request's end: `notice` as a notice (a refusal), or none.
     pub fn mr_done(&mut self, notice: Option<String>, cx: &mut Context<Self>) {
         self.opening_mr = false;
         self.notice = notice;
@@ -325,7 +340,7 @@ impl DiffView {
         self.opening_mr
     }
 
-    /// Shows `notice` in the header.
+    /// Shows `notice` under the bar.
     pub fn set_notice(&mut self, notice: Option<String>, cx: &mut Context<Self>) {
         self.notice = notice;
         cx.notify();
@@ -396,53 +411,34 @@ impl DiffView {
         rows
     }
 
-    fn header(&self, c: &Chrome) -> impl IntoElement {
-        let branch = self
-            .task
-            .as_ref()
-            .map_or_else(|| "diff".to_owned(), |t| review::sanitize(&t.branch));
-        let mut parts = vec![branch];
-        if let Some(status) = self.status.as_ref() {
-            if !status.app.is_empty() {
-                parts.push(review::sanitize(&status.app));
-            }
-            parts.push(status.state.clone());
-        }
-        if !self.live {
-            parts.push(TERMINAL_CLOSED.to_owned());
-        }
-        parts.extend(comment_count(self.state.comments.len()));
-        let (added, removed) = self
-            .state
-            .diff
-            .files
-            .iter()
-            .fold((0u32, 0u32), |(a, r), f| {
+    /// What the pane's bar says under `Diff`: `against <branch>` (or `uncommitted changes`),
+    /// whether the terminal still runs, the comments waiting.
+    pub fn bar_sub(&self) -> String {
+        bar_line(
+            self.state.diff.base_branch.as_deref(),
+            self.live,
+            self.state.comments.len(),
+        )
+    }
+
+    /// Lines added and removed over every file; `None` while the diff has no file.
+    pub fn bar_counts(&self) -> Option<(u32, u32)> {
+        let files = &self.state.diff.files;
+        (!files.is_empty()).then(|| {
+            files.iter().fold((0u32, 0u32), |(a, r), f| {
                 (a.saturating_add(f.added), r.saturating_add(f.removed))
-            });
-        div()
-            .flex_none()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(8.))
-            .px(px(12.))
-            .py(px(8.))
-            .border_b_1()
-            .border_color(c.hairline)
-            .text_size(px(theme::TEXT_BODY))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .text_ellipsis()
-                    .text_color(c.text)
-                    .child(parts.join(" · ")),
-            )
-            .child(div().text_color(c.added()).child(format!("+{added}")))
-            .child(div().text_color(c.removed()).child(format!("-{removed}")))
+            })
+        })
+    }
+
+    /// The bar's file arrows: the next file, or the previous one.
+    pub fn step_file(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let moved = if forward {
+            self.state.next_file()
+        } else {
+            self.state.prev_file()
+        };
+        self.moved(moved, cx);
     }
 
     fn file_list(&self, c: &Chrome, line_h: f32, cx: &mut Context<Self>) -> impl IntoElement {
@@ -660,7 +656,6 @@ impl Render for DiffView {
             .bg(c.glass)
             .text_color(c.text)
             .text_size(px(theme::TEXT_BODY))
-            .child(self.header(&c))
             .children(notices.into_iter().map(|text| {
                 div()
                     .flex_none()
@@ -731,6 +726,17 @@ mod tests {
             vec!["git failed"]
         );
         assert!(notice_lines(None, None, false).is_empty());
+    }
+
+    #[test]
+    fn the_bar_says_what_the_diff_is_against() {
+        assert_eq!(bar_line(Some("main"), true, 2), "against main · 2 comments");
+        assert_eq!(bar_line(None, true, 0), "uncommitted changes");
+        assert_eq!(
+            bar_line(Some("trunk"), false, 1),
+            format!("against trunk · {TERMINAL_CLOSED} · 1 comment")
+        );
+        assert_eq!(bar_line(Some("a\x1b[2Jb"), true, 0), "against a[2Jb");
     }
 
     #[test]

@@ -15,17 +15,21 @@ macro_rules! icons {
     };
 }
 
-const ICONS: [(&str, &str); 11] = icons![
+const ICONS: [(&str, &str); 15] = icons![
     "bot",
     "chevron-down",
     "chevron-right",
     "claude",
     "coffee",
+    "copy",
     "folder",
     "folder-open",
     "git-branch",
+    "grip-vertical",
+    "minus",
     "openai",
     "plus",
+    "square",
     "x",
 ];
 

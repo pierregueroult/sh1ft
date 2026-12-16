@@ -23,6 +23,8 @@ pub const ROW_INSET: f32 = 10.;
 pub const GAP: f32 = 8.;
 /// Corner radius of a terminal card (shadcn's `rounded-xl` on the inset content).
 pub const PANE_RADIUS: f32 = 12.;
+/// Height of the bar at the top of every pane card, and of the window's top bar.
+pub const PANE_BAR: f32 = 32.;
 /// The band at the top of the sidebar that holds the traffic lights; the window drags from the
 /// native titlebar over it.
 pub const TRAFFIC_BAND: f32 = 40.;

@@ -208,6 +208,18 @@ fn default_branch_falls_back_to_master() {
 }
 
 #[test]
+fn the_diff_names_the_branch_it_is_compared_with() {
+    let repo = Repo::new(&[("a.txt", "a1\n")]);
+    repo.write("a.txt", "a1\na2\n");
+    let on_main = sh1ft_git::diff(&repo.task(), &Limits::DEFAULT).unwrap();
+    assert_eq!(on_main.base_branch, None, "only uncommitted changes");
+    repo.git(&["switch", "-q", "-c", "feat"]);
+    repo.commit_all("change a");
+    let on_feat = sh1ft_git::diff(&repo.task(), &Limits::DEFAULT).unwrap();
+    assert_eq!(on_feat.base_branch.as_deref(), Some("main"));
+}
+
+#[test]
 fn diff_against_merge_base_plus_dirty_plus_untracked() {
     let repo = Repo::new(&[("a.txt", "a1\na2\n"), ("b.txt", "b1\n"), ("d.txt", "d1\n")]);
     repo.git(&["switch", "-q", "-c", "feat"]);

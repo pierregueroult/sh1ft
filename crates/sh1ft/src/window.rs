@@ -213,15 +213,16 @@ const AGE_TICK: std::time::Duration = std::time::Duration::from_secs(20);
 const MIN_COLS: f32 = 10.;
 const MIN_ROWS: f32 = 3.;
 
-/// The smallest pane, in pixels: `MIN_COLS` by `MIN_ROWS` cells and the padding.
+/// The smallest layout rect, in pixels: `MIN_COLS` by `MIN_ROWS` cells, the padding, the pane's
+/// bar, and the gap the card gives up around it (`panes::card`).
 fn min_pane(window: &Window, cx: &App) -> (f32, f32) {
     let (cell_w, line_h) = sh1ft_term::cell_size(window, cx);
     let padding = cx
         .try_global::<sh1ft_term::Appearance>()
         .map_or((0., 0.), |a| a.padding);
     (
-        MIN_COLS * f32::from(cell_w) + 2. * padding.0,
-        MIN_ROWS * f32::from(line_h) + 2. * padding.1,
+        MIN_COLS * f32::from(cell_w) + 2. * padding.0 + theme::GAP,
+        MIN_ROWS * f32::from(line_h) + 2. * padding.1 + theme::PANE_BAR + theme::GAP,
     )
 }
 
@@ -1524,7 +1525,10 @@ impl WorkspaceWindow {
         let client = self.client.clone();
         // The size the view will get, so the program is not squeezed to a default and back.
         self.center = center_of(window);
-        let area = self.pane_area(address).unwrap_or(self.center_area());
+        let area = panes::terminal_rect(
+            self.pane_area(address)
+                .unwrap_or_else(|| panes::card(self.center_area())),
+        );
         let (cols, rows) = sh1ft_term::grid_for(size(px(area.w), px(area.h)), window, cx);
         let request = AttachRequest {
             terminal: address.to_owned(),
@@ -1668,6 +1672,12 @@ impl WorkspaceWindow {
     }
 
     fn close_pane(&mut self, _: &ClosePane, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_focused(window, cx);
+    }
+
+    /// `cmd-w`: closes the focused pane, after a question when it is a diff pane holding unsent
+    /// comments.
+    fn close_focused(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.focused_diff().is_some() {
             return self.close_focused_diff(window, cx);
         }
@@ -1797,6 +1807,53 @@ impl WorkspaceWindow {
         cx: &mut Context<Self>,
     ) {
         self.select_with(window, cx, |ws| ws.focus(address));
+    }
+
+    /// A pane bar's fill button: `leaf` takes the whole task, or gives the room back.
+    pub(crate) fn fill_leaf(&mut self, leaf: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.select_with(window, cx, |ws| {
+            ws.focus(leaf);
+            if ws.focused_leaf() == Some(leaf) {
+                ws.toggle_zoom();
+            }
+        });
+    }
+
+    /// A pane bar's minimize button: `leaf` goes to its task's shelf, unless it is the last
+    /// pane in the tree.
+    pub(crate) fn minimize_leaf(
+        &mut self,
+        leaf: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.select_with(window, cx, |ws| {
+            ws.focus(leaf);
+            if ws.focused_leaf() == Some(leaf) {
+                ws.minimize_focused();
+            }
+        });
+    }
+
+    /// A pane bar's close button: `cmd-w` on `leaf`.
+    pub(crate) fn close_from_bar(
+        &mut self,
+        leaf: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.select_address(leaf, window, cx);
+        // Never another pane than the one whose button was clicked.
+        if self.workspace.focused_leaf() == Some(leaf) {
+            self.close_focused(window, cx);
+        }
+    }
+
+    /// A diff bar's file arrows: the next or the previous file of the diff pane `leaf`.
+    pub(crate) fn step_diff_file(&mut self, leaf: &str, forward: bool, cx: &mut Context<Self>) {
+        if let Some(view) = diff_target(leaf).and_then(|t| self.diffs.get(t)) {
+            view.update(cx, |view, cx| view.step_file(forward, cx));
+        }
     }
 }
 

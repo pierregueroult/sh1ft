@@ -313,6 +313,7 @@ mod tests {
             "t3",
             Diff {
                 base: None,
+                base_branch: None,
                 files: vec![rooms, spa],
                 on_demand: false,
             },
@@ -424,6 +425,7 @@ mod tests {
         assert_eq!(s.comments.len(), 1);
         s.replace_diff(Diff {
             base: None,
+            base_branch: None,
             files: Vec::new(),
             on_demand: false,
         });

@@ -205,7 +205,8 @@ impl TerminalView {
         self.options = options;
     }
 
-    /// Rounds the corners of the terminal's background, for a pane drawn as a card.
+    /// Rounds the bottom corners of the terminal's background, for a pane drawn as a card under
+    /// its bar.
     pub fn set_corner_radius(&mut self, radius: f32, cx: &mut Context<Self>) {
         if self.corner_radius != radius {
             self.corner_radius = radius;

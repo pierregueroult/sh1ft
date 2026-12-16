@@ -8,7 +8,8 @@ use futures::executor::block_on;
 use gpui::{Entity, TestAppContext, VisualTestContext};
 use sh1ft::core::ensure_core;
 use sh1ft::window::{
-    ClosePane, CoreLaunch, NewTab, Quit, SplitRight, WindowSettings, WorkspaceWindow,
+    ClosePane, CoreLaunch, NewTab, Quit, ResizeDown, ResizeUp, SplitDown, SplitRight,
+    WindowSettings, WorkspaceWindow,
 };
 use sh1ft::workspace::{ViewState, Workspace};
 use support::{Isolated, hc_bin};
@@ -427,6 +428,63 @@ fn each_pane_gets_its_own_grid(cx: &mut TestAppContext) {
     let (a, b) = (a.unwrap(), b.unwrap());
     assert!((a.size.width - b.size.width).abs() <= gpui::px(2.));
     assert!(a.origin.x < b.origin.x);
+}
+
+/// The pane's bar sits on top of its card: the terminal gets the rest, its last row whole.
+#[gpui::test]
+fn the_terminal_area_leaves_room_for_the_bar(cx: &mut TestAppContext) {
+    let (iso, window, cx) = open(cx);
+    let file = iso.dir.path().join("size");
+    cx.dispatch_action(NewTab);
+    wait_until(cx, &window, "a first pane", |w, _| {
+        w.selected_view().is_some()
+    });
+    let address = window.read_with(cx, |w, _| {
+        w.workspace().focused_address().unwrap().to_owned()
+    });
+    let card = window.read_with(cx, |w, _| w.pane_rect(&address)).unwrap();
+    let (_, line_h) = cx.update(|window, cx| sh1ft_term::cell_size(window, cx));
+    let expected =
+        ((f32::from(card.size.height) - sh1ft::theme::PANE_BAR) / f32::from(line_h)).floor();
+    let (rows, _) = stty_size(&iso, cx, &window, &address, &file, |_| true);
+    assert_eq!(f32::from(rows), expected, "card {card:?}, line {line_h:?}");
+}
+
+/// A pane squeezed as far as the keys go still shows its bar and three rows of terminal.
+#[gpui::test]
+fn a_pane_resized_to_its_limit_keeps_its_rows(cx: &mut TestAppContext) {
+    let (iso, window, cx) = open(cx);
+    let file = iso.dir.path().join("size");
+    cx.dispatch_action(NewTab);
+    wait_until(cx, &window, "a first pane", |w, _| {
+        w.selected_view().is_some()
+    });
+    cx.dispatch_action(SplitDown);
+    wait_until(cx, &window, "two panes with views", |w, _| {
+        leaves(w).len() == 2 && leaves(w).iter().all(|a| w.has_view(a))
+    });
+    let panes = window.read_with(cx, |w, _| leaves(w));
+    let (_, line_h) = cx.update(|window, cx| sh1ft_term::cell_size(window, cx));
+    for (direction, steps) in [("up", 30), ("down", 60)] {
+        for _ in 0..steps {
+            match direction {
+                "up" => cx.dispatch_action(ResizeUp),
+                _ => cx.dispatch_action(ResizeDown),
+            }
+        }
+        cx.run_until_parked();
+        for pane in &panes {
+            let card = window.read_with(cx, |w, _| w.pane_rect(pane)).unwrap();
+            let fit = (f32::from(card.size.height) - sh1ft::theme::PANE_BAR) / f32::from(line_h);
+            // The grid never asks for fewer than two rows: the rows that really fit say more.
+            let shown = fit.floor().max(0.) as u16;
+            let (rows, _) = stty_size(&iso, cx, &window, pane, &file, |_| true);
+            assert!(
+                shown >= 3 && rows >= 3,
+                "{direction}: {pane} card {card:?}, {shown} rows fit, {rows} asked"
+            );
+        }
+    }
 }
 
 #[gpui::test]

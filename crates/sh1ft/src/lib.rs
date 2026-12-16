@@ -14,6 +14,7 @@ pub mod layout;
 #[cfg(target_os = "macos")]
 mod macos;
 pub mod palette;
+mod panebar;
 mod panes;
 pub mod recipe;
 mod sections;

@@ -195,7 +195,15 @@ impl Element for TerminalElement {
         };
         let mut background = hsla(frame.background);
         background.a = frame.appearance.background_opacity;
-        window.paint_quad(fill(bounds, background).corner_radii(px(frame.corner_radius)));
+        // The top edge meets the pane's bar: only the bottom corners round.
+        let radius = px(frame.corner_radius);
+        let corners = gpui::Corners {
+            top_left: px(0.),
+            top_right: px(0.),
+            bottom_right: radius,
+            bottom_left: radius,
+        };
+        window.paint_quad(fill(bounds, background).corner_radii(corners));
         for (row, line) in frame.rows.iter().enumerate() {
             for run in &line.cells {
                 if let Some(bg) = run.bg {

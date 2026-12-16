@@ -78,6 +78,9 @@ pub struct Diff {
     /// The merge-base the branch is compared with; `None` when only uncommitted changes show (on
     /// the default branch, without one, or when the histories are unrelated).
     pub base: Option<String>,
+    /// The default branch `base` was taken from (`main`); `None` with no `base`.
+    #[serde(default)]
+    pub base_branch: Option<String>,
     pub files: Vec<FileDiff>,
     /// Over the limits: hunks are left out, `file_hunks` loads one file's.
     pub on_demand: bool,
@@ -101,6 +104,8 @@ const PATCH_OPTIONS: [&str; 3] = ["-p", "--src-prefix=a/", "--dst-prefix=b/"];
 /// What the work tree is compared with.
 struct Target {
     base: Option<String>,
+    /// The default branch's name, once `base` is its merge-base.
+    base_branch: Option<String>,
     rev: String,
 }
 
@@ -108,15 +113,23 @@ fn target(task: &Task) -> Result<Target, GitError> {
     if !commit_exists(task, "HEAD")? {
         return Ok(Target {
             base: None,
+            base_branch: None,
             rev: empty_tree(task)?,
         });
     }
-    let base = match default_ref(task)? {
-        Some((name, full)) if name != task.branch => merge_base(task, &full)?,
-        _ => None,
+    let (base, base_branch) = match default_ref(task)? {
+        Some((name, full)) if name != task.branch => match merge_base(task, &full)? {
+            Some(sha) => (Some(sha), Some(name)),
+            None => (None, None),
+        },
+        _ => (None, None),
     };
     let rev = base.clone().unwrap_or_else(|| "HEAD".to_owned());
-    Ok(Target { base, rev })
+    Ok(Target {
+        base,
+        base_branch,
+        rev,
+    })
 }
 
 /// The revision `file_hunks` compares with when the caller has no base.
@@ -203,6 +216,7 @@ pub fn diff(task: &Task, limits: &Limits) -> Result<Diff, GitError> {
     }
     Ok(Diff {
         base: target.base,
+        base_branch: target.base_branch,
         files,
         on_demand,
     })
