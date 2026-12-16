@@ -11,6 +11,7 @@ use sh1ft_hc::{CoreEvent, Status, TerminalInfo};
 
 use crate::diff::{diff_leaf, diff_target};
 use crate::layout::{Dir, Direction, Layout, Rect, RemoveResult};
+use crate::tab::{Shelved, Tab};
 use crate::{sections, sidebar};
 
 /// Whether the window holds a terminal view for a pane.
@@ -175,16 +176,6 @@ pub enum Effect {
     Announce(String),
 }
 
-/// Panes split side by side or stacked, one of them focused.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Tab {
-    pub id: u64,
-    pub layout: Layout,
-    pub focused: String,
-    /// The focused pane fills the tab.
-    pub zoomed: bool,
-}
-
 /// A split asked for whose terminal has not shown up yet.
 #[derive(Debug, Clone, PartialEq)]
 struct PendingSplit {
@@ -231,6 +222,11 @@ pub struct Saved {
 struct SavedTab {
     layout: Layout,
     focused: String,
+    /// 0 in a file from before numbers: the load gives one.
+    #[serde(default)]
+    number: u8,
+    #[serde(default)]
+    shelf: Vec<Shelved>,
 }
 
 /// `ui.json` version 1: one terminal per tab.
@@ -251,6 +247,8 @@ impl SavedV1 {
             .map(|a| SavedTab {
                 layout: Layout::Leaf(a.clone()),
                 focused: a,
+                number: 0,
+                shelf: Vec::new(),
             })
             .collect();
         Saved {
@@ -320,16 +318,26 @@ impl Workspace {
         };
         let selected = saved.selected;
         let mut seen = HashSet::new();
-        for (i, tab) in saved.tabs.into_iter().enumerate() {
+        for (i, saved_tab) in saved.tabs.into_iter().enumerate() {
             let SavedTab {
                 mut layout,
                 focused,
-            } = tab;
+                number,
+                shelf,
+            } = saved_tab;
             layout.sanitize();
-            let leaves: Vec<String> = layout.leaves().into_iter().map(str::to_owned).collect();
+            let mut tab = Tab {
+                id: 0,
+                number,
+                layout,
+                focused,
+                zoomed: false,
+                shelf,
+            };
+            let leaves: Vec<String> = tab.leaves().into_iter().map(str::to_owned).collect();
             let mut empty = false;
             for address in leaves {
-                if !seen.insert(address.clone()) && layout.remove(&address) == RemoveResult::Empty {
+                if !seen.insert(address.clone()) && tab.forget(&address) == RemoveResult::Empty {
                     empty = true;
                     break;
                 }
@@ -337,28 +345,44 @@ impl Workspace {
             if empty {
                 continue;
             }
-            let leaves = layout.leaves();
-            let focused = if leaves.contains(&focused.as_str()) {
-                focused
-            } else {
-                leaves[0].to_owned()
-            };
-            ws.panes.extend(leaves.into_iter().map(Pane::new));
-            let id = ws.new_id();
-            if selected == Some(i) {
-                ws.selected = Some(id);
+            if !tab.layout.contains(&tab.focused) {
+                tab.focused = tab.visible()[0].to_owned();
             }
-            ws.tabs.push(Tab {
-                id,
-                layout,
-                focused,
-                zoomed: false,
-            });
+            ws.panes.extend(tab.leaves().into_iter().map(Pane::new));
+            tab.id = ws.new_id();
+            if selected == Some(i) {
+                ws.selected = Some(tab.id);
+            }
+            ws.tabs.push(tab);
         }
+        ws.renumber();
         if ws.selected.is_none() {
             ws.selected = ws.tabs.first().map(|t| t.id);
         }
         ws
+    }
+
+    /// Keeps the first tab holding each number of 1 to 9; the others, older files' tabs among
+    /// them, take the lowest free one in tab order.
+    fn renumber(&mut self) {
+        let mut taken = HashSet::new();
+        for tab in &mut self.tabs {
+            if !(1..=9).contains(&tab.number) || !taken.insert(tab.number) {
+                tab.number = 0;
+            }
+        }
+        for i in 0..self.tabs.len() {
+            if self.tabs[i].number == 0 {
+                self.tabs[i].number = self.free_number();
+            }
+        }
+    }
+
+    /// The lowest of 1 to 9 no tab holds, else 0.
+    fn free_number(&self) -> u8 {
+        (1..=9)
+            .find(|n| self.tabs.iter().all(|t| t.number != *n))
+            .unwrap_or(0)
     }
 
     /// Drops every terminal `ui.json` named, for a launch after a clean quit: they were all
@@ -507,7 +531,7 @@ impl Workspace {
     }
 
     pub fn tab_of(&self, address: &str) -> Option<&Tab> {
-        self.tabs.iter().find(|t| t.layout.contains(address))
+        self.tabs.iter().find(|t| t.holds(address))
     }
 
     pub fn selected_tab(&self) -> Option<&Tab> {
@@ -564,7 +588,7 @@ impl Workspace {
     pub fn tab_pane(&self, tab: &Tab) -> Option<&Pane> {
         self.pane(&tab.focused)
             .or_else(|| diff_target(&tab.focused).and_then(|t| self.pane(t)))
-            .or_else(|| tab.layout.leaves().into_iter().find_map(|a| self.pane(a)))
+            .or_else(|| tab.leaves().into_iter().find_map(|a| self.pane(a)))
     }
 
     /// Opens the diff pane of `terminal` right of it and focuses it: `Some(true)`. One open
@@ -575,8 +599,10 @@ impl Workspace {
             self.focus(&leaf);
             return Some(false);
         }
-        // Only a running terminal gets a diff pane.
+        // Only a running terminal gets a diff pane, beside it in the tree.
         self.pane(terminal)?;
+        self.tab_of(terminal)?;
+        self.focus(terminal);
         let tab = self.tabs.iter_mut().find(|t| t.layout.contains(terminal))?;
         tab.layout.split(terminal, Dir::Row, &leaf);
         tab.focused = leaf;
@@ -595,7 +621,6 @@ impl Workspace {
     /// The most urgent status among a tab's panes.
     pub fn tab_status(&self, tab: &Tab) -> Option<&Status> {
         let statuses: Vec<&Status> = tab
-            .layout
             .leaves()
             .into_iter()
             .filter_map(|a| self.pane(a)?.status.as_ref())
@@ -607,12 +632,15 @@ impl Workspace {
         }
     }
 
-    /// Selects the pane's tab and focuses it there; moving off a zoomed pane unzooms.
+    /// Selects the pane's tab and focuses it there, back from the shelf if it was on it; moving
+    /// off a zoomed pane unzooms.
     pub fn focus(&mut self, address: &str) {
-        let Some(tab) = self.tabs.iter_mut().find(|t| t.layout.contains(address)) else {
+        let Some(tab) = self.tabs.iter_mut().find(|t| t.holds(address)) else {
             return;
         };
-        if tab.focused != address {
+        if let Some(i) = tab.shelf.iter().position(|s| s.leaf == address) {
+            tab.restore(i);
+        } else if tab.focused != address {
             tab.focused = address.to_owned();
             tab.zoomed = false;
         }
@@ -655,7 +683,10 @@ impl Workspace {
             return;
         }
         let alone = Layout::Leaf(new.to_owned());
-        let lone_tab = self.tabs.iter().position(|t| t.layout == alone);
+        let lone_tab = self
+            .tabs
+            .iter()
+            .position(|t| t.layout == alone && t.shelf.is_empty());
         if lone_tab.is_none() && self.tab_of(new).is_some() {
             return;
         }
@@ -673,36 +704,89 @@ impl Workspace {
         }
     }
 
-    /// Puts a pane no tab holds: beside the pane a pending split waits on, else in a new tab.
+    /// Puts a pane no tab holds: beside the pane a pending split waits on (the tab's focused
+    /// pane when that one is on the shelf), else in a new tab.
     pub fn place(&mut self, address: &str) {
         if self.tab_of(address).is_some() {
             return;
         }
         if let Some(i) = self.pending.iter().position(|p| p.new == address) {
             let split = self.pending.remove(i);
-            if let Some(tab) = self
-                .tabs
-                .iter_mut()
-                .find(|t| t.layout.contains(&split.beside))
-            {
-                tab.layout.split(&split.beside, split.dir, address);
+            if let Some(tab) = self.tabs.iter_mut().find(|t| t.holds(&split.beside)) {
+                // Its pane went to the shelf meanwhile: beside the focused one instead.
+                let beside = if tab.layout.contains(&split.beside) {
+                    split.beside
+                } else {
+                    tab.focused.clone()
+                };
+                tab.layout.split(&beside, split.dir, address);
                 tab.focused = address.to_owned();
                 tab.zoomed = false;
                 return;
             }
         }
         let id = self.new_id();
+        let number = self.free_number();
         self.tabs.push(Tab {
             id,
+            number,
             layout: Layout::Leaf(address.to_owned()),
             focused: address.to_owned(),
             zoomed: false,
+            shelf: Vec::new(),
         });
     }
 
-    /// `cmd-1`..`cmd-9`, from 0; past the last tab nothing changes.
+    /// Takes the focused pane onto its tab's shelf; the last pane in the tree stays.
+    pub fn minimize_focused(&mut self) -> bool {
+        let Some(tab) = self.selected_tab_mut() else {
+            return false;
+        };
+        let focused = tab.focused.clone();
+        tab.minimize(&focused)
+    }
+
+    /// Brings back the `i`th of [`Workspace::shelf_chips`]: a shelved pane goes back in the
+    /// tree, a pane hidden by the zoom unzooms and takes the focus.
+    pub fn restore(&mut self, i: usize) -> bool {
+        let Some(tab) = self.selected_tab_mut() else {
+            return false;
+        };
+        if tab.restore(i).is_some() {
+            return true;
+        }
+        let hidden = hidden_by_zoom(tab)
+            .get(i - tab.shelf.len())
+            .map(|a| (*a).to_owned());
+        let Some(leaf) = hidden else {
+            return false;
+        };
+        tab.focused = leaf;
+        tab.zoomed = false;
+        true
+    }
+
+    /// The selected tab's shelved panes in the order they went, then, while it is zoomed, the
+    /// panes the zoom hides, in tree order.
+    pub fn shelf_chips(&self) -> Vec<String> {
+        let Some(tab) = self.selected_tab() else {
+            return Vec::new();
+        };
+        tab.shelf
+            .iter()
+            .map(|s| s.leaf.as_str())
+            .chain(hidden_by_zoom(tab))
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// `cmd-1`..`cmd-9`, from 0: the task holding that number; none holds it, nothing changes.
     pub fn select_index(&mut self, i: usize) {
-        let id = self.tabs.get(i).map(|t| t.id);
+        let id = self
+            .tabs
+            .iter()
+            .find(|t| usize::from(t.number) == i + 1)
+            .map(|t| t.id);
         if id.is_some() {
             self.selected = id;
         }
@@ -808,17 +892,11 @@ impl Workspace {
 
     /// Takes a leaf out of its tab's layout, as [`Workspace::remove_pane`] says.
     fn remove_leaf(&mut self, address: &str) {
-        let Some(i) = self.tabs.iter().position(|t| t.layout.contains(address)) else {
+        let Some(i) = self.tabs.iter().position(|t| t.holds(address)) else {
             return;
         };
-        let tab = &mut self.tabs[i];
-        match tab.layout.remove(address) {
-            RemoveResult::Removed { sibling_focus } => {
-                if tab.focused == address {
-                    tab.focused = sibling_focus;
-                    tab.zoomed = false;
-                }
-            }
+        match self.tabs[i].forget(address) {
+            RemoveResult::Removed { .. } | RemoveResult::Absent => {}
             RemoveResult::Empty => {
                 let tab = self.tabs.remove(i);
                 if self.selected == Some(tab.id) {
@@ -829,26 +907,41 @@ impl Workspace {
                     self.selected = neighbor.map(|t| t.id);
                 }
             }
-            RemoveResult::Absent => {}
         }
     }
 }
 
-/// A tab as `ui.json` keeps it: without its diff panes, never restored; `None` when nothing
-/// else is left.
+/// A tab as `ui.json` keeps it: without its diff panes, in the tree or on the shelf, never
+/// restored; `None` when nothing else is left.
 fn saved_tab(tab: &Tab) -> Option<SavedTab> {
-    let mut layout = tab.layout.clone();
-    for leaf in tab.layout.leaves() {
-        if diff_target(leaf).is_some() && layout.remove(leaf) == RemoveResult::Empty {
+    let mut kept = tab.clone();
+    for leaf in tab.leaves() {
+        if diff_target(leaf).is_some() && kept.forget(leaf) == RemoveResult::Empty {
             return None;
         }
     }
     let focused = match diff_target(&tab.focused) {
-        Some(terminal) if layout.contains(terminal) => terminal.to_owned(),
-        Some(_) => layout.leaves().first()?.to_string(),
+        Some(terminal) if kept.layout.contains(terminal) => terminal.to_owned(),
+        Some(_) => kept.visible().first()?.to_string(),
         None => tab.focused.clone(),
     };
-    Some(SavedTab { layout, focused })
+    Some(SavedTab {
+        layout: kept.layout,
+        focused,
+        number: tab.number,
+        shelf: kept.shelf,
+    })
+}
+
+/// The panes of the tree a zoom hides: all but the focused one, while zoomed.
+fn hidden_by_zoom(tab: &Tab) -> Vec<&str> {
+    if !tab.zoomed {
+        return Vec::new();
+    }
+    tab.visible()
+        .into_iter()
+        .filter(|a| *a != tab.focused)
+        .collect()
 }
 
 /// Lost and Restarted may both fall in a `missed` window: the snapshot's pid tells what happened.
@@ -1721,6 +1814,212 @@ mod tests {
         assert_eq!(ws.tabs[1].layout, Layout::Leaf("t3".into()));
         assert_eq!(ws.tabs[1].focused, "t3");
         assert_eq!(sel(&ws), Some("t1"));
+    }
+
+    fn numbers(ws: &Workspace) -> Vec<u8> {
+        ws.tabs.iter().map(|t| t.number).collect()
+    }
+
+    #[test]
+    fn numbers_are_the_lowest_free_and_stay() {
+        let mut ws = Workspace::default();
+        ws.apply(&live(&["a", "b", "c"]));
+        assert_eq!(numbers(&ws), [1, 2, 3]);
+        ws.apply(&CoreEvent::Removed {
+            terminal: "b".into(),
+        });
+        assert_eq!(numbers(&ws), [1, 3], "c keeps its number");
+        ws.apply(&CoreEvent::Created(info("d", "live")));
+        assert_eq!(numbers(&ws), [1, 3, 2]);
+        ws.select_index(1);
+        assert_eq!(sel(&ws), Some("d"));
+        ws.select_index(2);
+        assert_eq!(sel(&ws), Some("c"));
+        ws.select_index(4);
+        assert_eq!(sel(&ws), Some("c"), "no task 5: unchanged");
+    }
+
+    #[test]
+    fn a_tenth_task_has_no_number() {
+        let mut ws = Workspace::default();
+        let names: Vec<String> = (0..10).map(|i| format!("t{i}")).collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        ws.apply(&live(&names));
+        assert_eq!(numbers(&ws), [1, 2, 3, 4, 5, 6, 7, 8, 9, 0]);
+        ws.focus("t9");
+        for i in 0..12 {
+            ws.select_index(i);
+            assert_ne!(sel(&ws), Some("t9"), "cmd-{} reached it", i + 1);
+        }
+    }
+
+    /// a | b, focus on a.
+    fn pair() -> Workspace {
+        let mut ws = Workspace::default();
+        ws.apply(&live(&["a"]));
+        ws.split_focused(Dir::Row, "b");
+        ws.apply(&CoreEvent::Created(info("b", "live")));
+        assert_eq!(ws.tabs.len(), 1);
+        ws.focus("a");
+        ws
+    }
+
+    #[test]
+    fn a_shelved_terminal_is_not_placed_again() {
+        let mut ws = pair();
+        ws.focus("b");
+        assert!(ws.minimize_focused());
+        assert_eq!(ws.shelf_chips(), ["b"]);
+        ws.apply(&live(&["a", "b"]));
+        assert_eq!(ws.tabs.len(), 1);
+        assert_eq!(ws.tabs[0].layout, Layout::Leaf("a".into()));
+        assert_eq!(ws.tabs[0].shelf[0].leaf, "b");
+        assert_eq!(ws.tab_of("b").map(|t| t.id), Some(ws.tabs[0].id));
+        assert!(!ws.minimize_focused(), "the last card stays");
+    }
+
+    #[test]
+    fn a_split_beside_a_shelved_pane_stays_in_its_task() {
+        let mut ws = pair();
+        ws.focus("b");
+        ws.split_focused(Dir::Column, "c");
+        assert!(ws.minimize_focused(), "b goes before c shows up");
+        ws.apply(&CoreEvent::Created(info("c", "live")));
+        assert_eq!(ws.tabs.len(), 1);
+        assert_eq!(ws.tabs[0].layout, {
+            let mut l = Layout::Leaf("a".into());
+            l.split("a", Dir::Column, "c");
+            l
+        });
+        assert_eq!(ws.focused_leaf(), Some("c"));
+        assert_eq!(ws.shelf_chips(), ["b"]);
+    }
+
+    #[test]
+    fn a_shelved_terminal_that_ends_leaves_the_shelf() {
+        let mut ws = pair();
+        ws.focus("b");
+        assert!(ws.minimize_focused());
+        ws.apply(&live(&["a"]));
+        assert_eq!(ws.tabs.len(), 1);
+        assert!(ws.tabs[0].shelf.is_empty());
+        assert!(ws.pane("b").is_none());
+        assert!(ws.shelf_chips().is_empty());
+    }
+
+    #[test]
+    fn a_waiting_shelved_agent_counts() {
+        let mut ws = pair();
+        ws.apply(&live(&["a", "b", "c"]));
+        ws.focus("b");
+        assert!(ws.minimize_focused());
+        report(&mut ws, "b", "blocked");
+        let tab = ws.tabs[0].clone();
+        assert_eq!(
+            ws.tab_status(&tab).map(|s| s.state.as_str()),
+            Some("blocked")
+        );
+        ws.focus("c");
+        assert_eq!(sections::next_waiting(&ws).as_deref(), Some("b"));
+        // Focusing it brings it back.
+        ws.focus("b");
+        assert_eq!(ws.focused_leaf(), Some("b"));
+        assert_eq!(ws.tabs[0].layout, split(Dir::Row, "a", "b"));
+        assert!(ws.tabs[0].shelf.is_empty());
+    }
+
+    #[test]
+    fn restore_brings_back_a_shelved_pane_or_a_hidden_one() {
+        let mut ws = pair();
+        ws.apply(&live(&["a", "b", "c"]));
+        ws.focus("a");
+        ws.split_focused(Dir::Column, "d");
+        ws.apply(&CoreEvent::Created(info("d", "live")));
+        // (a / d) | b, focus on d.
+        assert!(ws.minimize_focused());
+        assert_eq!(ws.focused_leaf(), Some("a"));
+        ws.toggle_zoom();
+        assert_eq!(ws.shelf_chips(), ["d", "b"], "shelf, then the hidden ones");
+        assert!(ws.restore(1));
+        assert!(!ws.tabs[0].zoomed);
+        assert_eq!(ws.focused_leaf(), Some("b"));
+        assert_eq!(ws.shelf_chips(), ["d"]);
+        assert!(!ws.restore(1), "nothing there");
+        assert!(ws.restore(0));
+        assert_eq!(ws.focused_leaf(), Some("d"));
+        assert_eq!(ws.tabs[0].layout.leaves(), ["a", "d", "b"]);
+    }
+
+    #[test]
+    fn shelf_and_numbers_are_saved() {
+        let mut ws = pair();
+        ws.apply(&live(&["a", "b", "c"]));
+        ws.apply(&CoreEvent::Removed {
+            terminal: "c".into(),
+        });
+        ws.apply(&CoreEvent::Created(info("e", "live")));
+        ws.apply(&CoreEvent::Created(info("f", "live")));
+        assert_eq!(numbers(&ws), [1, 2, 3]);
+        ws.focus("b");
+        assert!(ws.minimize_focused());
+        ws.open_diff("a");
+        assert!(ws.minimize_focused(), "a diff pane can be shelved");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ui.json");
+        ws.save(&path).unwrap();
+        let back = Workspace::load(&path);
+        assert_eq!(numbers(&back), [1, 2, 3]);
+        assert_eq!(back.tabs[0].layout, Layout::Leaf("a".into()));
+        let shelf: Vec<&str> = back.tabs[0].shelf.iter().map(|s| s.leaf.as_str()).collect();
+        assert_eq!(shelf, ["b"], "the diff pane is not saved");
+        assert!(back.pane("b").is_some());
+        assert_eq!(back.saved(), ws.saved());
+    }
+
+    #[test]
+    fn older_files_get_numbers_in_order() {
+        let (_dir, path) = write(serde_json::json!({
+            "version": 2,
+            "tabs": [
+                {"layout": Layout::Leaf("a".into()), "focused": "a"},
+                {"layout": Layout::Leaf("b".into()), "focused": "b"},
+            ],
+            "selected": 0,
+        }));
+        assert_eq!(numbers(&Workspace::load(&path)), [1, 2]);
+        let (_dir, path) = write(serde_json::json!({
+            "version": 3,
+            "tabs": [
+                {"layout": Layout::Leaf("a".into()), "focused": "a", "number": 2},
+                {"layout": Layout::Leaf("b".into()), "focused": "b", "number": 2},
+                {"layout": Layout::Leaf("c".into()), "focused": "c", "number": 12},
+                {"layout": Layout::Leaf("d".into()), "focused": "d", "number": 1},
+            ],
+            "selected": 0,
+        }));
+        assert_eq!(
+            numbers(&Workspace::load(&path)),
+            [2, 3, 4, 1],
+            "a duplicate and an out of range number renumbered"
+        );
+    }
+
+    #[test]
+    fn a_pane_in_a_layout_and_a_shelf_stays_in_the_first() {
+        let shelved = |leaf: &str, beside: &str| serde_json::json!({"leaf": leaf, "beside": beside, "dir": "row", "after": true});
+        let (_dir, path) = write(serde_json::json!({
+            "version": 3,
+            "tabs": [
+                {"layout": Layout::Leaf("a".into()), "focused": "a", "shelf": [shelved("b", "a")]},
+                {"layout": Layout::Leaf("b".into()), "focused": "b", "shelf": [shelved("c", "b")]},
+            ],
+            "selected": 0,
+        }));
+        let ws = Workspace::load(&path);
+        assert_eq!(ws.tabs.len(), 2);
+        assert_eq!(ws.tabs[1].layout, Layout::Leaf("c".into()), "c comes back");
+        assert!(ws.tabs[1].shelf.is_empty());
+        assert_eq!(ws.panes.len(), 3);
     }
 
     /// A workspace with `t1` and `t2` in tabs of their own, the diff of `t1` open beside it.

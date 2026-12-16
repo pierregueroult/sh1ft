@@ -19,6 +19,7 @@ pub mod recipe;
 mod sections;
 pub mod settings;
 mod sidebar;
+pub mod tab;
 pub mod theme;
 pub mod window;
 pub mod workspace;

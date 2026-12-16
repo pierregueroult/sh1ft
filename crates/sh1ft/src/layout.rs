@@ -149,19 +149,44 @@ impl Layout {
 
     /// Splits the pane `at` in two, `new` second at half the space.
     pub fn split(&mut self, at: &str, dir: Dir, new: &str) -> bool {
+        self.insert(at, dir, new, true)
+    }
+
+    /// Splits the pane `at` in two at half the space, `new` second when `after`, else first.
+    pub fn insert(&mut self, at: &str, dir: Dir, new: &str, after: bool) -> bool {
         match self {
             Layout::Leaf(address) if address == at => {
-                let old = std::mem::replace(self, Layout::Leaf(String::new()));
+                let old = Box::new(std::mem::replace(self, Layout::Leaf(String::new())));
+                let new = Box::new(Layout::Leaf(new.to_owned()));
+                let (a, b) = if after { (old, new) } else { (new, old) };
                 *self = Layout::Split {
                     dir,
                     ratio: 0.5,
-                    a: Box::new(old),
-                    b: Box::new(Layout::Leaf(new.to_owned())),
+                    a,
+                    b,
                 };
                 true
             }
             Layout::Leaf(_) => false,
-            Layout::Split { a, b, .. } => a.split(at, dir, new) || b.split(at, dir, new),
+            Layout::Split { a, b, .. } => {
+                a.insert(at, dir, new, after) || b.insert(at, dir, new, after)
+            }
+        }
+    }
+
+    /// The pane's neighbor in its split: the first pane of the other child, the split's
+    /// direction, and whether `leaf` is the second child. `None` for a lone or absent pane.
+    pub fn sibling(&self, leaf: &str) -> Option<(String, Dir, bool)> {
+        let Layout::Split { dir, a, b, .. } = self else {
+            return None;
+        };
+        let is = |node: &Layout| matches!(node, Layout::Leaf(l) if l == leaf);
+        if is(a) {
+            Some((b.first().to_owned(), *dir, false))
+        } else if is(b) {
+            Some((a.first().to_owned(), *dir, true))
+        } else {
+            a.sibling(leaf).or_else(|| b.sibling(leaf))
         }
     }
 
@@ -433,6 +458,28 @@ mod tests {
         assert!(layout.split("a", Dir::Column, "c"));
         assert!(!layout.split("zz", Dir::Row, "d"));
         assert_eq!(layout.leaves(), ["a", "c", "b"]);
+    }
+
+    #[test]
+    fn sibling_names_the_neighbor_and_side() {
+        let layout = split(Dir::Row, leaf("x"), leaf("y"));
+        assert_eq!(layout.sibling("y"), Some(("x".into(), Dir::Row, true)));
+        assert_eq!(layout.sibling("x"), Some(("y".into(), Dir::Row, false)));
+        assert_eq!(leaf("x").sibling("x"), None);
+        assert_eq!(layout.sibling("zz"), None);
+        // Deeper: the first pane of the sibling subtree.
+        assert_eq!(three().sibling("a"), Some(("b".into(), Dir::Row, false)));
+        assert_eq!(three().sibling("c"), Some(("b".into(), Dir::Column, true)));
+    }
+
+    #[test]
+    fn insert_before_puts_the_new_leaf_first() {
+        let mut layout = leaf("a");
+        assert!(layout.insert("a", Dir::Column, "b", false));
+        assert_eq!(layout, split(Dir::Column, leaf("b"), leaf("a")));
+        assert!(layout.insert("a", Dir::Row, "c", true));
+        assert_eq!(layout.leaves(), ["b", "a", "c"]);
+        assert!(!layout.insert("zz", Dir::Row, "d", false));
     }
 
     #[test]

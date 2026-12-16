@@ -39,7 +39,7 @@ pub(crate) fn waiting<'a>(ws: &'a Workspace, tabs: &[usize]) -> Option<&'a str> 
     let states = tabs
         .iter()
         .filter_map(|&i| ws.tabs.get(i))
-        .flat_map(|tab| tab.layout.leaves())
+        .flat_map(|tab| tab.leaves())
         .filter_map(|address| ws.pane(address))
         .filter(|p| section(p.status.as_ref(), p.unseen) == Some(Section::Attention))
         .map(|p| p.status.as_ref().map(|s| s.state.as_str()));
@@ -49,7 +49,7 @@ pub(crate) fn waiting<'a>(ws: &'a Workspace, tabs: &[usize]) -> Option<&'a str> 
 /// The next pane that waits for the user after the focused one, in tab order, round again
 /// from the first.
 pub(crate) fn next_waiting(ws: &Workspace) -> Option<String> {
-    let order: Vec<&str> = ws.tabs.iter().flat_map(|t| t.layout.leaves()).collect();
+    let order: Vec<&str> = ws.tabs.iter().flat_map(|t| t.leaves()).collect();
     let start = ws
         .focused_address()
         .and_then(|f| order.iter().position(|a| *a == f))
@@ -72,7 +72,7 @@ pub(crate) fn agent_sections(ws: &Workspace) -> Vec<(Section, Vec<&Pane>)> {
     let panes = ws
         .tabs
         .iter()
-        .flat_map(|t| t.layout.leaves())
+        .flat_map(|t| t.leaves())
         .filter_map(|a| ws.pane(a));
     for pane in panes {
         if let Some(found) = section(pane.status.as_ref(), pane.unseen) {

@@ -3,9 +3,9 @@
 use gpui::{Context, Div, MouseButton, Stateful, div, prelude::*, px};
 
 use crate::layout::{Dir, Rect};
+use crate::tab::Tab;
 use crate::theme::{self, Chrome};
 use crate::window::WorkspaceWindow;
-use crate::workspace::Tab;
 
 /// A divider being dragged: which split, and where it lies.
 #[derive(Debug, Clone, PartialEq)]

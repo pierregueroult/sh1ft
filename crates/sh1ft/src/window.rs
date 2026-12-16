@@ -1709,7 +1709,7 @@ impl WorkspaceWindow {
         let addresses: Vec<String> = self
             .workspace
             .selected_tab()
-            .map(|t| t.layout.leaves().into_iter().map(str::to_owned).collect())
+            .map(|t| t.leaves().into_iter().map(str::to_owned).collect())
             .unwrap_or_default();
         // One question for the whole tab, before any of it closes.
         let unsent = self.unsent_in(&addresses, cx);
