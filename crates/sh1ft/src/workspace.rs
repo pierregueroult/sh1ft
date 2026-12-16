@@ -890,6 +890,29 @@ impl Workspace {
         self.remove_leaf(address);
     }
 
+    /// Moves a pane to task `to`: out of its own task (tree or shelf), in right of the pane
+    /// `to` has focused, which takes the focus, and `to` is selected. A task left empty goes
+    /// and its number is free again. False when the pane is already in `to` or either is
+    /// unknown.
+    pub fn move_leaf(&mut self, leaf: &str, to: u64) -> bool {
+        let Some(from) = self.tab_of(leaf).map(|t| t.id) else {
+            return false;
+        };
+        if from == to || !self.tabs.iter().any(|t| t.id == to) {
+            return false;
+        }
+        self.remove_leaf(leaf);
+        let Some(tab) = self.tab_mut(to) else {
+            return false;
+        };
+        let focused = tab.focused.clone();
+        tab.layout.insert(&focused, Dir::Row, leaf, true);
+        tab.focused = leaf.to_owned();
+        tab.zoomed = false;
+        self.selected = Some(to);
+        true
+    }
+
     /// Takes a leaf out of its tab's layout, as [`Workspace::remove_pane`] says.
     fn remove_leaf(&mut self, address: &str) {
         let Some(i) = self.tabs.iter().position(|t| t.holds(address)) else {
@@ -1722,6 +1745,56 @@ mod tests {
         });
         assert!(ws.tabs[0].zoomed);
         assert_eq!(sel(&ws), Some("t3"));
+    }
+
+    fn two_tasks() -> Workspace {
+        let mut ws = Workspace::default();
+        ws.apply(&live(&["a", "c"]));
+        ws.split_focused(Dir::Row, "b");
+        ws.apply(&CoreEvent::Created(info("b", "live")));
+        ws.focus("a");
+        ws
+    }
+
+    #[test]
+    fn moving_a_pane_takes_it_out_of_its_task() {
+        let mut ws = two_tasks();
+        let (one, two) = (ws.tabs[0].id, ws.tabs[1].id);
+        assert_eq!(ws.tabs[0].layout, split(Dir::Row, "a", "b"));
+        assert!(ws.move_leaf("b", two));
+        assert_eq!(ws.tab_mut(one).unwrap().layout, Layout::Leaf("a".into()));
+        let target = ws.tab_mut(two).unwrap();
+        assert_eq!(target.layout, split(Dir::Row, "c", "b"));
+        assert_eq!(target.focused, "b");
+        assert_eq!(ws.selected, Some(two));
+        assert!(!ws.move_leaf("b", two), "already there");
+        assert!(!ws.move_leaf("zz", two), "unknown pane");
+        assert!(!ws.move_leaf("a", 999), "unknown task");
+    }
+
+    #[test]
+    fn moving_the_last_pane_closes_its_task() {
+        let mut ws = two_tasks();
+        let one = ws.tabs[0].id;
+        assert_eq!(ws.tabs[1].number, 2);
+        assert!(ws.move_leaf("c", one));
+        assert_eq!(ws.tabs.len(), 1);
+        assert_eq!(ws.free_number(), 2);
+        assert_eq!(ws.selected, Some(one));
+        assert_eq!(order(&ws), ["a", "c", "b"]);
+    }
+
+    #[test]
+    fn moving_a_diff_leaf_moves_with_its_name() {
+        let mut ws = two_tasks();
+        let two = ws.tabs[1].id;
+        assert_eq!(ws.open_diff("b"), Some(true));
+        let name = diff_leaf("b");
+        assert!(ws.tabs[0].layout.contains(&name));
+        assert!(ws.move_leaf(&name, two));
+        let target = ws.tab_mut(two).unwrap();
+        assert!(target.layout.contains(&name));
+        assert_eq!(diff_target(&target.focused), Some("b"));
     }
 
     #[test]
