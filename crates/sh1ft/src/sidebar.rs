@@ -22,7 +22,9 @@ const PAD_TOP: f32 = 14.;
 const SECTION_GAP: f32 = 16.;
 /// A section header's padding: on its sides, and under its label.
 const HEADER_PAD_X: f32 = 8.;
-const HEADER_PAD_BOTTOM: f32 = 6.;
+/// A header's padding above and below its words: equal, so a hovered header's highlight holds
+/// them in its middle.
+const HEADER_PAD_Y: f32 = 3.;
 /// The bottom dock: room above its content, under its hairline, and between its parts.
 const DOCK_PAD_TOP: f32 = 8.;
 const DOCK_GAP: f32 = 4.;
@@ -196,7 +198,7 @@ pub(super) fn header_row(label: impl Into<SharedString>, count: usize, c: &Chrom
         .items_center()
         .gap(px(6.))
         .px(px(HEADER_PAD_X))
-        .pb(px(HEADER_PAD_BOTTOM))
+        .py(px(HEADER_PAD_Y))
         .text_size(px(theme::TEXT_SM))
         .child(
             div()

@@ -99,13 +99,13 @@ Not covered yet: IME, grapheme clusters under mode 2027.
 
 - One row per task (`sidebar/tasks.rs`), sorted by what it needs (`sections::task_sections`):
   "Needs you" and "Shells" on top, "Working" and "Settled" docked at the bottom, each folding
-  (Settled folded by default; folding is saved in `ui.json`). "Needs you" and "Working" stay
-  with no task: header and count 0, then a muted line ("Nothing needs you", "No agent working")
-  while open; "Shells" and "Settled" go when empty. A task goes where its most urgent
+  (Settled folded by default; folding is saved in `ui.json`). "Needs you", "Working" and
+  "Settled" stay with no task: header and count 0, then a muted line ("Nothing needs you", "No
+  agent working", "Nothing settled") while open; "Shells" goes when empty. A task goes where its most urgent
   agent goes, a shelved pane included; a task with no agent is a shell. On a row's left, a
   24 × 24 `raised` tile holds the agent's icon (`sections::agent_icon`,
   [agents](agents.md#icons)). Then three lines: at 12 px, the project's 7 px dot, the
-  repository, the state ("Waiting 4m" or "Waiting for a prompt" in `attention`, "Done" in
+  repository, the state ("Waiting 4m" or "New" in `attention`, "Done" in
   `success`, "Failed" in `danger`, else the age) and the key caps of the task's binding (`⌘`
   `1`, or `⌃` `A` `1` in the prefix mode, as `KeymapView::caps` reads the keymap in force); at
   13 px semibold, the title; at
@@ -124,7 +124,7 @@ Not covered yet: IME, grapheme clusters under mode 2027.
   `TRAFFIC_LIGHTS_MIDDLE`, from the buttons' Accessibility frames on macOS 26: 16 × 16, one
   every 23 points). The mark sits at whole pixels (left 89, top 16).
 - The sidebar's footer holds only "New task".
-- A new agent stays in attention, "Waiting for a prompt", while it is idle and has never run a
+- A new agent stays in attention, "New", while it is idle and has never run a
   turn since its pane appeared (`Pane::worked`, set by a `working`, `done` or `error` status,
   cleared when the status goes away, saved in `ui.json` as `worked`); once it has, idle
   settles.
@@ -145,9 +145,10 @@ Not covered yet: IME, grapheme clusters under mode 2027.
   for the home folder, else the folder's name), not the spec's `in this worktree`.
 - A bar never overflows its card (`panes::bar_fit`): the title always shows, cut short, the
   title and its muted line together never under 40 px. As the card narrows, the grip goes
-  first, then the diff's counts, then its file arrows. Everything fits from 169 px for a shell,
-  and from 233 px plus the counts for a diff (284 px with `+12` `-3`). Under 148 px the bar
-  clips what is left.
+  first, then the diff's counts, then its file arrows. Everything fits from 159 px for a shell,
+  and from 217 px plus the counts for a diff (268 px with `+12` `-3`). Under 138 px the bar
+  clips what is left. Its buttons are 21 px squares with 3 px above, below and right of them,
+  their 7 px corners concentric with the card's 10 px corner.
 - The focused card wears the accent ring only while the task shows more than one card: a lone
   pane, or one filling the task, has the shadow the other cards wear.
 - GPUI clips a card's children to its rectangle, not to its rounded corners: the bar rounds its

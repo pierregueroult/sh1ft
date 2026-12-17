@@ -34,15 +34,18 @@ impl DividerDrag {
 
 /// Width of the focused card's ring: whole pixels, so it draws the same on every side at 1x.
 const FOCUS_RING: f32 = 2.;
-/// A bar icon's size, and its button's.
+/// A bar icon's size, and its button's: the bar's 27 px under its divider leave 3 px above and
+/// below a button, and a button leaves 4 px around its icon, whole pixels at 1x.
 const BAR_ICON: f32 = 13.;
-const BAR_BUTTON: f32 = 24.;
-const BAR_BUTTON_RADIUS: f32 = 6.;
+const BAR_BUTTON: f32 = 21.;
+/// The card's corner radius less the button's inset, so close sits concentric in the corner.
+const BAR_BUTTON_RADIUS: f32 = theme::PANE_RADIUS - BAR_PAD_RIGHT;
 
 /// The bar's spacing: between its parts, and inside its ends.
 const BAR_GAP: f32 = 8.;
 const BAR_PAD_LEFT: f32 = 8.;
-const BAR_PAD_RIGHT: f32 = 4.;
+/// The same as the room above and below a button.
+const BAR_PAD_RIGHT: f32 = 3.;
 /// The room the title and its muted line keep together when cut short.
 const TITLE_MIN: f32 = 40.;
 /// A glyph of the diff's counts, at the bar's small size, rounded up.
@@ -543,13 +546,14 @@ mod tests {
         assert!(split.fill_acts() && split.minimize_acts());
     }
 
-    /// 8 + 4 padding, the 40 px title floor, three 24 px buttons and three 8 px gaps; the grip is
+    /// 8 + 3 padding, the 40 px title floor, three 21 px buttons and three 8 px gaps; the grip is
     /// a 13 px icon and a gap; the arrows, two buttons and their gaps.
     #[test]
     fn the_bar_widths_follow_its_measurements() {
-        assert_eq!(BAR_BASE, 148.);
+        assert_eq!(BAR_BASE, 138.);
         assert_eq!(GRIP_ROOM, 21.);
-        assert_eq!(ARROWS_ROOM, 64.);
+        assert_eq!(ARROWS_ROOM, 58.);
+        assert_eq!(BAR_BUTTON_RADIUS, 7.);
     }
 
     #[test]

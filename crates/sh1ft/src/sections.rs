@@ -164,7 +164,7 @@ pub(crate) enum RowState {
 pub(crate) struct TaskRow {
     /// The repository folder's name, `No project` without one.
     pub repo: String,
-    /// `Waiting <age>`, `Waiting for a prompt`, `Done`, `Failed`, else the agent's age; empty for
+    /// `Waiting <age>`, `New` (an agent waiting for its first prompt), `Done`, `Failed`, else the agent's age; empty for
     /// a shell.
     pub state: String,
     pub state_kind: RowState,
@@ -283,9 +283,7 @@ fn row_state(pane: &Pane, now_ms: u64) -> (String, RowState) {
             ago.map_or_else(|| "Waiting".into(), |ago| format!("Waiting {ago}")),
             RowState::Waiting,
         ),
-        Some("idle") if awaits_first_prompt(pane) => {
-            ("Waiting for a prompt".into(), RowState::Waiting)
-        }
+        Some("idle") if awaits_first_prompt(pane) => ("New".into(), RowState::Waiting),
         Some("done") if pane.unseen => ("Done".into(), RowState::Done),
         Some("error") if pane.unseen => ("Failed".into(), RowState::Failed),
         _ => (ago.unwrap_or_default(), RowState::Quiet),
@@ -680,7 +678,7 @@ mod tests {
         assert!(!pane.worked);
         assert_eq!(pane_section(pane), Some(Section::Attention));
         let row = task_row(&ws, &ws.tabs[0], 0, None, &keys());
-        assert_eq!(row.state, "Waiting for a prompt");
+        assert_eq!(row.state, "New");
         assert_eq!(row.state_kind, RowState::Waiting);
         assert_eq!(next_waiting(&ws).as_deref(), Some("a"));
         assert_eq!(waiting_in(&ws, ws.tabs[0].id).as_deref(), Some("a"));
@@ -691,7 +689,7 @@ mod tests {
         assert_eq!(pane_section(pane), Some(Section::Settled));
         let row = task_row(&ws, &ws.tabs[0], 0, None, &keys());
         assert_eq!(row.state_kind, RowState::Quiet);
-        assert_ne!(row.state, "Waiting for a prompt");
+        assert_ne!(row.state, "New");
         assert_eq!(next_waiting(&ws), None);
         assert_eq!(waiting_in(&ws, ws.tabs[0].id), None);
 

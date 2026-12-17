@@ -42,12 +42,13 @@ fn folds(key: &str) -> bool {
     key == WORKING || key == SETTLED
 }
 
-/// What an empty section says under its header. Only "Needs you" and "Working" stay when
-/// empty, so the user sees there is nothing; the others go.
+/// What an empty section says under its header. The agent sections stay when empty, so the
+/// user sees there is nothing; Shells goes.
 fn empty_text(key: &str) -> Option<&'static str> {
     match key {
         ATTENTION => Some("Nothing needs you"),
         WORKING => Some("No agent working"),
+        SETTLED => Some("Nothing settled"),
         _ => None,
     }
 }
@@ -388,21 +389,33 @@ mod tests {
     }
 
     #[test]
-    fn needs_you_and_working_stay_when_empty() {
+    fn the_agent_sections_stay_when_empty() {
         let open = SidebarPrefs::default();
         assert_eq!(
             drawn_sections(&Workspace::default(), &open),
             [
                 (ATTENTION, Some("Nothing needs you")),
                 (WORKING, Some("No agent working")),
+                (SETTLED, None),
             ],
-            "shells and settled go when empty"
+            "shells go when empty; settled starts folded, so its header only"
+        );
+        let mut unfolded = SidebarPrefs::default();
+        unfolded.toggle(SETTLED, opens_by_default(SETTLED));
+        assert_eq!(
+            drawn_sections(&Workspace::default(), &unfolded).last(),
+            Some(&(SETTLED, Some("Nothing settled"))),
+            "an open empty settled says so"
         );
         let mut folded = SidebarPrefs::default();
         folded.toggle(WORKING, opens_by_default(WORKING));
         assert_eq!(
             drawn_sections(&Workspace::default(), &folded),
-            [(ATTENTION, Some("Nothing needs you")), (WORKING, None)],
+            [
+                (ATTENTION, Some("Nothing needs you")),
+                (WORKING, None),
+                (SETTLED, None)
+            ],
             "a folded section keeps its header only"
         );
     }
