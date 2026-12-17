@@ -180,6 +180,14 @@ pub struct WorkspaceWindow {
     frame_time: Instant,
     /// The sidebar's drawn width, which slides to [`WorkspaceWindow::sidebar_width`].
     slide: sidebar::Slide,
+    /// Each section toggled lately: whether it opened, and when.
+    folds: HashMap<String, (bool, Instant)>,
+    /// The selected row's highlight, and the task it sat on last frame.
+    highlight: sidebar::Highlight,
+    highlighted: Option<u64>,
+    /// Bumped each time the palette opens: it eases in afresh.
+    palette_opened: u64,
+    palette_was: bool,
     /// The window's width at the last layout, which the sidebar's drawn width depends on.
     viewport: f32,
     /// The prefix machine; None in the default keyboard mode.
@@ -397,6 +405,11 @@ impl WorkspaceWindow {
             motion: panes::PaneMotion::default(),
             frame_time: Instant::now(),
             slide: sidebar::Slide::new(width),
+            folds: HashMap::new(),
+            highlight: sidebar::Highlight::default(),
+            highlighted: None,
+            palette_opened: 0,
+            palette_was: false,
             confirm: None,
             palette: None,
             palette_loads: Vec::new(),
@@ -1525,6 +1538,14 @@ impl WorkspaceWindow {
         self.workspace
             .sidebar
             .toggle(key, sidebar::opens_by_default(key));
+        // Under Reduce motion the fold snaps.
+        if !panes::reduce_motion() {
+            let opening = self
+                .workspace
+                .sidebar
+                .is_open(key, sidebar::opens_by_default(key));
+            self.folds.insert(key.to_owned(), (opening, Instant::now()));
+        }
         if let Some(path) = &self.settings.ui_path {
             let _ = self.workspace.save(path);
         }
@@ -2208,7 +2229,10 @@ impl Render for WorkspaceWindow {
         };
         self.motion = motion;
         // Frames are asked for only while something moves: an idle window draws none.
-        if self.motion.running(now) || self.slide.running(now) {
+        self.folds
+            .retain(|_, (_, at)| now.saturating_duration_since(*at) < Arm::FOLD.dur);
+        let folding = !self.folds.is_empty();
+        if self.motion.running(now) || self.slide.running(now) || folding {
             window.request_animation_frame();
         }
         let center = div()
@@ -2220,6 +2244,20 @@ impl Render for WorkspaceWindow {
             .gap(px(theme::GAP))
             .child(crate::topbar::top_bar(self, &c, cx))
             .child(body);
+        // The highlight slides to a newly selected row; under Reduce motion it moves at once.
+        let selected = self.workspace.selected;
+        let moved = selected != self.highlighted && self.highlighted.is_some();
+        self.highlighted = selected;
+        let highlight = sidebar::Highlight {
+            selected,
+            arm: (moved && !panes::reduce_motion()).then_some(Arm::HIGHLIGHT),
+            ..self.highlight.clone()
+        };
+        let palette_open = self.palette.is_some();
+        if palette_open && !self.palette_was {
+            self.palette_opened += 1;
+        }
+        self.palette_was = palette_open;
         let notice = self
             .notice(cx)
             .map(|text| (text, self.reconnecting.is_none()));
@@ -2351,6 +2389,11 @@ impl Render for WorkspaceWindow {
                             shown_width(&opened(&self.workspace.sidebar), self.viewport)
                         },
                         drawn: drawn_width,
+                        motion: sidebar::SidebarMotion {
+                            folds: &self.folds,
+                            now,
+                            highlight: highlight.clone(),
+                        },
                     },
                     cx,
                 ))
@@ -2394,7 +2437,7 @@ impl Render for WorkspaceWindow {
                     keymap: &self.keymap,
                     home: &self.settings.home,
                 };
-                palette::overlay(p, &around, &c, cx)
+                palette::overlay(p, &around, self.palette_opened, &c, cx)
             }))
             .children(
                 self.confirm

@@ -4,7 +4,8 @@
 use std::path::Path;
 
 use gpui::{
-    BoxShadow, Context, Div, FontWeight, Hsla, IntoElement, Rgba, div, point, prelude::*, px,
+    AnimationExt, BoxShadow, Context, Div, FontWeight, Hsla, IntoElement, Rgba, div, point,
+    prelude::*, px,
 };
 use sh1ft_config::Problem;
 
@@ -679,9 +680,16 @@ fn problems(list: &[Problem], c: &Chrome) -> Div {
 pub(crate) fn overlay(
     shown: &Shown,
     around: &Around,
+    opened: u64,
     c: &Chrome,
     cx: &mut Context<WorkspaceWindow>,
 ) -> Div {
+    // It comes down 4 px into its place as it shows; under Reduce motion it only fades.
+    let drop = if crate::panes::reduce_motion() {
+        0.
+    } else {
+        4.
+    };
     let launcher = matches!(shown, Shown::Commands(_));
     let body = match shown {
         Shown::Commands(p) => commands(p, around, c),
@@ -716,7 +724,14 @@ pub(crate) fn overlay(
                 .when(!launcher, |d| d.max_h(px(420.)).overflow_y_scroll())
                 // A click inside stays inside.
                 .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .child(body),
+                .child(body)
+                .relative()
+                .with_animation(
+                    gpui::ElementId::NamedInteger("palette-in".into(), opened),
+                    gpui::Animation::new(crate::motion::Arm::FADE.dur)
+                        .with_easing(gpui::ease_out_quint()),
+                    move |panel, t| panel.opacity(t).top(px(-drop * (1. - t))),
+                ),
         )
 }
 

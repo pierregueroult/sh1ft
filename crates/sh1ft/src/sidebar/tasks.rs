@@ -4,15 +4,16 @@
 use std::path::PathBuf;
 
 use gpui::{
-    AnyElement, BoxShadow, Context, FontWeight, IntoElement, ParentElement, SharedString, Styled,
-    div, point, prelude::*, px,
+    AnyElement, Context, FontWeight, IntoElement, ParentElement, SharedString, Styled, canvas, div,
+    prelude::*, px,
 };
 
 use super::{
-    ATTENTION, HEADER_PAD_X, SETTLED, SHELLS, WORKING, header, header_row, icon, is_open,
-    opens_by_default,
+    ATTENTION, HEADER_PAD_X, RowBounds, SETTLED, SHELLS, SidebarMotion, WORKING, folding, header,
+    header_row, icon, is_open, opens_by_default,
 };
 use crate::keymap::KeymapView;
+use crate::layout::Rect;
 use crate::sections::{self, AgentIcon, RowState, TaskRow, TaskSections};
 use crate::theme::{self, Chrome, KbdSize};
 use crate::window::WorkspaceWindow;
@@ -26,6 +27,10 @@ const LINE_GAP: f32 = 3.;
 /// The agent's tile, and the icon on it.
 const TILE: f32 = 24.;
 const TILE_ICON: f32 = 14.;
+/// The space between a section's rows.
+const ROWS_GAP: f32 = 2.;
+/// A task row's height before one is measured.
+const ROW_GUESS: f32 = 64.;
 
 /// The sections in drawn order: key, label, their tasks.
 fn sections(s: &TaskSections) -> [(&'static str, &'static str, &[u64]); 4] {
@@ -84,9 +89,17 @@ pub(super) fn tasks(
     open: &SidebarPrefs,
     keymap: &KeymapView,
     caps: bool,
+    motion: &SidebarMotion,
     c: &Chrome,
     cx: &mut Context<WorkspaceWindow>,
 ) -> (Vec<AnyElement>, Vec<AnyElement>) {
+    let rows_measured = &motion.highlight.rows;
+    // Rows share one height: a measured one sizes a fold, else a close guess.
+    let row_h = rows_measured
+        .borrow()
+        .values()
+        .next()
+        .map_or(ROW_GUESS, |r| r.h);
     let home = std::env::var_os("HOME").map(PathBuf::from);
     let now = crate::workspace::now_ms();
     let mono = cx
@@ -98,15 +111,26 @@ pub(super) fn tasks(
             continue;
         }
         let shown = shown(open, key);
+        // A fold playing: a closing section keeps its rows until they are clipped away.
+        let fold = folds(key)
+            .then(|| folding(motion.folds, key, motion.now))
+            .flatten();
+        let turn = match fold {
+            Some((opening, t)) if opening => t,
+            Some((_, t)) => 1. - t,
+            None if shown => 1.,
+            None => 0.,
+        };
         let mut items = vec![if folds(key) {
-            header(key.into(), label.into(), ids.len(), shown, c, cx).into_any_element()
+            header(key.into(), label.into(), ids.len(), turn, c, cx).into_any_element()
         } else {
             top_header(label, ids.len(), c).into_any_element()
         }];
         if let Some(text) = empty_shown(key, ids, shown) {
             items.push(empty_line(key, text, c).into_any_element());
         }
-        for &id in ids.iter().filter(|_| shown) {
+        let mut rows = Vec::new();
+        for &id in ids.iter().filter(|_| shown || fold.is_some()) {
             let Some(tab) = ws.tabs.iter().find(|t| t.id == id) else {
                 continue;
             };
@@ -118,8 +142,31 @@ pub(super) fn tasks(
             let done = sections::agent_pane(ws, tab)
                 .filter(|p| p.status.as_ref().is_some_and(|s| s.state == "done"))
                 .map(|p| p.address.clone());
+            let measure = rows_measured.clone();
             let selected = ws.selected == Some(id);
-            items.push(task_row(id, row, selected, done, mono.clone(), c, cx).into_any_element());
+            rows.push(
+                task_row(id, row, selected, done, mono.clone(), c, cx)
+                    .child(measured(id, measure))
+                    .into_any_element(),
+            );
+        }
+        if fold.is_some() && !rows.is_empty() {
+            let n = rows.len() as f32;
+            let full = n * row_h + (n - 1.) * ROWS_GAP;
+            items.push(
+                div()
+                    .flex_none()
+                    .flex()
+                    .flex_col()
+                    .gap(px(ROWS_GAP))
+                    .overflow_hidden()
+                    .max_h(px(full * turn))
+                    .opacity(turn)
+                    .children(rows)
+                    .into_any_element(),
+            );
+        } else {
+            items.extend(rows);
         }
         let out = if folds(key) { &mut bottom } else { &mut top };
         out.push(
@@ -127,7 +174,7 @@ pub(super) fn tasks(
                 .flex_none()
                 .flex()
                 .flex_col()
-                .gap(px(2.))
+                .gap(px(ROWS_GAP))
                 .children(items)
                 .into_any_element(),
         );
@@ -161,7 +208,7 @@ fn task_row(
     mono: Option<SharedString>,
     c: &Chrome,
     cx: &mut Context<WorkspaceWindow>,
-) -> impl IntoElement {
+) -> gpui::Stateful<gpui::Div> {
     let state_color = match row.state_kind {
         RowState::Waiting => c.attention,
         RowState::Done => c.success,
@@ -171,6 +218,7 @@ fn task_row(
     let hover = c.hover;
     div()
         .id(("task", id))
+        .relative()
         .flex_none()
         .flex()
         .flex_row()
@@ -179,14 +227,7 @@ fn task_row(
         .px(px(theme::ROW_INSET))
         .py(px(ROW_PAD_Y))
         .rounded(px(theme::RADIUS))
-        .when(selected, |card| {
-            card.bg(c.card).shadow(vec![BoxShadow {
-                color: c.shadow,
-                offset: point(px(0.), px(1.)),
-                blur_radius: px(1.),
-                spread_radius: px(0.),
-            }])
-        })
+        // The selected row's card is the list's highlight, painted under the rows.
         .when(!selected, |card| card.hover(move |s| s.bg(hover)))
         .cursor_pointer()
         .on_click(cx.listener(move |w, _, window, cx| w.select_tab(id, window, cx)))
@@ -234,6 +275,24 @@ fn task_row(
                         .children(done.map(|address| diff_control(address, id, c, cx))),
                 ),
         )
+}
+
+/// Records a row's bounds at each prepaint, for the list's highlight and the folds.
+fn measured(id: u64, rows: RowBounds) -> impl IntoElement {
+    canvas(
+        move |b, _, _| {
+            let r = Rect {
+                x: b.origin.x.into(),
+                y: b.origin.y.into(),
+                w: b.size.width.into(),
+                h: b.size.height.into(),
+            };
+            rows.borrow_mut().insert(id, r);
+        },
+        |_, _, _, _| {},
+    )
+    .absolute()
+    .size_full()
 }
 
 /// The agent's icon on a `raised` tile, a shell's terminal without one.

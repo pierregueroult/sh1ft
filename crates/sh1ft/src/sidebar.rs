@@ -2,14 +2,19 @@
 //! the task needs from you.
 
 use gpui::{
-    Context, CursorStyle, FontWeight, Hsla, IntoElement, MouseButton, MouseDownEvent,
-    ParentElement, Pixels, Point, SharedString, Styled, div, prelude::*, px,
+    Bounds, BoxShadow, Context, CursorStyle, FontWeight, Hsla, IntoElement, MouseButton,
+    MouseDownEvent, ParentElement, Pixels, Point, SharedString, Styled, Transformation, canvas,
+    div, fill, point, prelude::*, px, radians, size,
 };
 
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
 use std::time::Instant;
 
 use crate::keymap::KeymapView;
-use crate::motion::{Arm, Tween};
+use crate::layout::Rect;
+use crate::motion::{Arm, Tracks, Tween};
 use crate::theme::{self, Chrome, KbdSize};
 use crate::topbar::{SIDEBAR_BUTTON, sidebar_button};
 use crate::window::WorkspaceWindow;
@@ -60,6 +65,42 @@ pub(crate) struct SidebarInput<'a> {
     /// The width drawn this frame, under `width` while it slides: the rows are clipped, never
     /// laid out again.
     pub drawn: f32,
+    /// The sections folding or unfolding, and the selection's highlight.
+    pub motion: SidebarMotion<'a>,
+}
+
+/// Each task row's bounds in the window at the last prepaint, by its task.
+pub(crate) type RowBounds = Rc<RefCell<HashMap<u64, Rect>>>;
+
+/// What moves in the sidebar this frame.
+pub(crate) struct SidebarMotion<'a> {
+    /// Each section toggled lately: whether it opened, and when.
+    pub folds: &'a HashMap<String, (bool, Instant)>,
+    pub now: Instant,
+    pub highlight: Highlight,
+}
+
+/// The selected row's card, painted under the rows so it slides from one to the next.
+#[derive(Clone, Default)]
+pub(crate) struct Highlight {
+    /// Its rect by list, in window coordinates.
+    pub tracks: Rc<RefCell<Tracks<Rect>>>,
+    pub rows: RowBounds,
+    pub selected: Option<u64>,
+    /// Set the frame the selection changed: the card slides there.
+    pub arm: Option<Arm>,
+}
+
+/// How far a section's fold is, while it plays: whether it opens, and its eased progress.
+/// `None` once done, and for a section never toggled, so nothing moves at launch.
+pub(crate) fn folding(
+    folds: &HashMap<String, (bool, Instant)>,
+    key: &str,
+    now: Instant,
+) -> Option<(bool, f32)> {
+    let &(opening, at) = folds.get(key)?;
+    (now.saturating_duration_since(at) < Arm::FOLD.dur)
+        .then(|| (opening, Arm::FOLD.progress(at, now)))
 }
 
 /// Whether a section or folder is open: as last toggled, else `default`.
@@ -89,16 +130,21 @@ pub(crate) fn sidebar(input: SidebarInput, cx: &mut Context<WorkspaceWindow>) ->
         keymap,
         width,
         drawn,
+        motion,
     } = input;
+    let highlight = motion.highlight.clone();
     // Under the default width the caps would squeeze the project name to a stub: the number
     // keys still work, and the palette shows them.
     let caps = width >= theme::SIDEBAR_WIDTH;
-    let (top, bottom) = tasks::tasks(workspace, open, keymap, caps, &c, cx);
+    let (top, bottom) = tasks::tasks(workspace, open, keymap, caps, &motion, &c, cx);
+    // Measured afresh on every paint, after the folds read a row's height: a row folded away
+    // leaves no bounds behind.
+    motion.highlight.rows.borrow_mut().clear();
     let docked = !bottom.is_empty();
     // What needs you and the shells scroll at the top; what works and has settled is docked at
     // the bottom, under a hairline above "New task", and scrolls on its own when it grows.
-    let top = list("list", top).flex_shrink();
-    let bottom = list("docked", bottom).flex_shrink();
+    let top = list("list", top, highlight.clone(), &c).flex_shrink();
+    let bottom = list("docked", bottom, highlight, &c).flex_shrink();
     let notice = notice.map(|(text, problems)| {
         div()
             .id("notice")
@@ -323,14 +369,62 @@ fn collapse_button(
 }
 
 /// A column of sections that scrolls when it runs out of room.
-fn list(id: &'static str, items: Vec<gpui::AnyElement>) -> gpui::Stateful<gpui::Div> {
+fn list(
+    id: &'static str,
+    items: Vec<gpui::AnyElement>,
+    highlight: Highlight,
+    c: &Chrome,
+) -> gpui::Stateful<gpui::Div> {
+    let (card, shadow) = (c.card, c.shadow);
+    // First, so it paints under the rows; it reads their bounds from this frame's prepaint.
+    let under = canvas(
+        |_, _, _| {},
+        move |_, _, window, _| {
+            let Some(row) = highlight
+                .selected
+                .and_then(|id| highlight.rows.borrow().get(&id).copied())
+            else {
+                return;
+            };
+            // Only the list whose visible part holds the row draws it.
+            let mask = window.content_mask().bounds;
+            let mid = point(px(row.x + row.w / 2.), px(row.y + row.h / 2.));
+            let mut tracks = highlight.tracks.borrow_mut();
+            if !mask.contains(&mid) {
+                tracks.retain(|key| key != id);
+                return;
+            }
+            let now = Instant::now();
+            let r = tracks.drive(id, row, now, highlight.arm);
+            if tracks.running(now) {
+                window.request_animation_frame();
+            }
+            let bounds = Bounds::new(point(px(r.x), px(r.y)), size(px(r.w), px(r.h)));
+            let radius = px(theme::RADIUS);
+            window.paint_shadows(
+                bounds,
+                radius.into(),
+                &[BoxShadow {
+                    color: shadow,
+                    offset: point(px(0.), px(1.)),
+                    blur_radius: px(1.),
+                    spread_radius: px(0.),
+                }],
+            );
+            window.paint_quad(fill(bounds, card).corner_radii(radius));
+        },
+    )
+    .absolute()
+    .size_full();
     div()
         .id(id)
+        .relative()
         .min_h_0()
         .flex()
         .flex_col()
         .gap(px(SECTION_GAP))
         .overflow_y_scroll()
+        .child(under)
         .children(items)
 }
 
@@ -370,7 +464,7 @@ pub(super) fn header(
     key: String,
     label: String,
     count: usize,
-    open: bool,
+    open: f32,
     c: &Chrome,
     cx: &mut Context<WorkspaceWindow>,
 ) -> impl IntoElement {
@@ -394,16 +488,16 @@ pub(super) fn icon(name: &'static str, size: f32, color: Hsla) -> impl IntoEleme
         .text_color(color)
 }
 
-pub(super) fn chevron(open: bool, color: Hsla) -> impl IntoElement {
-    icon(
-        if open {
-            "icons/caret-down.svg"
-        } else {
-            "icons/caret-right.svg"
-        },
-        12.,
-        color,
-    )
+/// A caret that turns from right to down as `open` goes from 0 to 1.
+pub(super) fn chevron(open: f32, color: Hsla) -> impl IntoElement {
+    gpui::svg()
+        .path("icons/caret-right.svg")
+        .flex_none()
+        .size(px(12.))
+        .text_color(color)
+        .with_transformation(Transformation::rotate(radians(
+            open * std::f32::consts::FRAC_PI_2,
+        )))
 }
 
 /// "New task", as Dia's: a label flush left, with the caps of the key that runs it.
@@ -434,7 +528,25 @@ fn new_tab(
 mod tests {
     use std::time::{Duration, Instant};
 
-    use super::{Slide, urgent};
+    use std::collections::HashMap;
+
+    use super::{Slide, folding, urgent};
+
+    #[test]
+    fn a_fold_animates_only_right_after_its_toggle() {
+        let t0 = Instant::now();
+        let mut folds = HashMap::new();
+        assert_eq!(folding(&folds, "working", t0), None, "never toggled: still");
+        folds.insert("working".to_owned(), (true, t0));
+        let (opening, t) = folding(&folds, "working", t0 + Duration::from_millis(80)).unwrap();
+        assert!(opening);
+        assert!(t > 0. && t < 1., "half way: {t}");
+        assert_eq!(
+            folding(&folds, "working", t0 + Duration::from_millis(200)),
+            None
+        );
+        assert_eq!(folding(&folds, "settled", t0), None);
+    }
 
     #[test]
     fn a_toggle_arms_the_sidebar_and_a_drag_does_not() {

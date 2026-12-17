@@ -7,7 +7,7 @@ use gpui::{
 
 mod motion;
 
-pub(crate) use motion::PaneMotion;
+pub(crate) use motion::{PaneMotion, reduce_motion};
 
 use std::time::Instant;
 
