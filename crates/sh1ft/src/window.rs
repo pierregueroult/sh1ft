@@ -1072,8 +1072,7 @@ impl WorkspaceWindow {
         let state = cx.try_global::<ConfigState>();
         let config = state.map_or(&defaults, |s| &s.config);
         let problems = state.map_or(0, |s| s.problems.len());
-        let keymap = KeymapView::from_config(config);
-        let entries = palette::entries(&self.workspace, &keymap, problems, &config.theme);
+        let entries = palette::entries(&self.workspace, problems, &config.theme);
         let (cwd, project) = palette::start_place(&self.workspace, &self.settings.home);
         let choice = palette::sources::agent_choice(cx).0;
         let launcher = PaletteState::new(entries)

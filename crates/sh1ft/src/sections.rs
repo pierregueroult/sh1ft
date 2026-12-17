@@ -251,7 +251,7 @@ pub(crate) fn focused_terminal<'a>(ws: &'a Workspace, tab: &Tab) -> Option<&'a P
 }
 
 /// A repository's name: its folder's, even at home; [`folder_label`] for a folder without one.
-fn repo_name(repo: &Path, home: Option<&Path>) -> String {
+pub(crate) fn repo_name(repo: &Path, home: Option<&Path>) -> String {
     let folder = repo_folder(repo);
     folder.file_name().map_or_else(
         || folder_label(Some(&folder), home),

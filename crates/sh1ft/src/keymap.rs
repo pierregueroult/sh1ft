@@ -392,8 +392,6 @@ pub struct KeymapView {
 }
 
 struct PrefixView {
-    /// As the chip shows it: `^A`.
-    label: String,
     /// As caps: `⌃` `A`.
     caps: Vec<String>,
     keys: Vec<(String, Command)>,
@@ -424,7 +422,6 @@ impl KeymapView {
                 (key.len(), !plain, key.clone())
             });
             PrefixView {
-                label: prefix_label(&p.trigger),
                 caps: key_parts(&p.trigger.to_gpui()),
                 keys,
             }
@@ -441,23 +438,6 @@ impl KeymapView {
             .iter()
             .find(|(_, c)| c == command)
             .map(|(key, _)| key.as_str())
-    }
-
-    /// `^A -  ⌘D`: the prefix key first in the prefix mode, then the cmd key.
-    pub fn binding(&self, command: &Command) -> Option<String> {
-        let prefix = self.prefix.as_ref().and_then(|p| {
-            p.key(command).map(|key| {
-                let key = if key.chars().count() == 1 {
-                    key.to_owned()
-                } else {
-                    key_label(key)
-                };
-                format!("{} {key}", p.label)
-            })
-        });
-        let cmd = self.cmd_key(command).map(key_label);
-        let both: Vec<String> = prefix.into_iter().chain(cmd).collect();
-        (!both.is_empty()).then(|| both.join("  "))
     }
 
     /// The caps of the one binding to show for `command`: in the prefix mode the prefix then its

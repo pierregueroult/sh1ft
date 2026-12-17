@@ -131,6 +131,9 @@ updated). Every key is optional, and each value is a color:
 | `shadow` | card shadow | `#00000080` | `#36334A1F` |
 | `projects` | list of project colors (below) | see §5 | see §5 |
 
+Decision made during implementation: the sidebar's selected row is drawn `card` with `shadow`,
+not `raised`; `raised` stays for the top-bar pill and the palette's selected row.
+
 `shadow` accepts `#rrggbbaa`, through a separate `parse_color_alpha` used only by the `ui` block
 (our call: `parse_color` and the terminal colors stay as they are).
 
@@ -254,6 +257,9 @@ On the left of the three lines, a 24 × 24 tile (radius 6, `raised`) holds the a
 | Any other agent | Phosphor "robot", in `muted` |
 | A shell (no agent) | Phosphor "terminal-window", in `muted` |
 
+Decision made during implementation: Codex uses Phosphor "brackets-curly", as Simple Icons no
+longer ships an OpenAI logo.
+
 The agent comes from `sections::agent_name`, keyed on the OSC 7501 `app`. The table maps that
 name to an icon, in one function next to `agent_name`.
 
@@ -335,6 +341,9 @@ project of the current task as subtitle ("in vaulnaire-booking").
   query as one argument after `--` (so a query starting with `-` is never read as an option;
   `launch_argv` quotes it). Which agents are on `PATH` is checked once per session, not on
   every opening.
+  Decision made during implementation: a query starting with `-` (`--help me`) is refused
+  with a message instead, as the agents do not document `--` as the end of their options
+  (Review Focus item 3).
 - The new task is focused. Its title follows the agent's OSC 7501 status as usual.
 
 **Actions on a task.** `Tab` on a task row scopes the palette to that task: a chip with the
@@ -343,7 +352,7 @@ task's title appears before the input. The list becomes its actions, each with k
 - Review the diff (opens the diff pane, as the sidebar's "diff");
 - Open the merge request, when one is already recorded for the task's terminal
   (`record_mr`, lot 1); no lookup from the scoped list, so the list never changes under you;
-- Reply to the agent (focuses its pane);
+- Reply to the agent (focuses its pane), when the task has an agent;
 - Shelve the task;
 - Close the task.
 

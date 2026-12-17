@@ -272,7 +272,7 @@ pub fn set_dark(cx: &mut App, dark: bool) {
 }
 
 /// The window behind the terminals: always opaque, whatever the config.
-pub fn window_background(_config: &Config) -> WindowBackgroundAppearance {
+pub fn window_background() -> WindowBackgroundAppearance {
     WindowBackgroundAppearance::Opaque
 }
 
@@ -443,9 +443,6 @@ mod tests {
 
     #[test]
     fn the_window_is_always_opaque() {
-        assert_eq!(
-            window_background(&Config::default()),
-            WindowBackgroundAppearance::Opaque
-        );
+        assert_eq!(window_background(), WindowBackgroundAppearance::Opaque);
     }
 }

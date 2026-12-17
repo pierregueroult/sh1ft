@@ -18,9 +18,11 @@ pub(crate) use view::{Around, overlay};
 use crate::appearance::AppearanceMode;
 use crate::diff::diff_target;
 use crate::fuzzy;
-use crate::keymap::{Command, KeymapView, command};
+use crate::keymap::{Command, command};
 use crate::panebar::bar_text;
-use crate::sections::{agent_pane, focused_terminal, recorded_mr, task_sections, task_title};
+use crate::sections::{
+    agent_pane, focused_terminal, recorded_mr, repo_name, task_sections, task_title,
+};
 use crate::tab::Tab;
 use crate::window::RestorePane;
 use crate::workspace::{Pane, Workspace, now_ms};
@@ -31,7 +33,6 @@ pub enum Entry {
     Action {
         name: &'static str,
         label: String,
-        binding: Option<String>,
         run: Command,
     },
     /// An open task.
@@ -40,6 +41,8 @@ pub enum Entry {
         title: String,
         /// Its project's folder name.
         folder: Option<String>,
+        /// Its repository's name, the one its row shows: a worktree's differs from its folder.
+        repo: Option<String>,
         /// The branch its checkout is on.
         branch: Option<String>,
     },
@@ -153,9 +156,10 @@ impl Entry {
             Entry::Tab {
                 title,
                 folder,
+                repo,
                 branch,
                 ..
-            } => [Some(title), folder.as_ref(), branch.as_ref()]
+            } => [Some(title), folder.as_ref(), repo.as_ref(), branch.as_ref()]
                 .into_iter()
                 .flatten()
                 .map(String::as_str)
@@ -275,18 +279,12 @@ pub(crate) const ACTIONS: [(&str, &str); 29] = [
 /// order with their actions, every pane of every task, then the commands: actions, the appearance modes (only for a
 /// light/dark pair, the only theme they pick a side of), the shelf's chips to restore, then the
 /// config.
-pub fn entries(
-    workspace: &Workspace,
-    keymap: &KeymapView,
-    problems: usize,
-    theme: &ThemeChoice,
-) -> Vec<Entry> {
+pub fn entries(workspace: &Workspace, problems: usize, theme: &ThemeChoice) -> Vec<Entry> {
     let actions = ACTIONS.iter().filter_map(|&(name, label)| {
         let run = command(&BindAction::Action(name.into(), None))?;
         Some(Entry::Action {
             name,
             label: label.into(),
-            binding: keymap.binding(&run),
             run,
         })
     });
@@ -300,7 +298,6 @@ pub fn entries(
             Entry::Action {
                 name: "restore_pane",
                 label: format!("Restore Pane: {}", bar_text(workspace, &leaf, now).title),
-                binding: keymap.binding(&run),
                 run,
             }
         })
@@ -340,9 +337,9 @@ pub fn entries(
 }
 
 /// A task's row, then its actions: Open the merge request only when one is recorded for the
-/// terminal its row speaks for, so the scoped list never changes under the user; Shelve only
-/// with more than one pane in view. The row's folder is its project's, else the folder of the
-/// task's focused terminal.
+/// terminal its row speaks for, so the scoped list never changes under the user; Reply to the
+/// agent only when the task has one; Shelve only with more than one pane in view. The row's
+/// folder is its project's, else the folder of the task's focused terminal.
 fn task_entries(ws: &Workspace, tab: &Tab) -> Vec<Entry> {
     let pane = agent_pane(ws, tab).or_else(|| focused_terminal(ws, tab));
     let project = pane.and_then(|p| p.project.as_ref());
@@ -354,9 +351,12 @@ fn task_entries(ws: &Workspace, tab: &Tab) -> Vec<Entry> {
         id: tab.id,
         title: task_title(ws, tab),
         folder,
+        repo: project.map(|p| repo_name(&p.repo, None)),
         branch: project.and_then(|p| p.branch.clone()),
     };
     let has_mr = recorded_mr(ws, tab).is_some();
+    // A shell task has no agent to reply to.
+    let has_agent = agent_pane(ws, tab).is_some();
     // Shelving minimizes the focused pane, which the last pane in view never is.
     let can_shelve = tab.visible().len() > 1;
     let actions = [
@@ -369,6 +369,7 @@ fn task_entries(ws: &Workspace, tab: &Tab) -> Vec<Entry> {
     .into_iter()
     .filter(|a| has_mr || *a != TaskAction::OpenMr)
     .filter(|a| can_shelve || *a != TaskAction::Shelve)
+    .filter(|a| has_agent || *a != TaskAction::ReplyToAgent)
     .map(|action| Entry::TaskAction {
         task: tab.id,
         action,
@@ -932,12 +933,18 @@ mod tests {
     use sh1ft_config::{Config, KeymapMode};
 
     use super::*;
+    use crate::keymap::KeymapView;
 
-    fn binding_of(entries: &[Entry], wanted: &str) -> Option<String> {
+    /// The caps the launcher draws for action `wanted`.
+    fn caps_of(entries: &[Entry], keymap: &KeymapView, wanted: &str) -> Option<Vec<String>> {
         entries.iter().find_map(|e| match e {
-            Entry::Action { name, binding, .. } if *name == wanted => binding.clone(),
+            Entry::Action { name, run, .. } if *name == wanted => keymap.caps(run),
             _ => None,
         })
+    }
+
+    fn strings(caps: &[&str]) -> Option<Vec<String>> {
+        Some(caps.iter().map(|&c| c.to_owned()).collect())
     }
 
     #[test]
@@ -946,46 +953,41 @@ mod tests {
             keymap: KeymapMode::Prefix,
             ..Config::default()
         };
-        let list = entries(
-            &Workspace::default(),
-            &KeymapView::from_config(&config),
-            0,
-            &Config::default().theme,
+        let keymap = KeymapView::from_config(&config);
+        let list = entries(&Workspace::default(), 0, &Config::default().theme);
+        assert_eq!(
+            caps_of(&list, &keymap, "split_right"),
+            strings(&["⌃", "A", "-"]),
+            "the prefix then its key"
         );
-        let split = binding_of(&list, "split_right").unwrap();
-        assert!(split.contains("^A -"), "{split}");
-        assert!(split.contains("⌘D"), "{split}");
         config.keymap = KeymapMode::Default;
-        let list = entries(
-            &Workspace::default(),
-            &KeymapView::from_config(&config),
-            0,
-            &Config::default().theme,
+        let keymap = KeymapView::from_config(&config);
+        let list = entries(&Workspace::default(), 0, &Config::default().theme);
+        assert_eq!(caps_of(&list, &keymap, "split_right"), strings(&["⌘", "D"]));
+        assert_eq!(
+            caps_of(&list, &keymap, "split_down"),
+            strings(&["⇧", "⌘", "D"])
         );
-        assert_eq!(binding_of(&list, "split_right").as_deref(), Some("⌘D"));
-        assert_eq!(binding_of(&list, "split_down").as_deref(), Some("⇧⌘D"));
     }
 
     #[test]
     fn config_entries_and_problems_only_when_there_are_some() {
-        let keymap = KeymapView::from_config(&Config::default());
-        let list = entries(&Workspace::default(), &keymap, 0, &Config::default().theme);
+        let list = entries(&Workspace::default(), 0, &Config::default().theme);
         assert!(list.contains(&Entry::OpenConfig));
         assert!(!list.iter().any(|e| matches!(e, Entry::Problems(_))));
-        let list = entries(&Workspace::default(), &keymap, 2, &Config::default().theme);
+        let list = entries(&Workspace::default(), 2, &Config::default().theme);
         assert!(list.contains(&Entry::Problems(2)));
     }
 
     #[test]
     fn appearance_commands_need_a_pair() {
-        let keymap = KeymapView::from_config(&Config::default());
         let mut ws = Workspace::default();
         ws.appearance = AppearanceMode::Dark;
         let pair = ThemeChoice::LightDark {
             light: "sh1ft-light".into(),
             dark: "sh1ft-dark".into(),
         };
-        let shown: Vec<(String, bool)> = entries(&ws, &keymap, 0, &pair)
+        let shown: Vec<(String, bool)> = entries(&ws, 0, &pair)
             .into_iter()
             .filter_map(|e| match e {
                 Entry::Appearance { mode, active } => Some((appearance_label(mode), active)),
@@ -1002,7 +1004,7 @@ mod tests {
         );
         let single = ThemeChoice::Single("catppuccin-mocha".into());
         assert!(
-            !entries(&ws, &keymap, 0, &single)
+            !entries(&ws, 0, &single)
                 .iter()
                 .any(|e| matches!(e, Entry::Appearance { .. }))
         );
@@ -1217,19 +1219,18 @@ mod tests {
         ws.move_leaf("b", here);
         ws.minimize_focused();
         let keymap = KeymapView::from_config(&Config::default());
-        let list = entries(&ws, &keymap, 0, &Config::default().theme);
+        let list = entries(&ws, 0, &Config::default().theme);
         let restore = list.iter().find_map(|e| match e {
             Entry::Action {
                 name: "restore_pane",
                 label,
-                binding,
                 run,
-            } => Some((label.clone(), binding.clone(), run.clone())),
+            } => Some((label.clone(), run.clone())),
             _ => None,
         });
-        let (label, binding, run) = restore.expect("a restore entry");
+        let (label, run) = restore.expect("a restore entry");
         assert!(label.starts_with("Restore Pane: "), "{label}");
-        assert_eq!(binding.as_deref(), Some("⌥⌘1"));
+        assert_eq!(keymap.caps(&run), strings(&["⌥", "⌘", "1"]));
         assert!(matches!(run, Command::Action(a) if a.partial_eq(&crate::window::RestorePane(0))));
         let labels: Vec<String> = list.iter().map(Entry::text).collect();
         for wanted in ["Fill Pane", "Add Pane", "Minimize Pane"] {
@@ -1239,13 +1240,7 @@ mod tests {
 
     #[test]
     fn typing_filters_and_moving_wraps() {
-        let keymap = KeymapView::from_config(&Config::default());
-        let mut p = Palette::new(entries(
-            &Workspace::default(),
-            &keymap,
-            0,
-            &Config::default().theme,
-        ));
+        let mut p = Palette::new(entries(&Workspace::default(), 0, &Config::default().theme));
         p.type_text("split r");
         assert!(matches!(
             p.chosen(),
@@ -1266,8 +1261,7 @@ mod tests {
     }
 
     fn launcher(ws: &Workspace) -> Palette {
-        let keymap = KeymapView::from_config(&Config::default());
-        Palette::new(entries(ws, &keymap, 0, &Config::default().theme))
+        Palette::new(entries(ws, 0, &Config::default().theme))
     }
 
     fn group_names(p: &Palette) -> Vec<Group> {
@@ -1473,7 +1467,6 @@ mod tests {
             actions,
             [
                 (id, TaskAction::ReviewDiff),
-                (id, TaskAction::ReplyToAgent),
                 (id, TaskAction::Shelve),
                 (id, TaskAction::Close),
             ]
@@ -1542,7 +1535,6 @@ mod tests {
             [
                 TaskAction::ReviewDiff,
                 TaskAction::OpenMr,
-                TaskAction::ReplyToAgent,
                 TaskAction::Close,
             ]
         );
@@ -1657,6 +1649,56 @@ mod tests {
         let mut p = launcher(&ws);
         p.type_text("marnegrise");
         assert_eq!(found(&p, Group::Tasks).len(), 1, "{:?}", p.groups());
+    }
+
+    /// The row shows the repository's name, not the worktree's folder: typing it finds the task.
+    #[test]
+    fn a_worktree_task_matches_its_repository_name() {
+        let mut ws = three_tasks();
+        ws.panes
+            .iter_mut()
+            .find(|p| p.address == "a")
+            .unwrap()
+            .project = Some(crate::sections::Project {
+            checkout: "/w/feat-rooms".into(),
+            repo: "/r/vaulnaire/.git".into(),
+            branch: Some("feat/rooms".into()),
+        });
+        let mut p = launcher(&ws);
+        p.type_text("vaulnaire");
+        assert_eq!(found(&p, Group::Tasks).len(), 1, "{:?}", p.groups());
+    }
+
+    /// A shell task has no agent to reply to; a task with one does.
+    #[test]
+    fn reply_to_the_agent_needs_an_agent() {
+        use sh1ft_hc::{CoreEvent, Status, TerminalInfo};
+        let actions_of = |ws: &Workspace, address: &str| {
+            let mut p = launcher(ws);
+            select_task(&mut p, task_of(ws, address));
+            p.tab();
+            p.shown()
+                .into_iter()
+                .filter_map(|e| match e {
+                    Entry::TaskAction { action, .. } => Some(*action),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut ws = three_tasks();
+        assert!(!actions_of(&ws, "a").contains(&TaskAction::ReplyToAgent));
+        ws.apply(&CoreEvent::Snapshot(vec![TerminalInfo {
+            address: "a".into(),
+            state: "live".into(),
+            cwd: Some("/tmp".into()),
+            status: Some(Status {
+                state: "working".into(),
+                app: "claude-code".into(),
+                ..Status::default()
+            }),
+            ..TerminalInfo::default()
+        }]));
+        assert!(actions_of(&ws, "a").contains(&TaskAction::ReplyToAgent));
     }
 
     #[test]

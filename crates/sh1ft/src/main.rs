@@ -3,7 +3,6 @@ use gpui::{
     size,
 };
 use sh1ft::app::Root;
-use sh1ft::appearance::ConfigState;
 
 fn main() {
     Application::new()
@@ -35,9 +34,7 @@ fn main() {
                         px(sh1ft::theme::TRAFFIC_LIGHTS.1),
                     )),
                 }),
-                window_background: sh1ft::appearance::window_background(
-                    &cx.global::<ConfigState>().config,
-                ),
+                window_background: sh1ft::appearance::window_background(),
                 ..Default::default()
             };
             cx.open_window(options, |window, cx| cx.new(|cx| Root::new(window, cx)))

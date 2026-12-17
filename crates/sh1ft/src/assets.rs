@@ -16,11 +16,10 @@ macro_rules! icons {
     };
 }
 
-const ICONS: [(&str, &str); 21] = icons![
+const ICONS: [(&str, &str); 19] = icons![
     "caret-down",
     "caret-right",
     "coffee",
-    "copy",
     "corners-in",
     "corners-out",
     "dots-six-vertical",
@@ -33,7 +32,6 @@ const ICONS: [(&str, &str); 21] = icons![
     "git-branch",
     "git-pull-request",
     "git-diff",
-    "arrow-bend-up-left",
     "archive",
     "brackets-curly",
     "agents/claude",
