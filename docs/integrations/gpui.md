@@ -118,11 +118,14 @@ Not covered yet: IME, grapheme clusters under mode 2027.
   and `+ Add` show their bindings' caps too (`theme::kbd`). A task keeps its number while it moves between sections.
   `sidebar::drawn` lists the rows the sidebar draws, for tests: it and the render walk the
   sections apart, and a unit test holds them together.
-- The traffic band (40 px) shows the mark (`assets/brand/sh1ft-mark.svg`, a key cap holding the
-  shift arrow, 16 px in `accent`), 6 px, then "sh1ft" at 13 px semibold in `text`, in a 16 px
-  row 12 px right of the last traffic light and centered on them (`theme::TRAFFIC_LIGHTS_RIGHT`,
-  `TRAFFIC_LIGHTS_MIDDLE`, from the buttons' Accessibility frames on macOS 26: 16 × 16, one
-  every 23 points). The mark sits at whole pixels (left 89, top 16).
+- The traffic band (40 px) shows the app's tile (`assets/brand/sh1ft-mark.svg`, the app icon
+  flattened for 20 px: ink ground, cream key cap, hollow Shift arrow, in its own colors), 8 px,
+  then "sh1ft" at 15 px bold in `text`, in a 20 px row 14 px right of the last traffic light and
+  centered on them (`theme::TRAFFIC_LIGHTS_RIGHT`, `TRAFFIC_LIGHTS_MIDDLE`, from the buttons'
+  Accessibility frames on macOS 26: 16 × 16, one every 23 points). The tile sits at whole
+  pixels (left 91, top 14). It is drawn with `img()`, not `svg()`: `svg()` paints an SVG as a
+  mask in one color, `img()` rasterizes it with resvg at twice its size and keeps its colors.
+  GPUI 0.2.2 has no letter spacing, so the name keeps the font's own.
 - The sidebar's footer holds only "New task".
 - A new agent stays in attention, "New", while it is idle and has never run a
   turn since its pane appeared (`Pane::worked`, set by a `working`, `done` or `error` status,

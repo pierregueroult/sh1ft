@@ -55,12 +55,14 @@ pub const TRAFFIC_LIGHTS_RIGHT: f32 =
     TRAFFIC_LIGHTS.0 - 1. + 2. * TRAFFIC_LIGHT_STEP + TRAFFIC_LIGHT;
 /// The traffic lights' vertical center, from the window's top.
 pub const TRAFFIC_LIGHTS_MIDDLE: f32 = TRAFFIC_LIGHTS.1 - 1. + TRAFFIC_LIGHT / 2.;
-/// The brand (mark, then name) in the traffic band: this far right of the last traffic light.
-pub const BRAND_GAP: f32 = 12.;
-/// The brand's row height, and the mark's size.
-pub const BRAND_ROW: f32 = 16.;
-/// The space between the mark and the name.
-pub const BRAND_MARK_GAP: f32 = 6.;
+/// The brand (tile, then name) in the traffic band: this far right of the last traffic light.
+pub const BRAND_GAP: f32 = 14.;
+/// The brand tile's side, and the name's line height.
+pub const BRAND_TILE: f32 = 20.;
+/// The space between the tile and the name.
+pub const BRAND_NAME_GAP: f32 = 8.;
+/// The name's text size.
+pub const BRAND_NAME: f32 = 15.;
 
 /// Overlays come and go in this long, eased by [`ease`].
 pub const OVERLAY_MS: Duration = Duration::from_millis(120);

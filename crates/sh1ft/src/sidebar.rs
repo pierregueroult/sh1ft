@@ -145,32 +145,31 @@ pub(crate) fn sidebar(input: SidebarInput, cx: &mut Context<WorkspaceWindow>) ->
         )
 }
 
-/// The mark, in the accent, then "sh1ft", right of the traffic lights and centered on them.
+/// The app's tile, in its own colors, then "sh1ft", right of the traffic lights and centered
+/// on them. The tile is an image, not an `svg()`: `svg()` would tint it with one color.
 fn brand(c: &Chrome) -> impl IntoElement {
     div()
         .absolute()
         .left(px(theme::TRAFFIC_LIGHTS_RIGHT + theme::BRAND_GAP))
-        .top(px(theme::TRAFFIC_LIGHTS_MIDDLE - theme::BRAND_ROW / 2.))
-        .h(px(theme::BRAND_ROW))
+        .top(px(theme::TRAFFIC_LIGHTS_MIDDLE - theme::BRAND_TILE / 2.))
+        .h(px(theme::BRAND_TILE))
         .flex()
         .flex_row()
         .items_center()
-        .gap(px(theme::BRAND_MARK_GAP))
+        .gap(px(theme::BRAND_NAME_GAP))
         .child(
-            gpui::svg()
+            gpui::img(crate::assets::MARK)
                 .debug_selector(|| "brand-mark".into())
-                .path(crate::assets::MARK)
                 .flex_none()
-                .size(px(theme::BRAND_ROW))
-                .text_color(c.accent),
+                .size(px(theme::BRAND_TILE)),
         )
         .child(
             div()
                 .debug_selector(|| "brand-name".into())
                 .whitespace_nowrap()
-                .text_size(px(theme::TEXT_BODY))
-                .line_height(px(theme::BRAND_ROW))
-                .font_weight(FontWeight::SEMIBOLD)
+                .text_size(px(theme::BRAND_NAME))
+                .line_height(px(theme::BRAND_TILE))
+                .font_weight(FontWeight::BOLD)
                 .text_color(c.text)
                 .child("sh1ft"),
         )

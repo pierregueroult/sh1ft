@@ -1787,17 +1787,17 @@ fn an_empty_sidebar_keeps_its_sections_and_names_the_app(cx: &mut TestAppContext
         cx.debug_bounds("empty-section:working").is_some(),
         "No agent working"
     );
-    // The mark first, 16 px at whole pixels, then the name 6 px after it.
+    // The tile first, 20 px square at whole pixels, then the name 8 px after it.
     let mark = cx.debug_bounds("brand-mark").expect("the app's mark");
     let left = theme::TRAFFIC_LIGHTS_RIGHT + theme::BRAND_GAP;
     assert_eq!(mark.left(), px(left), "{mark:?}");
-    assert_eq!(mark.size.width, px(theme::BRAND_ROW), "{mark:?}");
-    assert_eq!(mark.size.height, px(theme::BRAND_ROW), "{mark:?}");
+    assert_eq!(mark.size.width, px(theme::BRAND_TILE), "{mark:?}");
+    assert_eq!(mark.size.height, px(theme::BRAND_TILE), "{mark:?}");
     assert_eq!(f32::from(mark.top()).fract(), 0., "{mark:?}");
     let name = cx.debug_bounds("brand-name").expect("the app's name");
     assert_eq!(
         name.left(),
-        px(left + theme::BRAND_ROW + theme::BRAND_MARK_GAP),
+        px(left + theme::BRAND_TILE + theme::BRAND_NAME_GAP),
         "{name:?}"
     );
     for part in [mark, name] {

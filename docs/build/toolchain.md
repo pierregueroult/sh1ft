@@ -57,7 +57,14 @@ of `sh1ft-hc` and `sh1ft` use that binary, or the one named by `SH1FT_TEST_HC_BI
   `metal shader compilation failed ... unable to find utility "metal"`. With Xcode selected but
   the component missing: `cannot execute tool 'metal' due to missing Metal Toolchain`.
 - The app icon is committed, not built: `crates/sh1ft/resources/AppIcon.icns`, drawn from
-  `AppIcon.svg` next to it. To redraw it: `magick -background none AppIcon.svg master.png`
-  (ImageMagick's own SVG renderer is enough), each iconset size (16, 32, 128, 256, 512 and
-  their `@2x`) with `magick master.png -resize NxN PNG32:AppIcon.iconset/icon_NxN.png`, then
-  `iconutil -c icns AppIcon.iconset`. The PNGs are not committed.
+  `AppIcon.svg` next to it. Render it with a browser engine: ImageMagick's own SVG renderer
+  (MSVG) does not draw its gradients and drop shadow, and `qlmanage -t` draws them but flattens
+  the transparent corners on white. Headless Chrome keeps both: for each size N in 16, 32, 64,
+  128, 256, 512 and 1024, write an `index.html` holding only
+  `<img src="file:///.../AppIcon.svg" width=N height=N>` (`body { margin: 0 }`), then run
+  `"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" --headless --hide-scrollbars
+  --force-device-scale-factor=1 --default-background-color=00000000
+  --allow-file-access-from-files --screenshot=$PWD/N.png --window-size=N,N file://$PWD/index.html`.
+  Copy each into `AppIcon.iconset/` as `icon_NxN.png` (16 to 512) and as the `@2x` of the size
+  half as large (32 to 1024), then `iconutil -c icns AppIcon.iconset`. Check a corner pixel is
+  transparent. The PNGs are not committed.

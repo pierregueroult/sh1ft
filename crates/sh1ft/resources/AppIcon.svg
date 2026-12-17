@@ -1,8 +1,15 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
-  <rect x="100" y="100" width="824" height="824" rx="185" fill="#1f1e27"/>
-  <g transform="translate(265 265) scale(20.5833)" fill="none">
-    <rect x="2.75" y="2.75" width="18.5" height="18.5" rx="5" stroke="#8cc3cc" stroke-width="1.5"/>
-    <path d="M12 6 17.25 11.5H13.5V16h-3v-4.5H6.75Z" fill="#8cc3cc"/>
-    <path d="M9.25 17.25h5.5" stroke="#8cc3cc" stroke-width="1.5" stroke-linecap="round"/>
+  <defs>
+    <linearGradient id="ground" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#34323f"/><stop offset="1" stop-color="#15141b"/></linearGradient>
+    <linearGradient id="cap-side" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#d6d0ca"/><stop offset="1" stop-color="#aaa39c"/></linearGradient>
+    <linearGradient id="cap-top" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#ffffff"/><stop offset="1" stop-color="#e9e5e1"/></linearGradient>
+    <filter id="drop" x="-20%" y="-20%" width="140%" height="150%"><feDropShadow dx="0" dy="22" stdDeviation="22" flood-color="#000" flood-opacity="0.45"/></filter>
+  </defs>
+  <rect x="100" y="100" width="824" height="824" rx="185" fill="url(#ground)"/>
+  <g filter="url(#drop)">
+    <rect x="268" y="296" width="488" height="476" rx="112" fill="url(#cap-side)"/>
+    <rect x="300" y="262" width="424" height="416" rx="92" fill="url(#cap-top)"/>
   </g>
+  <rect x="300" y="262" width="424" height="416" rx="92" fill="none" stroke="#ffffff" stroke-width="4" opacity="0.9"/>
+  <path d="M512 335 L666 481 H582 V605 H442 V481 H358 Z" fill="none" stroke="#286983" stroke-width="38" stroke-linejoin="round"/>
 </svg>

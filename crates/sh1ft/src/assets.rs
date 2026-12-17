@@ -38,7 +38,8 @@ const ICONS: [(&str, &str); 19] = icons![
     "agents/mistralai",
 ];
 
-/// The app's own mark: a key cap holding the shift arrow, drawn for sh1ft.
+/// The app's own mark: the app icon flattened for 20 px, a key cap holding the Shift arrow on
+/// an ink tile, in its own colors.
 pub(crate) const MARK: &str = "brand/sh1ft-mark.svg";
 const MARK_SVG: &str = include_str!("../assets/brand/sh1ft-mark.svg");
 
