@@ -77,7 +77,7 @@ and others read `XDG_CONFIG_HOME`: to check before setting them.
   `[[ "$TERM_PROGRAM" == "ghostty" ]] && exec tmux new-session`. Such a profile tells sh1ft apart
   with `SH1FT_TERMINAL=1`, which sh1ft sets on every shell it opens:
   `[[ -z "$SH1FT_TERMINAL" ]]`.
-- Every shell sh1ft opens (new tab, split, pin recipe) also gets the local API's variables
+- Every shell sh1ft opens (new task, split, `+ Add`) also gets the local API's variables
   (`api::shell_env`): `SH1FT_SOCKET` (`<run folder>/api.sock`), `SH1FT_TOKEN` (32 random bytes
   in hex, its own) and `PATH=<run folder>/bin:<login PATH>`. At launch sh1ft links
   `<run folder>/bin/sh1ft` to `Contents/Helpers/bin/sh1ft-cli`, or to `sh1ft-cli` beside the
@@ -140,7 +140,7 @@ Decision [0005](../../architecture/decisions/0005-quitting-stops-the-terminals.m
   `server.stop`, then it waits for the core to hang up. `server.stop` alone would park kept
   terminals (sh1ft's shells are `keep: true`) and the next start would give them new shells.
 - A terminal the window already removed answers `not_found`: that counts as stopped.
-- Once the stop has begun the window starts no terminal (new tab, split, pin recipe): one
+- Once the stop has begun the window starts no terminal (new task, split, `+ Add`): one
   created after `terminal.list` would be parked by `server.stop` and come back at the next start.
 - After a clean stop, sh1ft writes `clean-quit` in the run folder (`core::run_dir`, the socket's
   folder). The next launch takes it (`core::take_clean_quit`) and drops the terminals saved in

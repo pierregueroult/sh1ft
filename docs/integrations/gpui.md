@@ -95,20 +95,35 @@ Not covered yet: IME, grapheme clusters under mode 2027.
 
 ## Sidebar (`crates/sh1ft/src/sidebar/`)
 
-- Two views on one switch: terminals by folder (a git checkout groups under its repository) and
-  agents by what they need (`sections::section`: attention, working, settled). A folded folder
-  shows the most urgent dot inside.
+- One row per task (`sidebar/tasks.rs`), sorted by what it needs (`sections::task_sections`):
+  "Needs you" and "Shells" on top, "Working" and "Settled" docked at the bottom, each folding
+  (Settled folded by default; folding is saved in `ui.json`). A task goes where its most urgent
+  agent goes, a shelved pane included; a task with no agent is a shell. A row has three lines:
+  the repository, the state and the task's `⌘<n>`; the title; the branch or folder, one fact
+  (`N panes`, `MR !N`) and the agent's name. A task keeps its number while it moves between
+  sections. `sidebar::drawn` lists the rows the sidebar draws, for tests: it and the render
+  walk the sections apart, and a unit test holds them together.
 - An agent done or failed while on another pane stays in attention until its pane is focused
   with the window in front (`Workspace::mark_seen`). While the window is away, macOS gets a
   notification, and the Dock badge counts the agents waiting.
-- Pins (`pins.rs`, `sidebar/pins.rs`): a pin is a recipe, the focused program's argv (from the
-  core's `foreground`, unless it is the terminal's own shell) and its folder, run as
-  `$SHELL -l -c '<quoted argv>'`. Its terminal leaves the tab list; tiles above the switch share
-  their row, 4 at most. Closing a pin only leaves it; a click on a stopped pin runs the recipe
-  again. Pins are saved in `ui.json`.
 - Keep Awake (`awake.rs`, `macos::SleepHold`): IOKit power assertions named "sh1ft". Auto holds
   idle system sleep while a pane reports `working`; On also holds the display. macOS drops them
   when the app ends. The mode is saved in `ui.json`.
+
+## Panes (`panes.rs`, `panebar.rs`, `topbar.rs`)
+
+- Each pane is a card with its own bar: grip, title, a muted line, the diff's counts and file
+  arrows, then fill, minimize and close. The muted line is the agent's state and age, the diff's
+  base, the file nvim opened, or a shell's folder label (`~` for the home folder, else the
+  folder's name), not the spec's `in this worktree`.
+- A bar never overflows its card (`panes::bar_fit`): the title always shows, cut short but never
+  under 40 px. As the card narrows, the grip goes first, then the diff's counts, then its file
+  arrows (all of them fit from about 170 px for a shell, 280 px for a diff). Under 148 px the bar
+  clips what is left.
+- The focused card wears the accent ring only while the task shows more than one card: a lone
+  pane, or one filling the task, has the plain edge.
+- The top bar holds the task's title chip, the shelf's chips (with the other panes while one
+  fills the task) and `+ Add`.
 
 ## Keyboard modes, palette and modal keys (`crates/sh1ft/src/window.rs`, `keymap.rs`)
 

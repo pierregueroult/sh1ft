@@ -103,16 +103,22 @@ applies nothing; the other files still apply.
 shelf, 1 to 9) and `["send_text", "..."]` (JSON escapes).
 
 - `add_pane` opens the palette in its Add mode (the top bar's `+ Add` does the same): the diff
-  of the task's agent in view (else of a terminal in view; absent without one), `nvim` and a
+  of a terminal in view that has a folder (the task's agent, else the focused terminal, else the
+  first terminal in view, each only if it has a folder; absent without one), `nvim` and a
   `Shell` right of the focused pane (a diff pane too) in its terminal's folder, then every
   terminal of the other tasks (its title, then its task's): picking one moves it into this
   task with its diff pane, and a task left with no pane goes.
 - `minimize_pane` takes the focused pane to the task's shelf, in the top bar; its terminal keeps
-  running. The last pane in view stays.
+  running. The last pane in view stays. Closing the last pane in view brings the first shelved
+  pane back in its place (`Tab::forget`).
 - `restore_pane` brings a shelf chip's pane back where it was, focused. While a pane fills the
   task (`zoom`, `Fill Pane` in the palette), the other panes show as chips after the shelf's:
   restoring one ends the fill and focuses it. The palette lists each chip as `Restore Pane:
   <title>`.
+- Restoring is exact only when the pane's neighbour was a single pane. When it was a split, the
+  pane comes back beside that split's first pane alone, in the same direction and side, so the
+  tree can differ from before; when that pane is gone, it comes back right of the focused pane.
+  Panes brought back in another order than they left can land elsewhere too.
 
 Pins and the sidebar's Terminals/Agents switch are gone. `ui.json`, where the window keeps its
 tabs, is at version 3; a version 2 file still loads: a pin whose terminal was running is an
@@ -157,7 +163,7 @@ ignored but kept. The saved side is read before the first frame.
 | `cmd-ctrl-<arrow>` | resize |
 | `cmd-shift-enter` | fill: the focused pane takes the task, again to undo (`Fill Pane`) |
 | `cmd-shift-]`, `cmd-shift-[`, `ctrl-tab`, `ctrl-shift-tab` | next / previous tab |
-| `cmd-1` .. `cmd-9` | go to tab |
+| `cmd-1` .. `cmd-9` | go to the task holding that number |
 | `cmd-f` / `cmd-shift-c` / `cmd-shift-p` | search / copy mode / palette |
 | `cmd-c` / `cmd-v` | copy / paste |
 | `cmd-,` / `cmd-shift-,` / `cmd-q` | settings / reload config / quit |

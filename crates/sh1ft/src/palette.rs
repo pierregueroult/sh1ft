@@ -187,7 +187,6 @@ pub fn add_entries(ws: &Workspace, now_ms: u64) -> Vec<Entry> {
     let tab = ws.selected_tab();
     let diff = tab
         .and_then(|t| visible_terminal(ws, t))
-        .filter(|p| p.cwd.is_some())
         .map(|p| Entry::AddDiff {
             terminal: p.address.clone(),
         });
@@ -217,15 +216,21 @@ pub fn add_entries(ws: &Workspace, now_ms: u64) -> Vec<Entry> {
         .collect()
 }
 
-/// The terminal whose diff `+ Add` offers, among those in view: the task's agent, else the
-/// focused terminal ([`Workspace::tab_pane`]'s order), else the first one in view.
+/// The terminal whose diff `+ Add` offers, among those in view with a folder (a diff needs
+/// one): the task's agent, else the focused terminal ([`Workspace::tab_pane`]'s order), else the
+/// first one in view.
 fn visible_terminal<'a>(ws: &'a Workspace, tab: &Tab) -> Option<&'a Pane> {
     let visible = tab.visible();
-    let shown = |p: &&Pane| visible.contains(&p.address.as_str());
+    let usable = |p: &&Pane| visible.contains(&p.address.as_str()) && p.cwd.is_some();
     agent_pane(ws, tab)
-        .filter(shown)
-        .or_else(|| ws.tab_pane(tab).filter(shown))
-        .or_else(|| visible.iter().find_map(|leaf| ws.pane(leaf)))
+        .filter(usable)
+        .or_else(|| ws.tab_pane(tab).filter(usable))
+        .or_else(|| {
+            visible
+                .iter()
+                .filter_map(|leaf| ws.pane(leaf))
+                .find(|p| p.cwd.is_some())
+        })
 }
 
 /// What the command list is for.
@@ -870,6 +875,35 @@ mod tests {
                 terminal: "a".into()
             },
             "a shelved agent gives way to a terminal in view"
+        );
+    }
+
+    #[test]
+    fn the_diff_entry_skips_a_terminal_without_a_folder() {
+        use sh1ft_hc::{CoreEvent, TerminalInfo};
+        let mut ws = Workspace::default();
+        ws.apply(&CoreEvent::Snapshot(vec![
+            TerminalInfo {
+                address: "a".into(),
+                state: "live".into(),
+                ..TerminalInfo::default()
+            },
+            TerminalInfo {
+                address: "b".into(),
+                state: "live".into(),
+                cwd: Some("/tmp".into()),
+                ..TerminalInfo::default()
+            },
+        ]));
+        let here = ws.tabs[0].id;
+        ws.move_leaf("b", here);
+        ws.focus("a");
+        assert_eq!(
+            add_entries(&ws, 0)[0],
+            Entry::AddDiff {
+                terminal: "b".into()
+            },
+            "the focused terminal has no folder: another one in view opens the diff"
         );
     }
 

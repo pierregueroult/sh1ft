@@ -35,6 +35,68 @@ const FOCUS_RING: f32 = 1.5;
 const BAR_ICON: f32 = 14.;
 const BAR_BUTTON: f32 = 24.;
 
+/// The bar's spacing: between its parts, and inside its ends.
+const BAR_GAP: f32 = 6.;
+const BAR_PAD_LEFT: f32 = 8.;
+const BAR_PAD_RIGHT: f32 = 4.;
+/// The room a title cut short keeps.
+const TITLE_MIN: f32 = 40.;
+/// A glyph of the diff's counts, at the bar's small size, rounded up.
+const COUNT_GLYPH: f32 = 7.;
+/// What every bar holds: its ends, a short title, the muted line (empty at worst), fill,
+/// minimize and close, and the gaps between them.
+const BAR_BASE: f32 = BAR_PAD_LEFT + BAR_PAD_RIGHT + TITLE_MIN + 3. * BAR_BUTTON + 4. * BAR_GAP;
+/// The grip and its gap.
+const GRIP_ROOM: f32 = BAR_ICON + BAR_GAP;
+/// The diff's two file arrows and their gaps.
+const ARROWS_ROOM: f32 = 2. * (BAR_BUTTON + BAR_GAP);
+
+/// Which of a bar's optional parts its card has room for. The title always shows, cut short.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct BarFit {
+    grip: bool,
+    counts: bool,
+    arrows: bool,
+}
+
+impl BarFit {
+    /// The width the bar needs with these parts, `counts` the counts' own width.
+    fn room(self, counts: Option<f32>) -> f32 {
+        let part = |shown: bool, room: f32| if shown { room } else { 0. };
+        BAR_BASE
+            + part(self.grip, GRIP_ROOM)
+            + part(self.arrows, ARROWS_ROOM)
+            + part(self.counts, counts.map_or(0., |w| w + BAR_GAP))
+    }
+}
+
+/// The width of a diff's `+added` and `-removed`, the gap between them included.
+fn counts_width(added: u32, removed: u32) -> f32 {
+    let glyphs = format!("+{added}-{removed}").chars().count();
+    glyphs as f32 * COUNT_GLYPH + BAR_GAP
+}
+
+/// What fits a card `width` wide, most useful first: the file arrows (they act), the counts,
+/// then the grip.
+fn bar_fit(width: f32, counts: Option<f32>, arrows: bool) -> BarFit {
+    let mut fit = BarFit::default();
+    let take = |fit: &mut BarFit, set: fn(&mut BarFit)| {
+        let mut tried = *fit;
+        set(&mut tried);
+        if tried.room(counts) <= width {
+            *fit = tried;
+        }
+    };
+    if arrows {
+        take(&mut fit, |f| f.arrows = true);
+    }
+    if counts.is_some() {
+        take(&mut fit, |f| f.counts = true);
+    }
+    take(&mut fit, |f| f.grip = true);
+    fit
+}
+
 /// What a bar's buttons show: the pane fills its task, or it is the last one in the tree.
 #[derive(Debug, Clone, Copy)]
 struct Buttons {
@@ -100,6 +162,7 @@ pub(crate) fn body(
         let bar = bar(
             w,
             &address,
+            r.w,
             Buttons {
                 filled: tab.zoomed,
                 last,
@@ -199,9 +262,12 @@ pub(crate) fn body(
 }
 
 /// A pane's bar: grip, title, muted line, then the diff's file arrows, fill, minimize, close.
+/// A card too narrow for all of it drops the grip, then the counts, then the arrows
+/// ([`bar_fit`]).
 fn bar(
     w: &WorkspaceWindow,
     leaf: &str,
+    width: f32,
     buttons: Buttons,
     now: u64,
     c: &Chrome,
@@ -215,17 +281,22 @@ fn bar(
         text.sub = view.bar_sub();
         counts = view.bar_counts();
     }
+    let fit = bar_fit(
+        width,
+        counts.map(|(added, removed)| counts_width(added, removed)),
+        diff.is_some(),
+    );
     // A diff's lines added and removed, in their own colors after the muted line.
-    let counts = counts.map(|(added, removed)| {
+    let counts = counts.filter(|_| fit.counts).map(|(added, removed)| {
         div()
             .flex_none()
             .flex()
-            .gap(px(6.))
+            .gap(px(BAR_GAP))
             .text_size(px(theme::TEXT_XS))
             .child(div().text_color(c.added()).child(format!("+{added}")))
             .child(div().text_color(c.removed()).child(format!("-{removed}")))
     });
-    let arrows = diff.is_some().then(|| {
+    let arrows = (diff.is_some() && fit.arrows).then(|| {
         [("‹", false), ("›", true)].map(|(glyph, forward)| {
             let leaf = leaf.to_owned();
             bar_button(
@@ -266,18 +337,27 @@ fn bar(
         .flex_row()
         .items_center()
         .h(px(theme::PANE_BAR))
-        .gap(px(6.))
-        .pl(px(8.))
-        .pr(px(4.))
+        // A card under `BAR_BASE` clips its bar rather than spill over its edge.
+        .overflow_hidden()
+        .gap(px(BAR_GAP))
+        .pl(px(BAR_PAD_LEFT))
+        .pr(px(BAR_PAD_RIGHT))
         .bg(c.glass)
         .border_b_1()
         .border_color(c.hairline)
         .text_size(px(theme::TEXT_BODY))
-        .child(icon("icons/grip-vertical.svg", BAR_ICON, c.muted))
+        .when(fit.grip, |bar| {
+            bar.child(icon("icons/grip-vertical.svg", BAR_ICON, c.muted))
+        })
+        // The title gives way last, never under `TITLE_MIN`: the muted line, flex from nothing,
+        // empties first.
         .child(
             div()
-                .flex_none()
+                .flex_shrink()
+                .min_w(px(TITLE_MIN))
+                .overflow_hidden()
                 .whitespace_nowrap()
+                .text_ellipsis()
                 .text_color(c.text)
                 .child(text.title),
         )
@@ -347,6 +427,79 @@ mod tests {
             last: false,
         };
         assert!(split.fill_acts() && split.minimize_acts());
+    }
+
+    #[test]
+    fn a_shell_bar_drops_its_grip_when_narrow() {
+        let wide = bar_fit(300., None, false);
+        assert_eq!(
+            wide,
+            BarFit {
+                grip: true,
+                counts: false,
+                arrows: false,
+            }
+        );
+        assert!(bar_fit(BAR_BASE + GRIP_ROOM, None, false).grip);
+        assert!(!bar_fit(BAR_BASE + GRIP_ROOM - 1., None, false).grip);
+        assert_eq!(bar_fit(80., None, false), BarFit::default());
+    }
+
+    #[test]
+    fn a_diff_bar_keeps_its_arrows_then_its_counts_then_its_grip() {
+        let width = counts_width(12, 3);
+        let counts = Some(width);
+        let all = BarFit {
+            grip: true,
+            counts: true,
+            arrows: true,
+        };
+        assert_eq!(bar_fit(500., counts, true), all);
+        let arrows_only = BAR_BASE + ARROWS_ROOM;
+        assert_eq!(
+            bar_fit(arrows_only, counts, true),
+            BarFit {
+                arrows: true,
+                ..BarFit::default()
+            }
+        );
+        let with_counts = arrows_only + width + BAR_GAP;
+        assert_eq!(
+            bar_fit(with_counts, counts, true),
+            BarFit { grip: false, ..all }
+        );
+        assert_eq!(bar_fit(with_counts + GRIP_ROOM, counts, true), all);
+        assert_eq!(
+            bar_fit(arrows_only - 1., counts, true),
+            BarFit {
+                counts: true,
+                ..BarFit::default()
+            },
+            "no room for the arrows: the counts still fit"
+        );
+        assert_eq!(bar_fit(BAR_BASE, counts, true), BarFit::default());
+    }
+
+    /// From `BAR_BASE` up, what the bar holds fits its card. Below, it holds only what every bar
+    /// does (title at `TITLE_MIN`, fill, minimize, close), and the bar clips it.
+    #[test]
+    fn a_bar_never_asks_more_than_its_card() {
+        let counts = Some(counts_width(1234, 56));
+        for width in (0..700).map(|w| w as f32) {
+            for (counts, arrows) in [(None, false), (counts, true), (None, true)] {
+                let fit = bar_fit(width, counts, arrows);
+                if width < BAR_BASE {
+                    assert_eq!(fit, BarFit::default(), "{width}: only the fixed parts");
+                    assert_eq!(fit.room(counts), BAR_BASE, "{width}");
+                } else {
+                    assert!(
+                        fit.room(counts) <= width,
+                        "{width}: {fit:?} needs {}",
+                        fit.room(counts)
+                    );
+                }
+            }
+        }
     }
 
     #[test]

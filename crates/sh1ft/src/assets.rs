@@ -4,8 +4,7 @@ use std::borrow::Cow;
 
 use gpui::{AssetSource, Result, SharedString};
 
-/// The icons the app draws: Lucide 1.89.0 (ISC, `assets/icons/LICENSE`), and the Claude and
-/// OpenAI marks as t3code draws them (MIT, `assets/icons/LICENSE-t3code`), to tell agents apart.
+/// The icons the app draws: Lucide 1.89.0 (ISC, `assets/icons/LICENSE`).
 macro_rules! icons {
     ($($name:literal),* $(,)?) => {
         [$((
@@ -15,20 +14,13 @@ macro_rules! icons {
     };
 }
 
-const ICONS: [(&str, &str); 15] = icons![
-    "bot",
+const ICONS: [(&str, &str); 8] = icons![
     "chevron-down",
     "chevron-right",
-    "claude",
     "coffee",
     "copy",
-    "folder",
-    "folder-open",
-    "git-branch",
     "grip-vertical",
     "minus",
-    "openai",
-    "plus",
     "square",
     "x",
 ];

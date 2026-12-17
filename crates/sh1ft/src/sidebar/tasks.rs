@@ -218,8 +218,12 @@ fn text(content: String) -> gpui::Div {
 
 #[cfg(test)]
 mod tests {
-    use super::folds;
-    use crate::sidebar::{ATTENTION, SETTLED, SHELLS, WORKING};
+    use sh1ft_hc::{CoreEvent, Status, TerminalInfo};
+
+    use super::{drawn, folds, sections, shown};
+    use crate::sections::task_sections;
+    use crate::sidebar::{ATTENTION, SETTLED, SHELLS, WORKING, opens_by_default};
+    use crate::workspace::{SidebarPrefs, Workspace};
 
     #[test]
     fn only_the_bottom_sections_fold() {
@@ -227,5 +231,57 @@ mod tests {
         assert!(!folds(SHELLS));
         assert!(folds(WORKING));
         assert!(folds(SETTLED));
+    }
+
+    /// One task per terminal: a settled agent, a shell, a working agent, a blocked one.
+    fn four_tasks() -> Workspace {
+        let terminal = |address: &str, state: Option<&str>| TerminalInfo {
+            address: address.into(),
+            state: "live".into(),
+            status: state.map(|s| Status {
+                state: s.into(),
+                app: "claude-code".into(),
+                ..Status::default()
+            }),
+            ..TerminalInfo::default()
+        };
+        let mut ws = Workspace::default();
+        ws.apply(&CoreEvent::Snapshot(vec![
+            terminal("settled", Some("idle")),
+            terminal("shell", None),
+            terminal("working", Some("working")),
+            terminal("blocked", Some("blocked")),
+        ]));
+        ws
+    }
+
+    /// The rows `tasks` pushes, walked as it walks them: a section with no task draws nothing, a
+    /// folded one only its header.
+    fn rendered_rows(ws: &Workspace, open: &SidebarPrefs) -> Vec<u64> {
+        let mut rows = Vec::new();
+        for (key, _, ids) in sections(&task_sections(ws)) {
+            if ids.is_empty() || !shown(open, key) {
+                continue;
+            }
+            rows.extend(ids.iter().filter(|id| ws.tabs.iter().any(|t| t.id == **id)));
+        }
+        rows
+    }
+
+    #[test]
+    fn drawn_rows_match_the_list_with_settled_folded() {
+        let ws = four_tasks();
+        let id = |i: usize| ws.tabs[i].id;
+        let folded = SidebarPrefs::default();
+        assert!(!opens_by_default(SETTLED), "settled starts folded");
+        let expected = vec![id(3), id(1), id(2)];
+        assert_eq!(drawn(&ws, &folded), expected, "needs you, shells, working");
+        assert_eq!(rendered_rows(&ws, &folded), expected);
+
+        let mut open = SidebarPrefs::default();
+        open.toggle(SETTLED, opens_by_default(SETTLED));
+        let expected = vec![id(3), id(1), id(2), id(0)];
+        assert_eq!(drawn(&ws, &open), expected, "settled last once opened");
+        assert_eq!(rendered_rows(&ws, &open), expected);
     }
 }

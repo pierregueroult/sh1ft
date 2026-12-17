@@ -44,7 +44,10 @@ Crates: `sh1ft` (app, window, panes, palette, keymap), `sh1ft-term` (terminal vi
 copy mode, search), `sh1ft-hc` (core protocol client), `sh1ft-config`, `sh1ft-agents` (agent
 hooks), `sh1ft-api` and `sh1ft-cli` (local API and the `sh1ft` command), `sh1ft-git`,
 `sh1ft-forge`. A tab is a tree of splits (`layout.rs`); each leaf is one core terminal, and the tab
-order and layouts are kept in `ui.json`.
+order and layouts are kept in `ui.json`. The window shows a tab as a task: one sidebar row per
+task, grouped by what it needs from the user (Needs you, Shells, Working, Settled), and its panes
+as cards with their own bars, a minimized pane waiting on the shelf in the top bar
+([gpui](../integrations/gpui.md), [config](../integrations/config.md)).
 
 The layers stay decoupled: the runtime is reached only through its socket protocol, the terminal
 layer only sees bytes in and screen state out, and the UI only talks to the terminal layer.

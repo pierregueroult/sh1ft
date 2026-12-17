@@ -38,3 +38,9 @@ them new shells at its next start.
 - Checked in `crates/sh1ft/tests/core.rs` (`stop_everything_leaves_nothing`,
   `killed_client_keeps_terminals`) and `crates/sh1ft/tests/window.rs` (`quit_stops_every_terminal`,
   `quit_with_a_working_agent_asks_first`), against isolated cores.
+
+## Note (2026-12-17)
+
+Pinned terminals were dropped by the task view (`docs/superpowers/specs/2026-12-16-task-view-design.md`):
+the mentions of pins above no longer apply. A clean quit drops every saved terminal, and a pin
+saved in an older `ui.json` loads as an ordinary task.
