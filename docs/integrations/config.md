@@ -10,7 +10,7 @@ that keeps its default: the rest of the file still applies.
 | --- | --- |
 | `settings.json` | Every setting, grouped by key (below) |
 | `keymap.json` | Bindings, in blocks by context under `bindings` |
-| `themes/<name>.json` | A theme, terminal colors only; wins over a built-in theme of the same name |
+| `themes/<name>.json` | A theme: terminal colors, and optionally the chrome's in a `ui` block; wins over a built-in theme of the same name |
 | `schemas/*.json` | Written by sh1ft for editors: `settings.json`, `keymap.json`, `theme.json` |
 
 Built-in themes: `sh1ft-dark`, `sh1ft-light`, `catppuccin-latte`, `catppuccin-frappe`,
@@ -139,6 +139,20 @@ ordinary task, its tab where it was, and the pins and the view switch are droppe
 
 The file name without `.json` is the name settings use. A color a theme lacks or gets wrong is
 the default theme's for that appearance; a theme not found is the default with a problem.
+
+An optional `ui` block names the chrome's colors by role: `window`, `card`, `raised`, `chip`,
+`hairline`, `divider`, `text`, `muted`, `faint`, `accent`, `attention`, `success`, `danger`,
+`warm`, `added_bg`, `removed_bg`, `shadow`, and `projects`, a list of colors projects pick from.
+Every key is optional. Colors are `#rrggbb` or `#rgb`; `shadow` alone also takes `#rrggbbaa`
+(`parse_color_alpha`). An unknown key or a bad color in `ui` is a problem of that file, and the
+rest of the block applies. Unlike the terminal colors, a role the block lacks is never the
+default theme's: a theme's `ui` comes only from its own file, so a user theme (even one named
+`sh1ft-dark`) and the Catppuccin themes, which have no block, keep their chrome derived from
+their terminal colors. The settings' `colors` leave the theme's `ui` as it is.
+
+`sh1ft-dark` and `sh1ft-light` carry a full `ui` block (a Rosé Pine-derived palette): their
+terminal background is `card`, the foreground `text`, the cursor `accent`, and each of palette
+slots 1-7 and 9-15 reads at 4.5:1 or more on `card`.
 
 The palette's `Appearance: System`, `Appearance: Light` and `Appearance: Dark` pick a side of the
 light/dark pair, so they are listed only while `theme` is a pair whose `mode` is `system` (the

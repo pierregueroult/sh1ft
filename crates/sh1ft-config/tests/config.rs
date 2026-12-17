@@ -5,8 +5,8 @@ use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 
 use sh1ft_config::{
-    BindAction, CellAdjust, CopyOnSelect, CursorStyle, KeymapMode, Rgb, Sources, ThemeChoice,
-    Trigger, changed, load, resolve_theme, schema,
+    BindAction, CellAdjust, CopyOnSelect, CursorStyle, KeymapMode, Rgb, Rgba, Sources, ThemeChoice,
+    Trigger, UiColors, changed, default_theme, load, parse_color_alpha, resolve_theme, schema,
 };
 
 struct Home {
@@ -340,12 +340,12 @@ fn built_in_themes_keep_their_colors() {
     let home = Home::new();
     let (dark, problems) = colors_for(&home, true);
     assert!(problems.is_empty());
-    assert_eq!(dark.background, Some(Rgb(0x16, 0x18, 0x1d)));
-    assert_eq!(dark.foreground, Some(Rgb(0xd7, 0xda, 0xe0)));
-    assert_eq!(dark.palette[1], Some(Rgb(0xe0, 0x6c, 0x75)));
+    assert_eq!(dark.background, Some(Rgb(0x1f, 0x1e, 0x27)));
+    assert_eq!(dark.foreground, Some(Rgb(0xe2, 0xe0, 0xea)));
+    assert_eq!(dark.palette[1], Some(Rgb(0xe0, 0x70, 0x7c)));
     let (light, _) = colors_for(&home, false);
-    assert_eq!(light.background, Some(Rgb(0xf7, 0xf7, 0xf5)));
-    assert_eq!(light.palette[1], Some(Rgb(0xc8, 0x41, 0x4f)));
+    assert_eq!(light.background, Some(Rgb(0xfb, 0xfa, 0xf8)));
+    assert_eq!(light.palette[1], Some(Rgb(0xb0, 0x44, 0x52)));
     for (name, _) in sh1ft_config::BUILT_IN {
         home.write("settings.json", &format!(r#"{{"theme": "{name}"}}"#));
         let (colors, problems) = colors_for(&home, true);
@@ -378,11 +378,11 @@ fn a_missing_or_broken_theme_falls_back_with_a_problem() {
     let home = Home::new();
     home.write("settings.json", r#"{"theme": "nord"}"#);
     let (colors, problems) = colors_for(&home, true);
-    assert_eq!(colors.background, Some(Rgb(0x16, 0x18, 0x1d)));
+    assert_eq!(colors.background, Some(Rgb(0x1f, 0x1e, 0x27)));
     assert_eq!(problems.len(), 1);
     home.write("themes/nord.json", "{ not json");
     let (colors, problems) = colors_for(&home, true);
-    assert_eq!(colors.background, Some(Rgb(0x16, 0x18, 0x1d)));
+    assert_eq!(colors.background, Some(Rgb(0x1f, 0x1e, 0x27)));
     assert!(!problems.is_empty());
 }
 
@@ -395,7 +395,7 @@ fn a_bad_theme_color_keeps_the_default_one() {
         r##"{"colors": {"background": "blue", "foreground": "#eceff4"}}"##,
     );
     let (colors, problems) = colors_for(&home, true);
-    assert_eq!(colors.background, Some(Rgb(0x16, 0x18, 0x1d)));
+    assert_eq!(colors.background, Some(Rgb(0x1f, 0x1e, 0x27)));
     assert_eq!(colors.foreground, Some(Rgb(0xec, 0xef, 0xf4)));
     assert_eq!(problems.len(), 1, "{problems:?}");
 }
@@ -426,10 +426,10 @@ fn overrides_layer_on_theme() {
         r##"{"theme": "sh1ft-dark", "colors": {"foreground": "#ffffff", "palette": {"3": "#000001"}}}"##,
     );
     let (colors, _) = colors_for(&home, true);
-    assert_eq!(colors.background, Some(Rgb(0x16, 0x18, 0x1d)));
+    assert_eq!(colors.background, Some(Rgb(0x1f, 0x1e, 0x27)));
     assert_eq!(colors.foreground, Some(Rgb(0xff, 0xff, 0xff)));
     assert_eq!(colors.palette[3], Some(Rgb(0, 0, 1)));
-    assert_eq!(colors.palette[1], Some(Rgb(0xe0, 0x6c, 0x75)));
+    assert_eq!(colors.palette[1], Some(Rgb(0xe0, 0x70, 0x7c)));
 }
 
 #[test]
@@ -503,4 +503,199 @@ fn the_starter_files_point_to_their_schemas() {
     assert!(config.problems.is_empty(), "{:?}", config.problems);
     assert!(sh1ft_config::STARTER_SETTINGS.contains("./schemas/settings.json"));
     assert!(sh1ft_config::STARTER_KEYMAP.contains(r#""$schema": "./schemas/keymap.json""#));
+}
+
+/// WCAG contrast ratio of two colors.
+fn contrast(a: Rgb, b: Rgb) -> f64 {
+    let luminance = |Rgb(r, g, b): Rgb| {
+        let linear = |c: u8| {
+            let c = f64::from(c) / 255.;
+            if c <= 0.039_28 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b)
+    };
+    let (la, lb) = (luminance(a), luminance(b));
+    (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+}
+
+/// The colors and problems of a theme file named "nord", read through the settings.
+fn colors_of_file(text: &str) -> (sh1ft_config::Colors, Vec<sh1ft_config::Problem>) {
+    let home = Home::new();
+    home.write("settings.json", r#"{"theme": "nord"}"#);
+    home.write("themes/nord.json", text);
+    colors_for(&home, true)
+}
+
+#[test]
+fn the_built_in_dark_theme_names_every_role() {
+    let ui = default_theme(true).ui;
+    assert_eq!(ui.window, Some(Rgb(0x17, 0x16, 0x1d)));
+    assert_eq!(ui.card, Some(Rgb(0x1f, 0x1e, 0x27)));
+    assert_eq!(ui.accent, Some(Rgb(0x8c, 0xc3, 0xcc)));
+    assert_eq!(
+        ui.shadow,
+        Some(Rgba {
+            r: 0,
+            g: 0,
+            b: 0,
+            a: 0x80
+        })
+    );
+    assert_eq!(ui.projects.len(), 6);
+    let light = default_theme(false).ui;
+    assert_eq!(light.attention, Some(Rgb(0xa8, 0x65, 0x0f)));
+    assert_eq!(
+        light.shadow,
+        Some(Rgba {
+            r: 0x36,
+            g: 0x33,
+            b: 0x4a,
+            a: 0x1f
+        })
+    );
+    assert_eq!(light.projects.len(), 6);
+    for ui in [&ui, &light] {
+        let roles = [
+            ui.window,
+            ui.card,
+            ui.raised,
+            ui.chip,
+            ui.hairline,
+            ui.divider,
+            ui.text,
+            ui.muted,
+            ui.faint,
+            ui.accent,
+            ui.attention,
+            ui.success,
+            ui.danger,
+            ui.warm,
+            ui.added_bg,
+            ui.removed_bg,
+        ];
+        assert!(roles.iter().all(Option::is_some), "{ui:?}");
+    }
+}
+
+#[test]
+fn the_built_in_terminal_background_is_the_card() {
+    for dark in [true, false] {
+        let t = default_theme(dark);
+        assert_eq!(t.background, t.ui.card);
+        assert_eq!(t.foreground, t.ui.text);
+        assert_eq!(t.cursor, t.ui.accent);
+        assert_eq!(t.selection_foreground, t.ui.text);
+    }
+}
+
+#[test]
+fn built_in_palettes_read_on_the_card() {
+    for dark in [true, false] {
+        let t = default_theme(dark);
+        let card = t.background.unwrap();
+        for slot in (1..16).filter(|s| *s != 8) {
+            let c = t.palette[slot].unwrap();
+            assert!(contrast(c, card) >= 4.5, "dark={dark} slot={slot}");
+        }
+    }
+}
+
+#[test]
+fn a_partial_ui_block_keeps_the_rest_derived() {
+    let (colors, problems) = colors_of_file(r##"{ "colors": {}, "ui": { "accent": "#ff0000" } }"##);
+    assert!(problems.is_empty(), "{problems:?}");
+    assert_eq!(colors.ui.accent, Some(Rgb(255, 0, 0)));
+    assert_eq!(colors.ui.card, None);
+    assert!(colors.ui.projects.is_empty());
+}
+
+#[test]
+fn a_bad_ui_color_is_a_problem_and_the_rest_applies() {
+    let (colors, problems) =
+        colors_of_file(r##"{ "colors": {}, "ui": { "accent": "red", "muted": "#808080" } }"##);
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    assert!(problems[0].message.starts_with("ui.accent"), "{problems:?}");
+    assert_eq!(colors.ui.muted, Some(Rgb(128, 128, 128)));
+    assert_eq!(colors.ui.accent, None);
+}
+
+#[test]
+fn an_unknown_ui_key_or_a_bad_project_is_a_problem() {
+    let (colors, problems) = colors_of_file(
+        r##"{ "ui": { "glass": "#000000", "shadow": "#00000040",
+                      "projects": ["#010203", "nope", "#040506"] } }"##,
+    );
+    assert_eq!(problems.len(), 2, "{problems:?}");
+    assert_eq!(
+        colors.ui.shadow,
+        Some(Rgba {
+            r: 0,
+            g: 0,
+            b: 0,
+            a: 0x40
+        })
+    );
+    assert_eq!(colors.ui.projects, [Rgb(1, 2, 3), Rgb(4, 5, 6)]);
+}
+
+#[test]
+fn catppuccin_has_no_ui_block() {
+    let home = Home::new();
+    home.write("settings.json", r#"{"theme": "catppuccin-mocha"}"#);
+    assert_eq!(colors_for(&home, true).0.ui, UiColors::default());
+}
+
+#[test]
+fn a_user_theme_does_not_inherit_the_built_in_ui() {
+    let home = Home::new();
+    home.write(
+        "themes/sh1ft-dark.json",
+        r##"{"colors": {"background": "#010203"}}"##,
+    );
+    let (colors, problems) = colors_for(&home, true);
+    assert!(problems.is_empty(), "{problems:?}");
+    assert_eq!(colors.background, Some(Rgb(1, 2, 3)));
+    assert_eq!(colors.ui, UiColors::default());
+}
+
+#[test]
+fn settings_overrides_keep_the_theme_ui() {
+    let home = Home::new();
+    home.write(
+        "settings.json",
+        r##"{"theme": "sh1ft-dark", "colors": {"foreground": "#ffffff"}}"##,
+    );
+    assert_eq!(colors_for(&home, true).0.ui, default_theme(true).ui);
+}
+
+#[test]
+fn colors_with_alpha_parse() {
+    assert_eq!(
+        parse_color_alpha("#36334A1F"),
+        Ok(Rgba {
+            r: 0x36,
+            g: 0x33,
+            b: 0x4a,
+            a: 0x1f
+        })
+    );
+    assert_eq!(parse_color_alpha("#fff").map(|c| c.a), Ok(255));
+    assert_eq!(
+        parse_color_alpha("#102030").map(|c| (c.r, c.a)),
+        Ok((0x10, 255))
+    );
+    assert!(parse_color_alpha("#1234567").is_err());
+}
+
+#[test]
+fn the_theme_schema_lists_the_ui_roles() {
+    let all = schema::all();
+    let theme = &all[2].1;
+    for role in ["\"ui\"", "\"added_bg\"", "\"shadow\"", "\"projects\""] {
+        assert!(theme.contains(role), "{role}");
+    }
 }
