@@ -172,6 +172,7 @@ mod tests {
         assert!(list.contains(&hint("+", "Add pane")));
         assert!(list.contains(&hint("m", "Minimize pane")));
         assert!(list.contains(&hint("z", "Fill pane")));
+        assert!(list.iter().any(|h| h.label == "Move pane left"), "{list:?}");
     }
 
     #[test]

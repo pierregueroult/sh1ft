@@ -75,6 +75,10 @@ actions!(
         ResizeDown,
         ResizeUp,
         ResizeRight,
+        MovePaneLeft,
+        MovePaneDown,
+        MovePaneUp,
+        MovePaneRight,
         Zoom,
         NextTab,
         PrevTab,
@@ -1844,6 +1848,15 @@ impl WorkspaceWindow {
         self.select_with(window, cx, |ws| ws.focus_dir(dir, area));
     }
 
+    /// Swaps the focused pane with its neighbor across `dir`; both glide to their places.
+    fn move_pane(&mut self, dir: Direction, window: &mut Window, cx: &mut Context<Self>) {
+        let area = self.center_area();
+        self.motion.arm(Arm::DROP);
+        self.select_with(window, cx, |ws| {
+            ws.move_focused(dir, area);
+        });
+    }
+
     fn resize(&mut self, dir: Direction, window: &mut Window, cx: &mut Context<Self>) {
         let area = self.center_area();
         let min = min_pane(window, cx);
@@ -2309,6 +2322,18 @@ impl Render for WorkspaceWindow {
                     w.resize(Direction::Right, window, cx)
                 }),
             )
+            .on_action(cx.listener(|w, _: &MovePaneLeft, window, cx| {
+                w.move_pane(Direction::Left, window, cx)
+            }))
+            .on_action(cx.listener(|w, _: &MovePaneDown, window, cx| {
+                w.move_pane(Direction::Down, window, cx)
+            }))
+            .on_action(
+                cx.listener(|w, _: &MovePaneUp, window, cx| w.move_pane(Direction::Up, window, cx)),
+            )
+            .on_action(cx.listener(|w, _: &MovePaneRight, window, cx| {
+                w.move_pane(Direction::Right, window, cx)
+            }))
             .on_action(cx.listener(|w, _: &Zoom, window, cx| {
                 w.select_with(window, cx, Workspace::toggle_zoom)
             }))

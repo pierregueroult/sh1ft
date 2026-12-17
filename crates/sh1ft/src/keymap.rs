@@ -11,9 +11,10 @@ use sh1ft_term::{Copy, Paste};
 use crate::diff;
 use crate::window::{
     AddPane, ClosePane, CloseTab, CopyMode, FocusDown, FocusLeft, FocusRight, FocusUp, GotoTab,
-    KeepAwake, MinimizePane, NewTab, NextTab, NextWaiting, OpenConfig, OpenKeymap, OpenSettings,
-    Palette, PrevTab, Quit, ReloadConfig, ResizeDown, ResizeLeft, ResizeRight, ResizeUp,
-    RestorePane, Search, SendText, ShowDiff, SplitDown, SplitRight, ToggleSidebar, Zoom,
+    KeepAwake, MinimizePane, MovePaneDown, MovePaneLeft, MovePaneRight, MovePaneUp, NewTab,
+    NextTab, NextWaiting, OpenConfig, OpenKeymap, OpenSettings, Palette, PrevTab, Quit,
+    ReloadConfig, ResizeDown, ResizeLeft, ResizeRight, ResizeUp, RestorePane, Search, SendText,
+    ShowDiff, SplitDown, SplitRight, ToggleSidebar, Zoom,
 };
 
 /// What a key does.
@@ -76,6 +77,10 @@ fn action(name: &str, arg: Option<u32>) -> Option<Box<dyn Action>> {
         "resize_down" => Box::new(ResizeDown),
         "resize_up" => Box::new(ResizeUp),
         "resize_right" => Box::new(ResizeRight),
+        "move_pane_left" => Box::new(MovePaneLeft),
+        "move_pane_down" => Box::new(MovePaneDown),
+        "move_pane_up" => Box::new(MovePaneUp),
+        "move_pane_right" => Box::new(MovePaneRight),
         "zoom" => Box::new(Zoom),
         "next_tab" => Box::new(NextTab),
         "prev_tab" => Box::new(PrevTab),
@@ -125,7 +130,7 @@ fn numbered(name: &str, n: u32) -> Command {
 
 /// The default mode's bindings, as GPUI keystrokes (Ghostty's macOS defaults).
 pub fn default_bindings() -> Vec<(&'static str, Command)> {
-    const NAMED: [(&str, &str); 30] = [
+    const NAMED: [(&str, &str); 34] = [
         ("cmd-t", "new_tab"),
         ("cmd-w", "close_pane"),
         ("cmd-shift-w", "close_tab"),
@@ -139,6 +144,10 @@ pub fn default_bindings() -> Vec<(&'static str, Command)> {
         ("cmd-ctrl-down", "resize_down"),
         ("cmd-ctrl-up", "resize_up"),
         ("cmd-ctrl-right", "resize_right"),
+        ("cmd-alt-shift-left", "move_pane_left"),
+        ("cmd-alt-shift-down", "move_pane_down"),
+        ("cmd-alt-shift-up", "move_pane_up"),
+        ("cmd-alt-shift-right", "move_pane_right"),
         ("cmd-shift-enter", "zoom"),
         // GPUI names a shifted symbol by the character it types: cmd-shift-] is cmd-}.
         ("cmd-}", "next_tab"),
@@ -192,7 +201,7 @@ pub fn default_bindings() -> Vec<(&'static str, Command)> {
 
 /// The prefix mode's keys after the prefix: (key, command, repeatable).
 pub fn prefix_defaults() -> Vec<(&'static str, Command, bool)> {
-    const NAMED: [(&str, &str); 21] = [
+    const NAMED: [(&str, &str); 25] = [
         ("c", "new_tab"),
         ("x", "close_pane"),
         ("-", "split_right"),
@@ -205,6 +214,10 @@ pub fn prefix_defaults() -> Vec<(&'static str, Command, bool)> {
         ("J", "resize_down"),
         ("K", "resize_up"),
         ("L", "resize_right"),
+        ("ctrl-h", "move_pane_left"),
+        ("ctrl-j", "move_pane_down"),
+        ("ctrl-k", "move_pane_up"),
+        ("ctrl-l", "move_pane_right"),
         ("z", "zoom"),
         ("n", "next_tab"),
         ("p", "prev_tab"),
@@ -239,9 +252,9 @@ pub fn prefix_defaults() -> Vec<(&'static str, Command, bool)> {
         .collect()
 }
 
-/// Resizing is the one thing pressed several times in a row.
+/// Resizing and moving a pane are pressed several times in a row.
 fn repeatable(name: &str) -> bool {
-    name.starts_with("resize_")
+    name.starts_with("resize_") || name.starts_with("move_pane_")
 }
 
 /// The default bindings with the user's `keybind`s over them: `unbind` removes the default, an
@@ -665,8 +678,8 @@ mod tests {
 
     use super::*;
     use crate::window::{
-        AddPane, GotoTab, MinimizePane, NewTab, NextTab, PrevTab, ReloadConfig, ResizeLeft,
-        RestorePane, SplitRight, Zoom,
+        AddPane, GotoTab, MinimizePane, MovePaneDown, MovePaneLeft, MovePaneRight, MovePaneUp,
+        NewTab, NextTab, PrevTab, ReloadConfig, ResizeLeft, RestorePane, SplitRight, Zoom,
     };
 
     fn key(text: &str) -> Keystroke {
@@ -829,6 +842,37 @@ mod tests {
         assert_eq!(keys["m"], named("minimize_pane"));
     }
 
+    #[test]
+    fn default_keys_move_the_pane() {
+        let us = key_bindings(&Config::default(), &|_| None);
+        assert!(fires(&us, "cmd-alt-shift-left", &MovePaneLeft));
+        assert!(fires(&us, "cmd-alt-shift-down", &MovePaneDown));
+        assert!(fires(&us, "cmd-alt-shift-up", &MovePaneUp));
+        assert!(fires(&us, "cmd-alt-shift-right", &MovePaneRight));
+        let keys: HashMap<&str, (Command, bool)> = prefix_defaults()
+            .into_iter()
+            .map(|(key, command, repeat)| (key, (command, repeat)))
+            .collect();
+        for (key, name) in [
+            ("ctrl-h", "move_pane_left"),
+            ("ctrl-j", "move_pane_down"),
+            ("ctrl-k", "move_pane_up"),
+            ("ctrl-l", "move_pane_right"),
+        ] {
+            assert_eq!(keys[key], (named(name), true), "{key}");
+        }
+    }
+
+    #[test]
+    fn a_prefix_move_key_repeats_without_the_prefix() {
+        let mut p = prefix();
+        let now = Instant::now();
+        p.on_key(&key("ctrl-a"), now);
+        assert!(runs(p.on_key(&key("ctrl-l"), now), &MovePaneRight));
+        let soon = now + Duration::from_millis(300);
+        assert!(runs(p.on_key(&key("ctrl-l"), soon), &MovePaneRight));
+    }
+
     /// With cmd down, GPUI on macOS names the key by what cmd alone types on the layout, alt left
     /// out (`parse_keystroke` in its `platform/mac/events.rs`): cmd-alt with the `1` key is
     /// `cmd-alt-&` on a French Mac, as cmd with it is `cmd-&`. The binding moves there too.
@@ -945,6 +989,10 @@ mod tests {
             "cmd-alt-8",
             "cmd-alt-9",
             "cmd-b",
+            "cmd-alt-shift-left",
+            "cmd-alt-shift-down",
+            "cmd-alt-shift-up",
+            "cmd-alt-shift-right",
         ];
         let bound: Vec<Keystroke> = default_bindings().iter().map(|(k, _)| key(k)).collect();
         for shortcut in spec {
@@ -960,7 +1008,15 @@ mod tests {
             let arg = matches!(*name, "goto_tab" | "restore_pane").then_some(1);
             assert!(action(name, arg).is_some(), "{name} does nothing here");
         }
-        for name in ["next_waiting", "keep_awake", "toggle_sidebar"] {
+        for name in [
+            "next_waiting",
+            "keep_awake",
+            "toggle_sidebar",
+            "move_pane_left",
+            "move_pane_down",
+            "move_pane_up",
+            "move_pane_right",
+        ] {
             assert!(
                 sh1ft_config::ACTIONS.contains(&name),
                 "{name} cannot be bound"

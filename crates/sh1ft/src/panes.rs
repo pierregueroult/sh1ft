@@ -259,6 +259,9 @@ pub(crate) fn body(
     let last = tab.visible().len() <= 1;
     let now = crate::workspace::now_ms();
     let mut ring = None;
+    // The focused card is drawn last: the pane being moved passes over the ones making room.
+    let mut rects = rects;
+    rects.sort_by_key(|(address, _)| *address == tab.focused);
     let panes: Vec<_> = rects
         .into_iter()
         .map(|(address, target)| {
