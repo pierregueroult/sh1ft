@@ -59,3 +59,4 @@ layer only sees bytes in and screen state out, and the UI only talks to the term
 - [0003 - One .dmg, nothing else to install](decisions/0003-single-dmg-distribution.md)
 - [0004 - macOS first](decisions/0004-macos-first.md)
 - [0005 - Quitting stops the terminals](decisions/0005-quitting-stops-the-terminals.md)
+- [0006 - sh1ft writes one managed hook into an agent's config](decisions/0006-managed-agent-hooks.md)

@@ -77,6 +77,36 @@ Checked end to end on 2026-12-16 with Claude Code on a throwaway gitlab.com proj
 `sh1ft diff`, a comment sent with `r`, the agent's fix, `sh1ft mr open` (push and merge
 request), `m` in the diff pane finding the same merge request, a closed pane's token refused.
 
+## Agents know they run in sh1ft
+
+An agent learns the `sh1ft` command from a `SessionStart` hook that sh1ft adds to its user config
+([decision 0006](../architecture/decisions/0006-managed-agent-hooks.md)). The hook runs
+`sh1ft context`, which prints a short text (`crates/sh1ft-cli/src/context.md`): open the diff
+with `sh1ft diff` once the work is committed, open merge requests with `sh1ft mr open`, never
+merge. Outside a pane that can reach sh1ft (no `SH1FT_SOCKET` or `SH1FT_TOKEN`) it prints
+nothing and exits 0; it never reads stdin and never calls the API.
+
+The settings page shows, on each installed agent's row, "sh1ft context: not set up" with "Set
+up", or "set up" with "Remove". Nothing is written until then. The registered command, fixed
+forever:
+
+```sh
+[ -z "$SH1FT_TERMINAL" ] || ! command -v sh1ft >/dev/null 2>&1 || sh1ft context --agent claude # managed by sh1ft
+```
+
+(`--agent codex` for Codex), in a group with matcher `^(startup|resume|clear|compact)$` and a
+10 s timeout. sh1ft finds its own handlers by `# managed by sh1ft`; removing by hand means
+deleting the group that holds it.
+
+| Agent | File | Notes |
+| --- | --- | --- |
+| Claude Code | `$CLAUDE_CONFIG_DIR/settings.json`, else `~/.claude/settings.json` | Plain stdout goes into the context, 10,000 characters at most. Beside Herdr's own `SessionStart` entry if present |
+| Codex | `$CODEX_HOME/hooks.json`, else `~/.codex/hooks.json` | Plain stdout added as developer context, about 2,500 tokens by default. Hooks are on unless `[features] hooks = false`. A new or changed hook runs only once trusted in `/hooks` |
+| Mistral Vibe | none yet | `~/.vibe/hooks.toml` `session_start` needs JSON output, no example in the docs |
+
+Sources (read 2026-12-17): https://code.claude.com/docs/en/hooks,
+https://developers.openai.com/codex/hooks, https://docs.mistral.ai/vibe/code/cli/hooks.
+
 ## Hooks can reach the agent's tty
 
 Not used, since every agent is native, but proven in case an agent ever needs it. A hook cannot
