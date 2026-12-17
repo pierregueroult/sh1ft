@@ -35,6 +35,19 @@ pub struct RunRequest {
     pub env: std::collections::BTreeMap<String, String>,
     pub labels: std::collections::BTreeMap<String, String>,
     pub keep: bool,
+    /// Parent terminal; the core defaults to the caller's own terminal.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
+    /// Keep it running when its parent's program ends.
+    #[serde(skip_serializing_if = "is_false")]
+    pub outlive_parent: bool,
+    /// Remove it right after it exits.
+    #[serde(skip_serializing_if = "is_false")]
+    pub rm: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 /// Parameters of `terminal.attach`.
@@ -67,6 +80,8 @@ pub struct TerminalInfo {
     pub exit_code: Option<i32>,
     pub reason: Option<String>,
     pub foreground: Option<Foreground>,
+    /// The terminal that started it, set once at start.
+    pub parent: Option<String>,
 }
 
 /// An OSC 7501 program status report.
@@ -96,8 +111,121 @@ pub(crate) struct ListReply {
 }
 
 #[derive(Deserialize)]
+pub(crate) struct ReadReply {
+    pub text: String,
+}
+
+#[derive(Deserialize)]
 pub(crate) struct AttachReply {
     pub channel: u32,
     #[serde(default)]
     pub automatic_input: bool,
+}
+
+/// Reply to `terminal.wait`.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub(crate) struct WaitResult {
+    /// False on timeout: a check-in, the terminal is still running.
+    pub ended: bool,
+    /// The word the program reported, current on timeout.
+    pub status: Option<String>,
+    /// Why the wait ended: status, exit, output, timeout, message...
+    pub reason: String,
+    pub exit_code: Option<i32>,
+}
+
+/// How a wait on a terminal ended, with the text it left on screen.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WaitOutcome {
+    /// True when the wait checked in with the terminal still working.
+    pub working: bool,
+    /// Why the wait ended (`exit`, `status`...); on a check-in, the status word it reports now.
+    pub state: String,
+    pub exit_code: Option<i32>,
+    pub output: String,
+}
+
+impl WaitOutcome {
+    pub(crate) fn new(result: WaitResult, output: String) -> Self {
+        Self {
+            working: !result.ended,
+            state: if result.ended {
+                result.reason
+            } else {
+                result.status.unwrap_or(result.reason)
+            },
+            exit_code: result.exit_code,
+            output,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn terminal_info_reads_its_parent() {
+        let child: TerminalInfo =
+            serde_json::from_value(json!({"address": "t4", "state": "live", "parent": "t1"}))
+                .unwrap();
+        assert_eq!(child.parent.as_deref(), Some("t1"));
+        let root: TerminalInfo =
+            serde_json::from_value(json!({"address": "t1", "state": "live"})).unwrap();
+        assert_eq!(root.parent, None);
+    }
+
+    #[test]
+    fn run_request_sends_parent_only_when_set() {
+        let set = serde_json::to_value(RunRequest {
+            parent: Some("t1".into()),
+            rm: true,
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(set["parent"], "t1");
+        assert_eq!(set["rm"], true);
+        assert!(set.get("outlive_parent").is_none());
+        let default = serde_json::to_value(RunRequest::default()).unwrap();
+        for key in ["parent", "outlive_parent", "rm"] {
+            assert!(default.get(key).is_none(), "{key} must be left out");
+        }
+    }
+
+    #[test]
+    fn wait_outcome_reads_the_core_reply() {
+        let result: WaitResult = serde_json::from_value(json!({
+            "terminal": "t4", "ended": true, "reason": "exit", "turn": 0,
+            "exit_code": 3, "children": []
+        }))
+        .unwrap();
+        let outcome = WaitOutcome::new(result, "done\n".into());
+        assert_eq!(
+            outcome,
+            WaitOutcome {
+                working: false,
+                state: "exit".into(),
+                exit_code: Some(3),
+                output: "done\n".into(),
+            }
+        );
+        let check_in: WaitResult = serde_json::from_value(json!({
+            "terminal": "t4", "ended": false, "reason": "timeout", "status": "working",
+            "turn": 1, "children": []
+        }))
+        .unwrap();
+        let outcome = WaitOutcome::new(check_in, String::new());
+        assert!(outcome.working);
+        assert_eq!(outcome.state, "working");
+        let stale: WaitResult = serde_json::from_value(json!({
+            "terminal": "t4", "ended": true, "reason": "exit", "status": "working",
+            "turn": 1, "children": []
+        }))
+        .unwrap();
+        let outcome = WaitOutcome::new(stale, String::new());
+        assert!(!outcome.working);
+        assert_eq!(outcome.state, "exit");
+    }
 }

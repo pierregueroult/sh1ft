@@ -15,12 +15,15 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use crate::events::{self, EventParser, SubscribeReply};
-use crate::types::{AttachReply, ListReply};
+use crate::types::{AttachReply, ListReply, ReadReply, WaitResult};
 use crate::wire::{self, CREDIT, DATA, Frame};
 use crate::{
     AttachRequest, CoreEvent, EventStream, HcError, Hello, RunRequest, ServerStatus, Stream,
-    SubscribeFilter, TerminalInfo,
+    SubscribeFilter, TerminalInfo, WaitOutcome,
 };
+
+/// Lines of history `wait` returns above the screen.
+const WAIT_OUTPUT_LINES: u32 = 200;
 
 type Reply = Result<Value, HcError>;
 /// Takes the frames of one channel; returns false once it wants no more.
@@ -232,6 +235,49 @@ impl Client {
 
     pub async fn kill(&self, terminal: &str) -> Result<(), HcError> {
         self.call::<_, Value>("terminal.kill", json!({"terminal": terminal}))
+            .await
+            .map(drop)
+    }
+
+    /// One terminal's facts, live or finished.
+    pub async fn get(&self, terminal: &str) -> Result<TerminalInfo, HcError> {
+        self.call("terminal.get", json!({"terminal": terminal}))
+            .await
+    }
+
+    /// The screen plus `lines` of history above it, as text.
+    pub async fn read(&self, terminal: &str, lines: u32) -> Result<String, HcError> {
+        let reply: ReadReply = self
+            .call(
+                "terminal.read",
+                json!({"terminal": terminal, "lines": lines}),
+            )
+            .await?;
+        Ok(reply.text)
+    }
+
+    /// Waits until the terminal stops working, or `timeout_s` seconds pass (`working` is then
+    /// still true), and returns how it ended with the text it left on screen.
+    pub async fn wait(&self, terminal: &str, timeout_s: u32) -> Result<WaitOutcome, HcError> {
+        let result: WaitResult = self
+            .call(
+                "terminal.wait",
+                json!({"terminal": terminal, "timeout": timeout_s}),
+            )
+            .await?;
+        // A child started with `rm` may be gone by now: the wait still succeeded, so a failed
+        // read only loses the text, never the exit code.
+        let output = match self.read(terminal, WAIT_OUTPUT_LINES).await {
+            Ok(text) => text,
+            Err(_) if result.ended => String::new(),
+            Err(error) => return Err(error),
+        };
+        Ok(WaitOutcome::new(result, output))
+    }
+
+    /// Presses the stop key (esc for an agent, else ctrl+c). Never escalates.
+    pub async fn interrupt(&self, terminal: &str) -> Result<(), HcError> {
+        self.call::<_, Value>("terminal.interrupt", json!({"terminal": terminal}))
             .await
             .map(drop)
     }
@@ -454,6 +500,40 @@ pub(crate) mod tests {
             request["params"],
             json!({"terminal": "t3", "text": "Review comments on your changes:"})
         );
+    }
+
+    #[test]
+    fn wait_keeps_the_exit_when_the_terminal_is_gone() {
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        // A core that answers the wait, then fails the read like a removed terminal.
+        let core = std::thread::spawn(move || {
+            let mut reader = BufReader::new(theirs.try_clone().unwrap());
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let reply = json!({"jsonrpc": "2.0", "id": 0, "result": {"generation": 1, "version": "0.1.23", "framed": true}});
+            (&theirs)
+                .write_all(format!("{reply}\n").as_bytes())
+                .unwrap();
+            let frame = wire::read_frame(&mut reader).unwrap().unwrap();
+            let request: Value = serde_json::from_slice(&frame.payload).unwrap();
+            let answer = json!({"jsonrpc": "2.0", "id": request["id"], "result": {"terminal": "t4", "ended": true, "reason": "exit", "exit_code": 2, "turn": 0, "children": []}});
+            (&theirs)
+                .write_all(&wire::encode(0, DATA, answer.to_string().as_bytes()))
+                .unwrap();
+            let frame = wire::read_frame(&mut reader).unwrap().unwrap();
+            let request: Value = serde_json::from_slice(&frame.payload).unwrap();
+            let answer = json!({"jsonrpc": "2.0", "id": request["id"], "error": {"code": -32000, "message": "not_found", "data": {"kind": "not_found"}}});
+            (&theirs)
+                .write_all(&wire::encode(0, DATA, answer.to_string().as_bytes()))
+                .unwrap();
+        });
+        let client = Client::from_stream(ours).unwrap();
+        let waiting = async move { client.wait("t4", 5).await };
+        let outcome = within_a_second(waiting).unwrap().unwrap();
+        core.join().unwrap();
+        assert_eq!(outcome.exit_code, Some(2));
+        assert_eq!(outcome.state, "exit");
+        assert_eq!(outcome.output, "");
     }
 
     #[test]

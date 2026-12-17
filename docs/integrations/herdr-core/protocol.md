@@ -49,8 +49,13 @@ count them as a person typing. Not done in the spike yet.
 | `terminal.kill` | end a terminal's program |
 | `events.subscribe` | snapshot then ordered `event` notifications (created, lost, restarted, finished, status, turn, title, size...), `heartbeat` every 15 s, `missed` + fresh snapshot when behind. Feeds the tab list and agent status (`sh1ft-hc` `subscribe`) |
 | `terminal.list`, `terminal.rm` | list (`{terminals: [...]}`, `all` adds finished ones); remove a finished terminal |
-| `terminal.read` | screen plus history as text. Not used yet: input for the context engine |
+| `terminal.read` | screen plus history as text (`Client::read`; `Client::wait` also reads the screen after `terminal.wait`) |
+| `terminal.get`, `terminal.wait`, `terminal.interrupt` | one terminal's record; wait until it stops working (`ended: false` on timeout); press its stop key. `Client::get`, `wait`, `interrupt` |
 | `server.status`, `server.restart` | pid and version; hand programs to the next core and exit, the connection closes after the reply (`Client::closed` resolves). See [lifecycle](lifecycle.md) |
+
+Every terminal record carries `parent` (the terminal that started it, set once): `terminal.list`,
+`terminal.get`, `terminal.run` and the `created` event all serialize the same record
+(`TerminalInfo.parent`). `terminal.run` takes `parent`, `outlive_parent` and `rm`.
 
 New terminals run with a default headless size of 200x120 until a viewer attaches and sets its own.
 The reported terminal `identity` is `ghostty 1.3.2-dev`.
