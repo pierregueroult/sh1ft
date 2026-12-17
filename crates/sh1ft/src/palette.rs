@@ -5,8 +5,9 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use gpui::{Context, Div, div, prelude::*, px};
-use sh1ft_config::{BindAction, Problem};
+use sh1ft_config::{BindAction, Problem, ThemeChoice};
 
+use crate::appearance::AppearanceMode;
 use crate::diff::diff_target;
 use crate::fuzzy;
 use crate::keymap::{Command, KeymapView, command};
@@ -36,6 +37,11 @@ pub enum Entry {
     Problems(usize),
     /// Asks for a GitLab host and its token, kept in the Keychain.
     AddGitLabToken,
+    /// Picks a side of the theme pair; `active` is the mode in force.
+    Appearance {
+        mode: AppearanceMode,
+        active: bool,
+    },
     /// `+ Add`: the diff of the task's agent (else its terminal), beside it.
     AddDiff {
         terminal: String,
@@ -66,6 +72,7 @@ impl Entry {
             },
             Entry::OpenConfig => "Open Config File".into(),
             Entry::AddGitLabToken => "Add GitLab Token".into(),
+            Entry::Appearance { mode, .. } => mode.label().into(),
             Entry::Problems(n) => format!("Show Config Problems ({n})"),
             Entry::AddDiff { .. } => "Diff".into(),
             Entry::AddNvim => "nvim".into(),
@@ -108,9 +115,15 @@ pub(crate) const ACTIONS: [(&str, &str); 29] = [
     ("keep_awake", "Keep Awake: Cycle Mode"),
 ];
 
-/// Everything the palette lists: actions, the shelf's chips to restore, then tabs, then the
+/// Everything the palette lists: actions, the appearance modes (only for a light/dark pair,
+/// the only theme they pick a side of), the shelf's chips to restore, then tabs, then the
 /// config.
-pub fn entries(workspace: &Workspace, keymap: &KeymapView, problems: usize) -> Vec<Entry> {
+pub fn entries(
+    workspace: &Workspace,
+    keymap: &KeymapView,
+    problems: usize,
+    theme: &ThemeChoice,
+) -> Vec<Entry> {
     let actions = ACTIONS.iter().filter_map(|&(name, label)| {
         let run = command(&BindAction::Action(name.into(), None))?;
         Some(Entry::Action {
@@ -147,8 +160,19 @@ pub fn entries(workspace: &Workspace, keymap: &KeymapView, problems: usize) -> V
                 .map(|name| name.to_string_lossy().into_owned()),
         })
     });
+    let appearance = match theme {
+        ThemeChoice::LightDark { .. } => AppearanceMode::ALL
+            .iter()
+            .map(|&mode| Entry::Appearance {
+                mode,
+                active: mode == workspace.appearance,
+            })
+            .collect(),
+        ThemeChoice::Single(_) => Vec::new(),
+    };
     let problems = (problems > 0).then_some(Entry::Problems(problems));
     actions
+        .chain(appearance)
         .chain(restores)
         .chain(tabs)
         .chain([Entry::OpenConfig, Entry::AddGitLabToken])
@@ -408,6 +432,8 @@ fn entry_row(entry: &Entry, selected: bool, c: &Chrome) -> Div {
         Entry::MovePane { title, task, .. } => (title.clone(), Some(task.clone())),
         other => (other.text(), None),
     };
+    // The mode in force in the accent, as the sidebar's cup is when Keep Awake is on.
+    let active = matches!(entry, Entry::Appearance { active: true, .. });
     row(c, selected)
         .child(
             div()
@@ -416,7 +442,7 @@ fn entry_row(entry: &Entry, selected: bool, c: &Chrome) -> Div {
                 .overflow_hidden()
                 .whitespace_nowrap()
                 .text_ellipsis()
-                .text_color(c.text)
+                .text_color(if active { c.accent } else { c.text })
                 .child(label),
         )
         .children(detail.map(|d| {
@@ -618,12 +644,22 @@ mod tests {
             keymap: KeymapMode::Prefix,
             ..Config::default()
         };
-        let list = entries(&Workspace::default(), &KeymapView::from_config(&config), 0);
+        let list = entries(
+            &Workspace::default(),
+            &KeymapView::from_config(&config),
+            0,
+            &Config::default().theme,
+        );
         let split = binding_of(&list, "split_right").unwrap();
         assert!(split.contains("^A -"), "{split}");
         assert!(split.contains("⌘D"), "{split}");
         config.keymap = KeymapMode::Default;
-        let list = entries(&Workspace::default(), &KeymapView::from_config(&config), 0);
+        let list = entries(
+            &Workspace::default(),
+            &KeymapView::from_config(&config),
+            0,
+            &Config::default().theme,
+        );
         assert_eq!(binding_of(&list, "split_right").as_deref(), Some("⌘D"));
         assert_eq!(binding_of(&list, "split_down").as_deref(), Some("⇧⌘D"));
     }
@@ -631,11 +667,51 @@ mod tests {
     #[test]
     fn config_entries_and_problems_only_when_there_are_some() {
         let keymap = KeymapView::from_config(&Config::default());
-        let list = entries(&Workspace::default(), &keymap, 0);
+        let list = entries(&Workspace::default(), &keymap, 0, &Config::default().theme);
         assert!(list.contains(&Entry::OpenConfig));
         assert!(!list.iter().any(|e| matches!(e, Entry::Problems(_))));
-        let list = entries(&Workspace::default(), &keymap, 2);
+        let list = entries(&Workspace::default(), &keymap, 2, &Config::default().theme);
         assert!(list.contains(&Entry::Problems(2)));
+    }
+
+    #[test]
+    fn appearance_commands_need_a_pair() {
+        let keymap = KeymapView::from_config(&Config::default());
+        let mut ws = Workspace::default();
+        ws.appearance = AppearanceMode::Dark;
+        let pair = ThemeChoice::LightDark {
+            light: "sh1ft-light".into(),
+            dark: "sh1ft-dark".into(),
+        };
+        let shown: Vec<(String, bool)> = entries(&ws, &keymap, 0, &pair)
+            .into_iter()
+            .filter_map(|e| match e {
+                Entry::Appearance { mode, active } => Some((appearance_label(mode), active)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                ("Appearance: System".to_owned(), false),
+                ("Appearance: Light".to_owned(), false),
+                ("Appearance: Dark".to_owned(), true),
+            ]
+        );
+        let single = ThemeChoice::Single("catppuccin-mocha".into());
+        assert!(
+            !entries(&ws, &keymap, 0, &single)
+                .iter()
+                .any(|e| matches!(e, Entry::Appearance { .. }))
+        );
+    }
+
+    fn appearance_label(mode: AppearanceMode) -> String {
+        Entry::Appearance {
+            mode,
+            active: false,
+        }
+        .text()
     }
 
     #[test]
@@ -810,7 +886,7 @@ mod tests {
         ws.move_leaf("b", here);
         ws.minimize_focused();
         let keymap = KeymapView::from_config(&Config::default());
-        let list = entries(&ws, &keymap, 0);
+        let list = entries(&ws, &keymap, 0, &Config::default().theme);
         let restore = list.iter().find_map(|e| match e {
             Entry::Action {
                 name: "restore_pane",
@@ -833,7 +909,12 @@ mod tests {
     #[test]
     fn typing_filters_and_moving_wraps() {
         let keymap = KeymapView::from_config(&Config::default());
-        let mut p = Palette::new(entries(&Workspace::default(), &keymap, 0));
+        let mut p = Palette::new(entries(
+            &Workspace::default(),
+            &keymap,
+            0,
+            &Config::default().theme,
+        ));
         p.type_text("split r");
         assert!(matches!(
             p.chosen(),

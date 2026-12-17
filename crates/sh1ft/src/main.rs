@@ -46,7 +46,7 @@ fn main() {
         });
 }
 
-/// Reads sh1ft's config for the user, for the system's appearance.
+/// Reads sh1ft's config for the user, for the system's appearance and the palette's.
 fn load_config(cx: &mut App) {
     let sources = sh1ft::appearance::sources_from_env();
     // Keeps the editor's completion in step with this version, for a user who has a config.
@@ -54,6 +54,11 @@ fn load_config(cx: &mut App) {
         let _ = sh1ft_config::schema::write(&sources.schemas());
     }
     let config = sh1ft_config::load(&sources);
+    // The palette's appearance, kept in `ui.json`, before the first frame.
+    if let Ok(paths) = sh1ft::core::CorePaths::for_user() {
+        let saved = sh1ft::workspace::saved_appearance(&sh1ft::workspace::ui_path(&paths.root));
+        sh1ft::appearance::set_mode(cx, saved);
+    }
     let dark = sh1ft::appearance::is_dark(cx.window_appearance());
     sh1ft::appearance::install(cx, config, sources, dark);
     // The default shortcuts follow the keys' places: a new layout moves them.

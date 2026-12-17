@@ -305,6 +305,8 @@ impl WorkspaceWindow {
         cx: &mut Context<Self>,
     ) -> WorkspaceWindow {
         subscribe(&client, 0, window, cx);
+        // Read already at launch; kept in step with the workspace that saves it.
+        crate::appearance::set_mode(cx, workspace.appearance);
         // A reload can switch the keyboard mode, the prefix or the mouse options.
         cx.observe_global::<ConfigState>(|w, cx| {
             let config = cx.global::<ConfigState>().config.clone();
@@ -1098,7 +1100,7 @@ impl WorkspaceWindow {
         let config = state.map_or(&defaults, |s| &s.config);
         let problems = state.map_or(0, |s| s.problems.len());
         let keymap = KeymapView::from_config(config);
-        let entries = palette::entries(&self.workspace, &keymap, problems);
+        let entries = palette::entries(&self.workspace, &keymap, problems, &config.theme);
         self.palette = Some(Shown::Commands(PaletteState::new(entries)));
         cx.notify();
     }
@@ -1210,6 +1212,10 @@ impl WorkspaceWindow {
             Entry::OpenConfig => open_config(cx),
             Entry::Problems(_) => self.show_problems(cx),
             Entry::AddGitLabToken => self.open_token_input(cx),
+            Entry::Appearance { mode, .. } => {
+                crate::appearance::set_mode(cx, mode);
+                self.select_with(window, cx, |ws| ws.appearance = mode);
+            }
             Entry::AddDiff { terminal } => self.show_diff_of(&terminal, window, cx),
             Entry::AddNvim => self.run_beside(vec!["nvim".into()], window, cx),
             Entry::AddShell => self.run_shell(Some(Dir::Row), window, cx),

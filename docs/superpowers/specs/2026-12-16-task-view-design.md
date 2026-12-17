@@ -111,9 +111,15 @@ The owner saw five directions on the canvas:
 - **Appearance:** the chrome takes its colors from the active theme's appearance, light or dark,
   never from a fixed palette, so a Catppuccin theme gets a Catppuccin sidebar. The mockup's
   `appearance` tweak shows both. The palette gets three commands, `Appearance: System`,
-  `Appearance: Light`, `Appearance: Dark`, which write `theme.mode` in `settings.json` (a plain
-  theme name becomes `{ mode, light: sh1ft-light, dark: sh1ft-dark }` unless it was one of the
-  two). (Commands are the builder's call, open to the owner.)
+  `Appearance: Light`, `Appearance: Dark`. The choice is kept in the app's own `ui.json`
+  (`appearance`), not written to `settings.json`: the app never rewrites a file the user edits by
+  hand (its comments and layout would be lost), and the override lives with the other state the
+  app writes. With a light/dark pair whose `theme.mode` is `system` (the default), the commands
+  are listed, the mode in force marked; the saved choice wins over macOS, and `Appearance:
+  System` follows macOS again. With a pair `theme.mode` forces to `light` or `dark`, or a single
+  theme, the hand-written choice wins: the commands are hidden and the saved choice is ignored,
+  but kept for when the pair follows the system again. (Commands are the builder's call, open to
+  the owner; the owner accepted keeping the choice in `ui.json`.)
 
 ### Keys (default keymap)
 

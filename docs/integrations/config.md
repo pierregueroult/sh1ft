@@ -136,6 +136,17 @@ ordinary task, its tab where it was, and the pins and the view switch are droppe
 The file name without `.json` is the name settings use. A color a theme lacks or gets wrong is
 the default theme's for that appearance; a theme not found is the default with a problem.
 
+The palette's `Appearance: System`, `Appearance: Light` and `Appearance: Dark` pick a side of the
+light/dark pair, so they are listed only while `theme` is a pair whose `mode` is `system` (the
+default); the mode in force is in the accent. The choice is kept in `ui.json` (`appearance`:
+`system`, `light` or `dark`; absent in an older file, read as `system`), never in
+`settings.json`: sh1ft does not rewrite a file edited by hand, whose comments and layout would be
+lost. `theme.mode` stays the default; once picked from the palette, the saved side wins over
+macOS, and `Appearance: System` follows macOS again. One function resolves the side
+(`appearance::resolved_dark`): with a pair, the palette's mode over macOS; with a single theme
+(a name, or a pair whose `mode` is `light` or `dark`), macOS as before, the saved choice
+ignored but kept. The saved side is read before the first frame.
+
 ## Default mode
 
 | Keys | Action |

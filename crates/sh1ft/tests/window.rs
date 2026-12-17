@@ -1003,7 +1003,7 @@ fn config_problems_show_a_notice_with_a_count(cx: &mut TestAppContext) {
         cx.set_global(sh1ft::appearance::ConfigState {
             config: sh1ft_config::Config::default(),
             sources: sh1ft_config::Sources::for_home(iso.dir.path(), None),
-            dark: true,
+            dark: std::cell::Cell::new(true),
             problems: vec![problem("theme not found: nope"), problem("font-size: big")],
         });
     });

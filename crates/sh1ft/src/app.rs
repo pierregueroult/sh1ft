@@ -82,8 +82,9 @@ impl Root {
             let core = CoreLaunch { bin, paths, env };
             anyhow::Ok((client, core, shell, home, path, clean_quit, api))
         });
-        // Light and dark follow the system; a config edited elsewhere applies when the window
-        // comes back to the front.
+        // macOS's light or dark is passed on: it picks the side unless the palette forced one
+        // (`appearance::set_dark`). A config edited elsewhere applies when the window comes back
+        // to the front.
         cx.observe_window_appearance(window, |_, window, cx| {
             crate::appearance::set_dark(cx, crate::appearance::is_dark(window.appearance()));
         })
@@ -116,7 +117,7 @@ impl Root {
                         }
                         cx.set_global(ApiHandler(api.handler));
                         cx.set_global(api.forge_tokens);
-                        let ui_path = core.paths.root.join("ui.json");
+                        let ui_path = crate::workspace::ui_path(&core.paths.root);
                         let mut workspace = Workspace::load(&ui_path);
                         if clean_quit {
                             workspace.forget_terminals();

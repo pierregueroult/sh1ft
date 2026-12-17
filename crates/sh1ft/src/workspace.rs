@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use sh1ft_hc::{CoreEvent, Status, TerminalInfo};
 
+use crate::appearance::AppearanceMode;
 use crate::diff::{diff_leaf, diff_target};
 use crate::layout::{Dir, Direction, Layout, Rect, RemoveResult};
 use crate::tab::{Shelved, Tab};
@@ -197,6 +198,8 @@ pub struct Workspace {
     pub selected: Option<u64>,
     pub sidebar: SidebarPrefs,
     pub awake: crate::awake::Mode,
+    /// The side of the theme pair picked from the palette.
+    pub appearance: AppearanceMode,
     /// The merge request opened this session from each checkout and branch, by its number;
     /// not saved.
     pub mrs: BTreeMap<(PathBuf, String), u64>,
@@ -219,6 +222,9 @@ pub struct Saved {
     sidebar: SidebarPrefs,
     #[serde(default)]
     awake: crate::awake::Mode,
+    /// Absent in a file from before the palette's appearance: `System`.
+    #[serde(default)]
+    appearance: AppearanceMode,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -260,6 +266,7 @@ impl SavedV1 {
             selected,
             sidebar: SidebarPrefs::default(),
             awake: crate::awake::Mode::default(),
+            appearance: AppearanceMode::default(),
         }
     }
 }
@@ -284,6 +291,7 @@ impl SavedV2 {
             selected: self.selected,
             sidebar: self.sidebar,
             awake: self.awake,
+            appearance: AppearanceMode::default(),
         }
     }
 }
@@ -304,6 +312,20 @@ fn parse_saved(bytes: &[u8]) -> Option<Saved> {
     }
 }
 
+/// Where the workspace is kept, in the core's root folder.
+pub fn ui_path(root: &Path) -> PathBuf {
+    root.join("ui.json")
+}
+
+/// The appearance `ui.json` keeps, read on its own at launch so the first frame has it:
+/// `System` for a missing, broken, older or newer file.
+pub fn saved_appearance(path: &Path) -> AppearanceMode {
+    std::fs::read(path)
+        .ok()
+        .and_then(|bytes| parse_saved(&bytes))
+        .map_or_else(AppearanceMode::default, |saved| saved.appearance)
+}
+
 impl Workspace {
     /// A missing, broken or newer file is an empty workspace. A pane listed twice stays in its
     /// first tab, ratios are brought back in range, a focus on no pane goes to the first one.
@@ -317,6 +339,7 @@ impl Workspace {
         let mut ws = Workspace {
             sidebar: saved.sidebar,
             awake: saved.awake,
+            appearance: saved.appearance,
             ..Workspace::default()
         };
         let selected = saved.selected;
@@ -389,7 +412,7 @@ impl Workspace {
     }
 
     /// Drops every terminal `ui.json` named, for a launch after a clean quit: they were all
-    /// stopped. The sidebar and the awake mode stay.
+    /// stopped. The sidebar, the awake mode and the appearance stay.
     pub fn forget_terminals(&mut self) {
         self.panes.clear();
         self.tabs.clear();
@@ -405,6 +428,7 @@ impl Workspace {
             selected: self.saved_selection(),
             sidebar: self.sidebar.clone(),
             awake: self.awake,
+            appearance: self.appearance,
         }
     }
 
@@ -1444,6 +1468,28 @@ mod tests {
         ws.sidebar.toggle("section:working", true);
         ws.save(&path).unwrap();
         assert_eq!(Workspace::load(&path).sidebar, ws.sidebar);
+    }
+
+    #[test]
+    fn the_appearance_is_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ui.json");
+        let ws = Workspace {
+            appearance: AppearanceMode::Light,
+            ..Workspace::default()
+        };
+        ws.save(&path).unwrap();
+        assert_eq!(Workspace::load(&path).appearance, AppearanceMode::Light);
+        assert_eq!(saved_appearance(&path), AppearanceMode::Light);
+        let (_dir, old) = write(serde_json::json!({"version": 3, "tabs": [], "selected": null}));
+        assert_eq!(Workspace::load(&old).appearance, AppearanceMode::System);
+        assert_eq!(saved_appearance(&old), AppearanceMode::System);
+        let (_dir, v2) = write(serde_json::json!({"version": 2, "tabs": [], "selected": null}));
+        assert_eq!(saved_appearance(&v2), AppearanceMode::System);
+        assert_eq!(
+            saved_appearance(&dir.path().join("missing.json")),
+            AppearanceMode::System
+        );
     }
 
     #[test]

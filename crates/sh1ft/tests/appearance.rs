@@ -91,7 +91,7 @@ fn unchanged_files_are_not_read_again(cx: &mut TestAppContext) {
     cx.update(|cx| set_dark(cx, false));
     cx.update(|cx| reload(cx, false));
     assert_eq!(problems(cx), 1);
-    assert!(!cx.update(|cx| cx.global::<ConfigState>().dark));
+    assert!(!cx.update(|cx| cx.global::<ConfigState>().dark()));
 }
 
 #[test]
