@@ -32,6 +32,7 @@ use crate::diff::view::DiffView;
 use crate::diff::{self, diff_leaf, diff_target};
 use crate::keymap::{Command, KeymapView, Prefix, PrefixOutcome};
 use crate::layout::{Dir, Direction, Rect};
+use crate::motion::Arm;
 use crate::palette::{self, Entry, Palette as PaletteState, Shown};
 use crate::panes::{self, DividerDrag};
 use crate::recipe::{Launch, Recipe, launch_argv};
@@ -173,6 +174,8 @@ pub struct WorkspaceWindow {
     dragging: Option<DividerDrag>,
     /// The sidebar's edge while held.
     sidebar_drag: Option<SidebarDrag>,
+    /// Where the selected task's cards are drawn while they move to their layout.
+    motion: panes::PaneMotion,
     /// The window's width at the last layout, which the sidebar's drawn width depends on.
     viewport: f32,
     /// The prefix machine; None in the default keyboard mode.
@@ -382,6 +385,7 @@ impl WorkspaceWindow {
             viewport,
             dragging: None,
             sidebar_drag: None,
+            motion: panes::PaneMotion::default(),
             confirm: None,
             palette: None,
             palette_loads: Vec::new(),
@@ -1529,6 +1533,9 @@ impl WorkspaceWindow {
     /// Gives the selected tab's panes their views, focuses the focused one, dims the others,
     /// saves what changed, redraws.
     fn after_change(&mut self, before: Saved, window: &mut Window, cx: &mut Context<Self>) {
+        // A change of layout eases into place; a window resize or a divider drag never comes
+        // here, so they stay live.
+        self.motion.arm(Arm::PANES);
         let viewless: Vec<String> = self
             .workspace
             .selected_tab()
@@ -2001,6 +2008,7 @@ impl WorkspaceWindow {
 
     /// A pane bar's fill button: `leaf` takes the whole task, or gives the room back.
     pub(crate) fn fill_leaf(&mut self, leaf: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.motion.arm(Arm::SHELF);
         self.select_with(window, cx, |ws| {
             ws.focus(leaf);
             if ws.focused_leaf() == Some(leaf) {
@@ -2017,6 +2025,7 @@ impl WorkspaceWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.motion.arm(Arm::SHELF);
         self.select_with(window, cx, |ws| {
             ws.focus(leaf);
             if ws.focused_leaf() == Some(leaf) {
@@ -2034,6 +2043,7 @@ impl WorkspaceWindow {
 
     /// A shelf chip, clicked or `cmd-alt-<i + 1>`: its pane comes back, focused.
     pub(crate) fn restore_chip(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.motion.arm(Arm::SHELF);
         self.select_with(window, cx, |ws| {
             ws.restore(i);
         });
@@ -2131,8 +2141,21 @@ impl Render for WorkspaceWindow {
             self.confirm = None;
         }
         let area = self.center_area();
+        let now = std::time::Instant::now();
+        let arm = self.motion.take_arm();
+        // Out of `self` while the body borrows the window to draw.
+        let mut motion = std::mem::take(&mut self.motion);
         let body = match self.workspace.selected_tab() {
-            Some(tab) => panes::body(self, tab, area, &c, cx),
+            Some(tab) => {
+                let frame = panes::Frame {
+                    drawn: area,
+                    last: area,
+                    arm,
+                    now,
+                    motion: &mut motion,
+                };
+                panes::body(self, tab, frame, &c, cx)
+            }
             None => div()
                 .id("panes")
                 .flex_1()
@@ -2145,6 +2168,11 @@ impl Render for WorkspaceWindow {
                 .text_color(c.muted)
                 .child("Press ⌘T to open a terminal"),
         };
+        self.motion = motion;
+        // Frames are asked for only while something moves: an idle window draws none.
+        if self.motion.running(now) {
+            window.request_animation_frame();
+        }
         let center = div()
             .flex_1()
             .min_w_0()

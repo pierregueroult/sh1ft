@@ -196,6 +196,14 @@ impl<T: Lerp> Tracks<T> {
         self.map.get(key)
     }
 
+    pub fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.map.is_empty()
+    }
+
     pub fn retain(&mut self, keep: impl Fn(&str) -> bool) {
         self.map.retain(|key, _| keep(key));
     }

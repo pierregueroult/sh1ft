@@ -5,8 +5,15 @@ use gpui::{
     px,
 };
 
+mod motion;
+
+pub(crate) use motion::PaneMotion;
+
+use std::time::Instant;
+
 use crate::diff::diff_target;
 use crate::layout::{Dir, Rect};
+use crate::motion::Arm;
 use crate::panebar::bar_text;
 use crate::sidebar::icon;
 use crate::tab::Tab;
@@ -143,29 +150,92 @@ pub(crate) fn terminal_rect(card: Rect) -> Rect {
     }
 }
 
-pub(crate) fn body(
-    w: &WorkspaceWindow,
-    tab: &Tab,
-    area: Rect,
-    c: &Chrome,
-    cx: &mut Context<WorkspaceWindow>,
-) -> Stateful<Div> {
-    let rects = if tab.zoomed {
+/// Where a card is drawn while it moves, and the size its terminal is laid out at: the
+/// destination's, from the first frame, so the program is resized once per motion and the moving
+/// card clips it (or shows its own background past it).
+pub(crate) fn frames(drawn: Rect, last: Rect) -> (Rect, (f32, f32)) {
+    let term = terminal_rect(card(last));
+    (card(drawn), (term.w, term.h))
+}
+
+/// The layout rects of `tab` inside `area`: its focused pane alone when it is filled.
+fn tab_rects(tab: &Tab, area: Rect) -> Vec<(String, Rect)> {
+    if tab.zoomed {
         vec![(tab.focused.clone(), area)]
     } else {
         tab.layout.rects(area)
+    }
+}
+
+/// What the panes are drawn from this frame: the area they are drawn in (narrower or wider while
+/// the sidebar slides), the area the layout settles in, the motion armed by the change that
+/// led here, and the time.
+pub(crate) struct Frame<'a> {
+    pub drawn: Rect,
+    pub last: Rect,
+    pub arm: Option<Arm>,
+    pub now: Instant,
+    pub motion: &'a mut PaneMotion,
+}
+
+pub(crate) fn body(
+    w: &WorkspaceWindow,
+    tab: &Tab,
+    frame: Frame,
+    c: &Chrome,
+    cx: &mut Context<WorkspaceWindow>,
+) -> Stateful<Div> {
+    let Frame {
+        drawn: area,
+        last,
+        arm,
+        now: instant,
+        motion,
+    } = frame;
+    // Another task snaps in: its panes did not come from the last one's places.
+    let arm = if motion.tab == Some(tab.id) {
+        arm
+    } else {
+        motion.tab = Some(tab.id);
+        motion.cards.clear();
+        motion.ring.clear();
+        None
     };
+    let rects = tab_rects(tab, area);
+    // A pane gone from the layout with none new: the others close the gap, a little faster.
+    let closed = rects.iter().all(|(a, _)| motion.cards.get(a).is_some())
+        && rects.len() < motion.cards.len();
+    let arm = match arm {
+        Some(Arm::PANES) if closed => Some(Arm::CLOSE),
+        arm => arm,
+    };
+    let lasts: std::collections::HashMap<String, Rect> = tab_rects(tab, last).into_iter().collect();
+    motion
+        .cards
+        .retain(|key| rects.iter().any(|(address, _)| address == key));
     // With more than one card on screen, the focused one wears the accent ring; the others, and
     // a card alone, a shadow.
     let split = rects.len() > 1;
     let last = tab.visible().len() <= 1;
     let now = crate::workspace::now_ms();
     let mut ring = None;
-    let panes = rects.into_iter().map(|(address, r)| {
-        let r = card(r);
+    let moved_focus = motion.focused.as_deref() != Some(tab.focused.as_str());
+    motion.focused = Some(tab.focused.clone());
+    let panes: Vec<_> = rects
+        .into_iter()
+        .map(|(address, target)| {
+            let at = motion.cards.drive(&address, target, instant, arm);
+            let to = lasts.get(&address).copied().unwrap_or(target);
+            (address, frames(at, to))
+        })
+        .collect();
+    let panes = panes.into_iter().map(|(address, (r, (term_w, term_h)))| {
         let focused = split && address == tab.focused;
         if focused {
-            ring = Some(focus_ring(r, c));
+            // The ring rides on its card; it eases on its own only when the focus moves.
+            let ring_arm = moved_focus.then_some(Arm::RING).filter(|_| arm.is_some());
+            let at = motion.ring.drive("ring", r, instant, ring_arm);
+            ring = Some(focus_ring(at, c));
         }
         let bar = bar(
             w,
@@ -179,10 +249,12 @@ pub(crate) fn body(
             c,
             cx,
         );
+        // At its destination's size: the card clips it while it moves.
         let content = div()
             .debug_selector(|| format!("pane-body:{address}"))
-            .flex_1()
-            .min_h_0()
+            .flex_none()
+            .w(px(term_w))
+            .h(px(term_h))
             .children(w.leaf_view(&address));
         div()
             // Named by its pane: its buttons' ids stay its own when the layout changes.
@@ -480,6 +552,32 @@ mod tests {
     use gpui::{Bounds, Pixels, Render, TestAppContext, Window};
 
     use super::*;
+
+    #[test]
+    fn the_terminal_size_comes_from_the_destination() {
+        let last = Rect {
+            x: 0.,
+            y: 0.,
+            w: 400.,
+            h: 300.,
+        };
+        let drawn = Rect { w: 50., ..last };
+        let (card_at, size) = frames(drawn, last);
+        let term = terminal_rect(card(last));
+        assert_eq!(size, (term.w, term.h));
+        assert_eq!(card_at, card(drawn));
+    }
+
+    #[test]
+    fn a_settled_pane_draws_where_it_lies() {
+        let r = Rect {
+            x: 10.,
+            y: 20.,
+            w: 300.,
+            h: 200.,
+        };
+        assert_eq!(frames(r, r).0, card(r));
+    }
 
     #[test]
     fn bar_buttons_read_minimize_fill_close() {
