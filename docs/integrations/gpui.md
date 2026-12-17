@@ -138,6 +138,11 @@ Not covered yet: IME, grapheme clusters under mode 2027.
   width. `WorkspaceWindow::sidebar_width` (0 when collapsed) and `center_origin` (the width, or
   `MAIN_PAD` collapsed) feed the layout (`center_of`) and the hit tests (`pane_rect`, the divider
   drag) alike.
+- Width rules (`sidebar/width.rs`): 272 px by default, held between 220 and 420
+  (`theme::SIDEBAR_WIDTH`, `SIDEBAR_MIN`, `SIDEBAR_MAX`) and, while dragging, under what the
+  window leaves for the panes (`clamp_width`). The width is saved in `ui.json` as
+  `sidebar.width`, absent at the default, next to `sidebar.collapsed`; a saved width out of the
+  bounds loads clamped, and collapsing keeps it.
 - Width handle (`sidebar::handle`): 6 px wide, centered on the sidebar's edge, from the band
   down. It is a child of the window's root drawn after the main area, so its right half, over
   the main area's padding, still takes the press. `CursorStyle::ResizeLeftRight`, and a 2 px
@@ -182,9 +187,18 @@ Not covered yet: IME, grapheme clusters under mode 2027.
   their 7 px corners concentric with the card's 10 px corner.
 - The focused card wears the accent ring only while the task shows more than one card: a lone
   pane, or one filling the task, has the shadow the other cards wear.
+- The ring lies outside the card (`panes::focus_ring`): a sibling of the cards in the panes'
+  layer, not a child of the card, whose bar and body clip. Its box is the card grown by
+  `FOCUS_RING` (2 px) on every side, its radius `PANE_RADIUS + FOCUS_RING`, so its inner edge
+  follows the card's arcs and the card's bar and terminal keep the same place and padding with
+  or without the focus (window test `the_focus_ring_lies_outside_the_card`). The 8 px gap leaves
+  4 px between a ring and the next card. Nothing above the panes clips, so at the main area's
+  edges the ring draws into the 10 px padding, and by the sidebar into its empty right inset.
+  It is drawn after the cards and before the dividers, and has no mouse handler: a press on it
+  reaches the card or the divider grip under it.
 - GPUI clips a card's children to its rectangle, not to its rounded corners: the bar rounds its
   own top corners (`rounded_t(PANE_RADIUS)`, `panes::bar_frame`), the terminal and the diff view
-  their bottom ones, so nothing paints past the card's arcs or the focus ring drawn over them.
+  their bottom ones, so nothing paints past the card's arcs.
 - The top bar holds the task's title chip, the shelf's chips (with the other panes while one
   fills the task), Keep Awake's cup and `+ Add`.
 

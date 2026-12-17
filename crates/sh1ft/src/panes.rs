@@ -162,9 +162,13 @@ pub(crate) fn body(
     let split = rects.len() > 1;
     let last = tab.visible().len() <= 1;
     let now = crate::workspace::now_ms();
+    let mut ring = None;
     let panes = rects.into_iter().map(|(address, r)| {
         let r = card(r);
         let focused = split && address == tab.focused;
+        if focused {
+            ring = Some(focus_ring(r, c));
+        }
         let bar = bar(
             w,
             &address,
@@ -177,8 +181,11 @@ pub(crate) fn body(
             c,
             cx,
         );
-        let content = div().flex_1().min_h_0().children(w.leaf_view(&address));
-        let ring = focused.then(|| focus_ring(c));
+        let content = div()
+            .debug_selector(|| format!("pane-body:{address}"))
+            .flex_1()
+            .min_h_0()
+            .children(w.leaf_view(&address));
         div()
             // Named by its pane: its buttons' ids stay its own when the layout changes.
             .id(ElementId::Name(address.clone().into()))
@@ -208,9 +215,6 @@ pub(crate) fn body(
             }))
             .child(bar)
             .child(content)
-            // The ring sits over the terminal: under a border of its own, the window's backdrop
-            // would show through the border's ring.
-            .children(ring)
     });
     let panes: Vec<_> = panes.collect();
     let dividers = if tab.zoomed {
@@ -256,6 +260,9 @@ pub(crate) fn body(
         .flex_1()
         .min_h_0()
         .children(panes)
+        // Over the cards, so a neighbor's shadow stays under it; under the dividers, which keep
+        // their grip on the gap.
+        .children(ring)
         .children(dividers)
 }
 
@@ -340,7 +347,7 @@ fn bar(
 
 /// The bar's own box: 28 px high, the card's color, its top corners rounded as the card's. GPUI
 /// clips a card's children to its rectangle, not to its rounded corners: a square bar would
-/// paint past the card's arc, and past the focus ring drawn on it.
+/// paint past the card's arc.
 fn bar_frame(c: &Chrome) -> Div {
     div()
         .flex_none()
@@ -360,13 +367,20 @@ fn bar_frame(c: &Chrome) -> Div {
         .text_size(px(theme::TEXT_SM))
 }
 
-/// The focused card's accent ring: over the whole card, rounded as the card, so the bar's
-/// rounded top and the terminal's rounded bottom sit under its arcs.
-fn focus_ring(c: &Chrome) -> Div {
+/// The focused card's accent ring: outside the card, a sibling of it in the panes' layer, so the
+/// card's bar and body keep their place and padding with or without the focus. Its box is the
+/// card grown by the ring on every side and its radius the card's plus the ring, so its inner
+/// edge follows the card's arcs. It takes no mouse events: a click goes to the card or the
+/// divider under it.
+fn focus_ring(card: Rect, c: &Chrome) -> Div {
     div()
+        .debug_selector(|| "focus-ring".into())
         .absolute()
-        .inset_0()
-        .rounded(px(theme::PANE_RADIUS))
+        .left(px(card.x - FOCUS_RING))
+        .top(px(card.y - FOCUS_RING))
+        .w(px(card.w + 2. * FOCUS_RING))
+        .h(px(card.h + 2. * FOCUS_RING))
+        .rounded(px(theme::PANE_RADIUS + FOCUS_RING))
         .map(|mut ring| {
             let edges = &mut ring.style().border_widths;
             for side in [
@@ -526,11 +540,20 @@ mod tests {
     }
 
     #[test]
-    fn the_bar_rounds_its_top_as_the_card_and_the_ring() {
+    fn the_bar_rounds_its_top_as_the_card_and_the_ring_around_it() {
         let c = theme::chrome(&sh1ft_term::Appearance::default(), &Default::default());
         let radius = Some(gpui::AbsoluteLength::Pixels(px(theme::PANE_RADIUS)));
         assert_eq!(corners(bar_frame(&c)), [radius, radius, None, None]);
-        assert_eq!(corners(focus_ring(&c)), [radius; 4]);
+        let card = Rect {
+            x: 4.,
+            y: 4.,
+            w: 200.,
+            h: 100.,
+        };
+        let outer = Some(gpui::AbsoluteLength::Pixels(px(
+            theme::PANE_RADIUS + FOCUS_RING
+        )));
+        assert_eq!(corners(focus_ring(card, &c)), [outer; 4]);
     }
 
     #[test]

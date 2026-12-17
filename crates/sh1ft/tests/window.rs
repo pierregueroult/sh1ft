@@ -2083,3 +2083,46 @@ fn double_clicking_the_handle_resets_the_width(cx: &mut TestAppContext) {
     assert_eq!(window.read_with(cx, |w, _| w.sidebar_width()), 272.);
     assert_eq!(Workspace::load(&ui_path).sidebar.width(), 272., "saved");
 }
+
+/// The focus ring lies outside the focused card: both cards keep their content at the same place
+/// in their card, and the ring is the card grown by its 2 px on every side, inside the window.
+#[gpui::test]
+fn the_focus_ring_lies_outside_the_card(cx: &mut TestAppContext) {
+    use gpui::{point, px, size};
+    use sh1ft::theme::{MAIN_PAD, PANE_BAR};
+    const RING: f32 = 2.;
+
+    let (_iso, window, cx) = open(cx);
+    let (first, second) = tab_split_right(cx, &window);
+    cx.run_until_parked();
+    let focused = window.read_with(cx, |w, _| {
+        w.workspace().focused_address().map(str::to_owned)
+    });
+    assert_eq!(focused.as_deref(), Some(second.as_str()));
+    // `debug_bounds` takes a static name: two leaked strings, once per test.
+    for address in [&first, &second] {
+        let card = window.read_with(cx, |w, _| w.pane_rect(address)).unwrap();
+        let body = cx
+            .debug_bounds(format!("pane-body:{address}").leak())
+            .unwrap_or_else(|| panic!("the body of {address}"));
+        assert_eq!(
+            body.origin,
+            card.origin + point(px(0.), px(PANE_BAR)),
+            "{address}: card {card:?}, body {body:?}"
+        );
+        assert_eq!(body.size.width, card.size.width, "{address}");
+    }
+    let card = window.read_with(cx, |w, _| w.pane_rect(&second)).unwrap();
+    let ring = cx.debug_bounds("focus-ring").expect("the focus ring");
+    assert_eq!(
+        ring,
+        gpui::Bounds::new(
+            card.origin - point(px(RING), px(RING)),
+            card.size + size(px(2. * RING), px(2. * RING)),
+        )
+    );
+    // At the main area's edge, the ring keeps clear of the window's.
+    let viewport = cx.update(|window, _| window.viewport_size());
+    assert_eq!(ring.right(), viewport.width - px(MAIN_PAD - RING));
+    assert_eq!(ring.bottom(), viewport.height - px(MAIN_PAD - RING));
+}
