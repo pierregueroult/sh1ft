@@ -23,13 +23,13 @@ pub const TEXT_XS: f32 = 11.;
 pub const TEXT_SM: f32 = 12.;
 /// Body text.
 pub const TEXT_BODY: f32 = 13.;
-/// Inset of the sidebar's content from its sides and its bottom.
 /// The sidebar's default width, and the bounds a drag keeps it in.
 pub const SIDEBAR_WIDTH: f32 = 272.;
 pub const SIDEBAR_MIN: f32 = 220.;
 pub const SIDEBAR_MAX: f32 = 420.;
 /// Dragging the sidebar's edge below this width hides it.
 pub const SIDEBAR_HIDE_BELOW: f32 = 160.;
+/// Inset of the sidebar's content from its sides and its bottom.
 pub const SIDEBAR_INSET: f32 = 12.;
 /// Inset of a row's content from its sides.
 pub const ROW_INSET: f32 = 10.;

@@ -157,14 +157,15 @@ pub(crate) fn sidebar(input: SidebarInput, cx: &mut Context<WorkspaceWindow>) ->
         )
 }
 
-/// The drag handle's width: it straddles the sidebar's right edge, half on each side.
+/// The drag handle's width: it sits inside the sidebar's right inset, against its edge, never
+/// over the main area.
 const HANDLE: f32 = 6.;
 /// The accent line the handle shows on the edge, hovered or held.
 const HANDLE_LINE: f32 = 2.;
 /// Where the width chip sits from the pointer: right of it and below.
 const CHIP_OFFSET: f32 = 12.;
 
-/// The handle on the sidebar's right edge, under the band: drag to resize, double-click for the
+/// The handle against the sidebar's right edge, under the band: drag to resize, double-click for the
 /// default width. `held` keeps its line shown while dragging.
 pub(crate) fn handle(
     width: f32,
@@ -178,7 +179,7 @@ pub(crate) fn handle(
         .debug_selector(|| "sidebar-handle".into())
         .group("sidebar-handle")
         .absolute()
-        .left(px(width - HANDLE / 2.))
+        .left(px(width - HANDLE))
         .top(px(theme::TRAFFIC_BAND))
         .bottom_0()
         .w(px(HANDLE))
@@ -193,7 +194,7 @@ pub(crate) fn handle(
         .child(
             div()
                 .absolute()
-                .left(px((HANDLE - HANDLE_LINE) / 2.))
+                .right_0()
                 .top_0()
                 .bottom_0()
                 .w(px(HANDLE_LINE))

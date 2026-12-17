@@ -143,9 +143,9 @@ Not covered yet: IME, grapheme clusters under mode 2027.
   window leaves for the panes (`clamp_width`). The width is saved in `ui.json` as
   `sidebar.width`, absent at the default, next to `sidebar.collapsed`; a saved width out of the
   bounds loads clamped, and collapsing keeps it.
-- Width handle (`sidebar::handle`): 6 px wide, centered on the sidebar's edge, from the band
-  down. It is a child of the window's root drawn after the main area, so its right half, over
-  the main area's padding, still takes the press. `CursorStyle::ResizeLeftRight`, and a 2 px
+- Width handle (`sidebar::handle`): 6 px wide, inside the sidebar's right inset (12 px, so it
+  covers no content) and flush with its edge, from the band down. It never lies over a card.
+  It is a child of the window's root drawn after the sidebar. `CursorStyle::ResizeLeftRight`, and a 2 px
   `accent` line on the edge through `group_hover`, kept while held. A press holds the edge
   (`WorkspaceWindow::sidebar_drag`), remembering how far from the edge it landed so a press
   alone moves nothing; the root's `on_mouse_move` turns the pointer into `sidebar::drag_to`,

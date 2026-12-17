@@ -1501,6 +1501,7 @@ impl WorkspaceWindow {
 
     /// Hides the sidebar, or shows it again at its last width; `ui.json` keeps the state.
     pub(crate) fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
+        self.sidebar_drag = None;
         self.workspace.sidebar.toggle_collapsed();
         if let Some(path) = &self.settings.ui_path {
             let _ = self.workspace.save(path);

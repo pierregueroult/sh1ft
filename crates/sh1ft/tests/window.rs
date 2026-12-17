@@ -1991,9 +1991,9 @@ fn press_handle(cx: &mut VisualTestContext, clicks: usize) -> gpui::Point<gpui::
     at
 }
 
-/// Moves the held pointer to `x` on the handle's line.
+/// Moves the held pointer so the edge lands at `x`: the press grabbed the handle 3 px inside it.
 fn drag_handle_to(cx: &mut VisualTestContext, from: gpui::Point<gpui::Pixels>, x: f32) {
-    let to = gpui::point(gpui::px(x), from.y);
+    let to = gpui::point(gpui::px(x) + (from.x - gpui::px(300.)), from.y);
     cx.simulate_mouse_move(to, gpui::MouseButton::Left, gpui::Modifiers::default());
 }
 
@@ -2015,9 +2015,16 @@ fn dragging_the_sidebar_handle_sets_its_width(cx: &mut TestAppContext) {
 
     let (iso, window, cx) = open_at_300(cx);
     let ui_path = iso.dir.path().join("ui.json");
+    cx.dispatch_action(NewTab);
+    wait_until(cx, &window, "a first pane", |w, _| {
+        w.selected_view().is_some()
+    });
     let handle = cx.debug_bounds("sidebar-handle").expect("the drag handle");
     assert_eq!(handle.size.width, px(6.), "{handle:?}");
-    assert_eq!(handle.left(), px(297.), "{handle:?}");
+    assert_eq!(handle.left(), px(294.), "{handle:?}");
+    assert_eq!(handle.right(), px(300.), "{handle:?}");
+    let card = cx.debug_bounds("pane-card").expect("the first card");
+    assert!(handle.right() <= card.left(), "{handle:?} over {card:?}");
     assert_eq!(handle.top(), px(theme::TRAFFIC_BAND), "{handle:?}");
 
     let at = press_handle(cx, 1);
@@ -2064,6 +2071,25 @@ fn dragging_the_handle_far_left_hides_the_sidebar(cx: &mut TestAppContext) {
         window.read_with(cx, |w, _| w.workspace().sidebar.width()),
         300.
     );
+}
+
+/// Collapsing with `cmd-b` mid-drag drops the drag: no chip, and the release keeps the width.
+#[gpui::test]
+fn toggling_the_sidebar_mid_drag_keeps_the_stored_width(cx: &mut TestAppContext) {
+    let (iso, window, cx) = open_at_300(cx);
+    let ui_path = iso.dir.path().join("ui.json");
+    let at = press_handle(cx, 1);
+    drag_handle_to(cx, at, 330.);
+    cx.dispatch_action(ToggleSidebar);
+    cx.run_until_parked();
+    drag_handle_to(cx, at, 350.);
+    release_handle(cx, 350., at.y);
+    assert_eq!(window.read_with(cx, |w, _| w.sidebar_width()), 0.);
+    assert!(
+        window.read_with(cx, |w, _| w.workspace().sidebar.collapsed),
+        "still collapsed"
+    );
+    assert_eq!(Workspace::load(&ui_path).sidebar.width(), 300., "unchanged");
 }
 
 /// A double-click on the handle brings the default width back.
