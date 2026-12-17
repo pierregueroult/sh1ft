@@ -1,5 +1,5 @@
-//! The bar above the panes: the selected task's title chip at the left, its shelf's chips and
-//! `+ Add` at the right. Drawn every frame from the workspace alone: no disk, no git.
+//! The bar above the panes: the selected task's title chip at the left, its shelf's chips, Keep
+//! Awake and `+ Add` at the right. Drawn every frame from the workspace alone: no disk, no git.
 
 use std::path::PathBuf;
 
@@ -7,8 +7,10 @@ use gpui::{
     BoxShadow, Context, Div, FontWeight, MouseButton, Stateful, div, point, prelude::*, px,
 };
 
+use crate::awake::Mode;
 use crate::panebar::bar_text;
 use crate::sections::{Section, TaskRow, pane_section, task_row};
+use crate::sidebar::icon;
 use crate::theme::{self, Chrome};
 use crate::window::WorkspaceWindow;
 use crate::workspace::{Workspace, now_ms};
@@ -20,6 +22,8 @@ const PILL_RADIUS: f32 = 8.;
 /// The inset of the task pill's content, and of a shelf chip's.
 const TASK_PAD: f32 = 12.;
 const CHIP_PAD: f32 = 10.;
+/// Keep Awake's cup.
+const AWAKE_ICON: f32 = 14.;
 
 /// A shelf chip's words: its pane's bar title, and whether that pane waits for the owner (it
 /// would put its task in Needs you).
@@ -104,6 +108,7 @@ pub(crate) fn top_bar(w: &WorkspaceWindow, c: &Chrome, cx: &mut Context<Workspac
                 .gap(px(6.))
                 .children(chips),
         )
+        .child(keep_awake(w.awake(), c, cx))
         .child(add_button(w.keymap().action_caps("add_pane"), c, cx))
 }
 
@@ -185,6 +190,65 @@ fn shelf_chip(
         .on_click(cx.listener(move |w, _, window, cx| w.restore_chip(i, window, cx)))
 }
 
+/// A cup: muted when Off, plain in Auto with a dot while it holds, accent when On.
+fn keep_awake(
+    (mode, holding): (Mode, bool),
+    c: &Chrome,
+    cx: &mut Context<WorkspaceWindow>,
+) -> Stateful<Div> {
+    let color = match mode {
+        Mode::Off => c.muted,
+        Mode::Auto => c.text,
+        Mode::On => c.accent,
+    };
+    let label = mode.label();
+    div()
+        .id("keep-awake")
+        .debug_selector(|| "keep-awake".into())
+        .relative()
+        .flex_none()
+        .size(px(PILL))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(PILL_RADIUS))
+        .hover(|s| s.bg(c.hover))
+        .cursor_pointer()
+        .tooltip(move |_, cx| cx.new(|_| Tooltip(label)).into())
+        .on_click(cx.listener(|w, _, window, cx| w.cycle_awake(window, cx)))
+        .child(icon("icons/coffee.svg", AWAKE_ICON, color))
+        .when(mode == Mode::Auto && holding, |b| {
+            b.child(
+                div()
+                    .absolute()
+                    .top(px(6.))
+                    .right(px(6.))
+                    .size(px(5.))
+                    .rounded_full()
+                    .bg(c.accent),
+            )
+        })
+}
+
+/// The text a hovered control shows.
+struct Tooltip(&'static str);
+
+impl gpui::Render for Tooltip {
+    fn render(&mut self, _: &mut gpui::Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let c = theme::current(cx);
+        div()
+            .px(px(8.))
+            .py(px(4.))
+            .rounded(px(theme::RADIUS))
+            .bg(c.window)
+            .border_1()
+            .border_color(c.hairline)
+            .text_size(px(theme::TEXT_XS))
+            .text_color(c.text)
+            .child(self.0)
+    }
+}
+
 /// `+ Add`, with the caps of the key that opens it.
 fn add_button(
     caps: Option<Vec<String>>,
@@ -193,6 +257,7 @@ fn add_button(
 ) -> Stateful<Div> {
     pill()
         .id("add-pane")
+        .debug_selector(|| "add-pane".into())
         .flex_none()
         .px(px(CHIP_PAD))
         .bg(c.accent)

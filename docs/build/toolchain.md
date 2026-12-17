@@ -56,3 +56,8 @@ of `sh1ft-hc` and `sh1ft` use that binary, or the one named by `SH1FT_TEST_HC_BI
 - `xcode-select -p` pointing at Command Line Tools means no `metal` tool: `gpui` fails with
   `metal shader compilation failed ... unable to find utility "metal"`. With Xcode selected but
   the component missing: `cannot execute tool 'metal' due to missing Metal Toolchain`.
+- The app icon is committed, not built: `crates/sh1ft/resources/AppIcon.icns`, drawn from
+  `AppIcon.svg` next to it. To redraw it: `magick -background none AppIcon.svg master.png`
+  (ImageMagick's own SVG renderer is enough), each iconset size (16, 32, 128, 256, 512 and
+  their `@2x`) with `magick master.png -resize NxN PNG32:AppIcon.iconset/icon_NxN.png`, then
+  `iconutil -c icns AppIcon.iconset`. The PNGs are not committed.

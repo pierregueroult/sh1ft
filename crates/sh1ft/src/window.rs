@@ -515,6 +515,11 @@ impl WorkspaceWindow {
         self.keymap = KeymapView::from_config(config);
     }
 
+    /// Keep Awake's mode, and whether it holds sleep off now.
+    pub(crate) fn awake(&self) -> (crate::awake::Mode, bool) {
+        (self.workspace.awake, self.held.any())
+    }
+
     /// The keys the chrome shows, in the keyboard mode in force.
     pub(crate) fn keymap(&self) -> &KeymapView {
         &self.keymap
@@ -2091,7 +2096,6 @@ impl Render for WorkspaceWindow {
                     workspace: &self.workspace,
                     open: &self.workspace.sidebar,
                     notice,
-                    awake: (self.workspace.awake, self.held.any()),
                     keymap: &self.keymap,
                 },
                 cx,

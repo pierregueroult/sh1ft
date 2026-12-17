@@ -223,7 +223,7 @@ ignored but kept. The saved side is read before the first frame.
 | `cmd-shift-m` | minimize the focused pane to the shelf |
 | `cmd-alt-1` .. `cmd-alt-9` | bring back the shelf's 1st .. 9th chip |
 
-`keep_awake` has no default key: the sidebar's cup and the palette cycle it. `show_diff` has
+`keep_awake` has no default key: the top bar's cup and the palette cycle it. `show_diff` has
 none either: the palette ("Show diff"), `sh1ft diff` in a pane and the "diff" control on a
 finished agent's row open the diff pane beside the terminal.
 

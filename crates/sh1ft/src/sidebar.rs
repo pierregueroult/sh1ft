@@ -6,7 +6,6 @@ use gpui::{
     px,
 };
 
-use crate::awake::Mode;
 use crate::keymap::KeymapView;
 use crate::theme::{self, Chrome, KbdSize};
 use crate::window::WorkspaceWindow;
@@ -46,8 +45,6 @@ pub(crate) struct SidebarInput<'a> {
     pub workspace: &'a Workspace,
     pub open: &'a SidebarPrefs,
     pub notice: Option<(SharedString, bool)>,
-    /// Keep Awake's mode, and whether it holds sleep off now.
-    pub awake: (Mode, bool),
     /// The keys the rows and "New task" show.
     pub keymap: &'a KeymapView,
 }
@@ -69,8 +66,6 @@ const SETTLED: &str = "section:settled";
 
 /// Every row's height.
 const ROW: f32 = 32.;
-/// An icon's size in the footer.
-const ICON: f32 = 14.;
 
 pub(crate) fn sidebar(input: SidebarInput, cx: &mut Context<WorkspaceWindow>) -> impl IntoElement {
     let c = theme::current(cx);
@@ -78,7 +73,6 @@ pub(crate) fn sidebar(input: SidebarInput, cx: &mut Context<WorkspaceWindow>) ->
         workspace,
         open,
         notice,
-        awake,
         keymap,
     } = input;
     let (top, bottom) = tasks::tasks(workspace, open, keymap, &c, cx);
@@ -144,13 +138,12 @@ pub(crate) fn sidebar(input: SidebarInput, cx: &mut Context<WorkspaceWindow>) ->
                         .border_color(c.hairline)
                         .when(docked, |dock| dock.child(bottom))
                         .children(notice)
-                        .child(footer(awake, keymap, &c, cx)),
+                        .child(new_tab(keymap.action_caps("new_tab"), &c, cx)),
                 ),
         )
 }
 
-/// "sh1ft" right of the traffic lights, centered on them. A row, so a logo mark can go before
-/// the name.
+/// The mark, in the accent, then "sh1ft", right of the traffic lights and centered on them.
 fn brand(c: &Chrome) -> impl IntoElement {
     div()
         .absolute()
@@ -160,7 +153,15 @@ fn brand(c: &Chrome) -> impl IntoElement {
         .flex()
         .flex_row()
         .items_center()
-        .gap(px(6.))
+        .gap(px(theme::BRAND_MARK_GAP))
+        .child(
+            gpui::svg()
+                .debug_selector(|| "brand-mark".into())
+                .path(crate::assets::MARK)
+                .flex_none()
+                .size(px(theme::BRAND_ROW))
+                .text_color(c.accent),
+        )
         .child(
             div()
                 .debug_selector(|| "brand-name".into())
@@ -257,103 +258,28 @@ pub(super) fn chevron(open: bool, color: Hsla) -> impl IntoElement {
     )
 }
 
-/// The new task button, as Dia's: an icon and a label, flush left.
-fn footer(
-    awake: (Mode, bool),
-    keymap: &KeymapView,
-    c: &Chrome,
-    cx: &mut Context<WorkspaceWindow>,
-) -> impl IntoElement {
-    div()
-        .flex_none()
-        .flex()
-        .flex_row()
-        .gap(px(DOCK_GAP))
-        .child(new_tab(keymap.action_caps("new_tab"), c, cx))
-        .child(keep_awake(awake, c, cx))
-}
-
-/// A cup: muted when Off, plain in Auto with a dot while it holds, accent when On.
-fn keep_awake(
-    (mode, holding): (Mode, bool),
-    c: &Chrome,
-    cx: &mut Context<WorkspaceWindow>,
-) -> impl IntoElement {
-    let color = match mode {
-        Mode::Off => c.muted,
-        Mode::Auto => c.text,
-        Mode::On => c.accent,
-    };
-    let label = mode.label();
-    div()
-        .id("keep-awake")
-        .relative()
-        .flex_none()
-        .size(px(ROW))
-        .flex()
-        .items_center()
-        .justify_center()
-        .rounded(px(theme::RADIUS))
-        .hover(|s| s.bg(c.hover))
-        .cursor_pointer()
-        .tooltip(move |_, cx| cx.new(|_| Tooltip(label)).into())
-        .on_click(cx.listener(|w, _, window, cx| w.cycle_awake(window, cx)))
-        .child(icon("icons/coffee.svg", ICON, color))
-        .when(mode == Mode::Auto && holding, |b| {
-            b.child(
-                div()
-                    .absolute()
-                    .top(px(6.))
-                    .right(px(6.))
-                    .size(px(5.))
-                    .rounded_full()
-                    .bg(c.accent),
-            )
-        })
-}
-
-/// The text a hovered control shows.
-struct Tooltip(&'static str);
-
-impl gpui::Render for Tooltip {
-    fn render(&mut self, _: &mut gpui::Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let c = theme::current(cx);
-        div()
-            .px(px(8.))
-            .py(px(4.))
-            .rounded(px(theme::RADIUS))
-            .bg(c.window)
-            .border_1()
-            .border_color(c.hairline)
-            .text_size(px(theme::TEXT_XS))
-            .text_color(c.text)
-            .child(self.0)
-    }
-}
-
-/// "New task", with the caps of the key that runs it.
+/// "New task", as Dia's: a label flush left, with the caps of the key that runs it.
 fn new_tab(
     caps: Option<Vec<String>>,
     c: &Chrome,
     cx: &mut Context<WorkspaceWindow>,
 ) -> impl IntoElement {
-    div().flex_1().child(
-        div()
-            .id("new-tab")
-            .h(px(ROW))
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(8.))
-            .px(px(theme::ROW_INSET))
-            .rounded(px(theme::RADIUS))
-            .text_color(c.muted)
-            .hover(|s| s.bg(c.hover).text_color(c.text))
-            .cursor_pointer()
-            .on_click(cx.listener(|w, _, window, cx| w.run_shell(None, window, cx)))
-            .child(div().flex_1().child("+ New task"))
-            .children(caps.map(|caps| theme::kbd(&caps, KbdSize::Small, c))),
-    )
+    div()
+        .id("new-tab")
+        .flex_none()
+        .h(px(ROW))
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(8.))
+        .px(px(theme::ROW_INSET))
+        .rounded(px(theme::RADIUS))
+        .text_color(c.muted)
+        .hover(|s| s.bg(c.hover).text_color(c.text))
+        .cursor_pointer()
+        .on_click(cx.listener(|w, _, window, cx| w.run_shell(None, window, cx)))
+        .child(div().flex_1().child("+ New task"))
+        .children(caps.map(|caps| theme::kbd(&caps, KbdSize::Small, c)))
 }
 
 #[cfg(test)]

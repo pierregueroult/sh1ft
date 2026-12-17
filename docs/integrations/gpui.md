@@ -118,10 +118,12 @@ Not covered yet: IME, grapheme clusters under mode 2027.
   and `+ Add` show their bindings' caps too (`theme::kbd`). A task keeps its number while it moves between sections.
   `sidebar::drawn` lists the rows the sidebar draws, for tests: it and the render walk the
   sections apart, and a unit test holds them together.
-- The traffic band (40 px) shows "sh1ft" at 13 px semibold in `text`, 12 px right of the last
-  traffic light and centered on them (`theme::TRAFFIC_LIGHTS_RIGHT`, `TRAFFIC_LIGHTS_MIDDLE`,
-  from the buttons' Accessibility frames on macOS 26: 16 × 16, one every 23 points). The name
-  sits in a 16 px row so a logo mark can go before it.
+- The traffic band (40 px) shows the mark (`assets/brand/sh1ft-mark.svg`, a key cap holding the
+  shift arrow, 16 px in `accent`), 6 px, then "sh1ft" at 13 px semibold in `text`, in a 16 px
+  row 12 px right of the last traffic light and centered on them (`theme::TRAFFIC_LIGHTS_RIGHT`,
+  `TRAFFIC_LIGHTS_MIDDLE`, from the buttons' Accessibility frames on macOS 26: 16 × 16, one
+  every 23 points). The mark sits at whole pixels (left 89, top 16).
+- The sidebar's footer holds only "New task".
 - A new agent stays in attention, "Waiting for a prompt", while it is idle and has never run a
   turn since its pane appeared (`Pane::worked`, set by a `working`, `done` or `error` status,
   cleared when the status goes away, saved in `ui.json` as `worked`); once it has, idle
@@ -131,7 +133,9 @@ Not covered yet: IME, grapheme clusters under mode 2027.
   notification, and the Dock badge counts the agents waiting.
 - Keep Awake (`awake.rs`, `macos::SleepHold`): IOKit power assertions named "sh1ft". Auto holds
   idle system sleep while a pane reports `working`; On also holds the display. macOS drops them
-  when the app ends. The mode is saved in `ui.json`.
+  when the app ends. The mode is saved in `ui.json`. Its control is a cup in the top bar, a
+  30 px square just left of `+ Add`: muted when Off, `text` in Auto with an accent dot while it
+  holds, `accent` when On; a click cycles the mode, the tooltip names it.
 
 ## Panes (`panes.rs`, `panebar.rs`, `topbar.rs`)
 
@@ -150,7 +154,7 @@ Not covered yet: IME, grapheme clusters under mode 2027.
   own top corners (`rounded_t(PANE_RADIUS)`, `panes::bar_frame`), the terminal and the diff view
   their bottom ones, so nothing paints past the card's arcs or the focus ring drawn over them.
 - The top bar holds the task's title chip, the shelf's chips (with the other panes while one
-  fills the task) and `+ Add`.
+  fills the task), Keep Awake's cup and `+ Add`.
 
 ## Keyboard modes, palette and modal keys (`crates/sh1ft/src/window.rs`, `keymap.rs`)
 

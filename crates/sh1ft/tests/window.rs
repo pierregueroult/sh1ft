@@ -1771,7 +1771,7 @@ fn quit_waits_for_merge_requests_without_a_server() {
 }
 
 /// With no task, the sidebar still shows "Needs you" and "Working", each with its empty line,
-/// and the app's name sits right of the traffic lights, centered on them, inside the band.
+/// and the app's mark and name sit right of the traffic lights, centered on them, inside the band.
 #[gpui::test]
 fn an_empty_sidebar_keeps_its_sections_and_names_the_app(cx: &mut TestAppContext) {
     use gpui::px;
@@ -1787,16 +1787,41 @@ fn an_empty_sidebar_keeps_its_sections_and_names_the_app(cx: &mut TestAppContext
         cx.debug_bounds("empty-section:working").is_some(),
         "No agent working"
     );
+    // The mark first, 16 px at whole pixels, then the name 6 px after it.
+    let mark = cx.debug_bounds("brand-mark").expect("the app's mark");
+    let left = theme::TRAFFIC_LIGHTS_RIGHT + theme::BRAND_GAP;
+    assert_eq!(mark.left(), px(left), "{mark:?}");
+    assert_eq!(mark.size.width, px(theme::BRAND_ROW), "{mark:?}");
+    assert_eq!(mark.size.height, px(theme::BRAND_ROW), "{mark:?}");
+    assert_eq!(f32::from(mark.top()).fract(), 0., "{mark:?}");
     let name = cx.debug_bounds("brand-name").expect("the app's name");
     assert_eq!(
         name.left(),
-        px(theme::TRAFFIC_LIGHTS_RIGHT + theme::BRAND_GAP),
+        px(left + theme::BRAND_ROW + theme::BRAND_MARK_GAP),
         "{name:?}"
     );
-    let middle = (name.top() + name.bottom()) / 2.;
-    assert!(
-        (middle - px(theme::TRAFFIC_LIGHTS_MIDDLE)).abs() < px(0.5),
-        "{name:?}"
-    );
-    assert!(name.bottom() <= px(theme::TRAFFIC_BAND), "{name:?}");
+    for part in [mark, name] {
+        let middle = (part.top() + part.bottom()) / 2.;
+        assert!(
+            (middle - px(theme::TRAFFIC_LIGHTS_MIDDLE)).abs() < px(0.5),
+            "{part:?}"
+        );
+        assert!(part.bottom() <= px(theme::TRAFFIC_BAND), "{part:?}");
+    }
+}
+
+/// Keep Awake sits in the top bar, a 30 px square right before `+ Add`, out of the sidebar.
+#[gpui::test]
+fn keep_awake_sits_before_add_in_the_top_bar(cx: &mut TestAppContext) {
+    use gpui::px;
+
+    let (_iso, _window, cx) = open(cx);
+    cx.run_until_parked();
+    let cup = cx.debug_bounds("keep-awake").expect("Keep Awake");
+    let add = cx.debug_bounds("add-pane").expect("+ Add");
+    assert_eq!(cup.size.width, px(30.), "{cup:?}");
+    assert_eq!(cup.size.height, px(30.), "{cup:?}");
+    assert_eq!(cup.right() + px(6.), add.left(), "{cup:?} {add:?}");
+    assert_eq!(cup.center().y, add.center().y, "{cup:?} {add:?}");
+    assert!(cup.left() > px(272.), "{cup:?}");
 }
