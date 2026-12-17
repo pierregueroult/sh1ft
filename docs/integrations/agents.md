@@ -32,6 +32,19 @@ Sources:
 
 The release pages show no year; 2026 follows from the Codex PR merge date (October 9, 2026).
 
+### Icons
+
+Each sidebar row shows its agent on a tile (`sections::agent_icon`, keyed on the OSC 7501 `app`
+through `sections::agent_name`):
+
+| Agent | Icon | Color |
+| --- | --- | --- |
+| Claude Code | Simple Icons `claude` (`icons/agents/claude.svg`) | `warm` |
+| Codex | Phosphor `brackets-curly`: Simple Icons no longer ships an OpenAI logo | `text` |
+| Vibe | Simple Icons `mistralai` (`icons/agents/mistralai.svg`) | `attention` |
+| Any other agent | Phosphor `robot` | `muted` |
+| A shell (no status) | Phosphor `terminal-window` | `muted` |
+
 ## Agents can call sh1ft
 
 Every pane sh1ft opens carries `SH1FT_SOCKET`, `SH1FT_TOKEN` and the `sh1ft` command on `PATH`

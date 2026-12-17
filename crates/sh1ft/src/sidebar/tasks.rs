@@ -4,16 +4,27 @@
 use std::path::PathBuf;
 
 use gpui::{
-    AnyElement, Context, FontWeight, IntoElement, ParentElement, SharedString, Styled, div,
-    prelude::*, px,
+    AnyElement, BoxShadow, Context, FontWeight, IntoElement, ParentElement, SharedString, Styled,
+    div, point, prelude::*, px,
 };
 
-use super::{ATTENTION, SETTLED, SHELLS, WORKING, header, header_row, is_open, opens_by_default};
+use super::{
+    ATTENTION, SETTLED, SHELLS, WORKING, header, header_row, icon, is_open, opens_by_default,
+};
 use crate::keymap::KeymapView;
-use crate::sections::{self, RowState, TaskRow, TaskSections};
+use crate::sections::{self, AgentIcon, RowState, TaskRow, TaskSections};
 use crate::theme::{self, Chrome, KbdSize};
 use crate::window::WorkspaceWindow;
 use crate::workspace::{SidebarPrefs, Workspace};
+
+/// A row's padding above and below; its sides take `theme::ROW_INSET`.
+const ROW_PAD_Y: f32 = 8.;
+/// The space between the agent's tile and the row's lines, and between two lines.
+const ROW_GAP: f32 = 10.;
+const LINE_GAP: f32 = 3.;
+/// The agent's tile, and the icon on it.
+const TILE: f32 = 24.;
+const TILE_ICON: f32 = 14.;
 
 /// The sections in drawn order: key, label, their tasks.
 fn sections(s: &TaskSections) -> [(&'static str, &'static str, &[u64]); 4] {
@@ -99,8 +110,8 @@ fn top_header(label: &'static str, count: usize, c: &Chrome) -> impl IntoElement
     header_row(label, count, c)
 }
 
-/// A task as T3 Code draws a thread: its repository, state and key; its title; where it works,
-/// one fact and whose agent it is.
+/// A task's row: its agent's tile on the left; then its project, state and key; its title; where
+/// it works and one fact.
 fn task_row(
     id: u64,
     row: TaskRow,
@@ -111,9 +122,9 @@ fn task_row(
     cx: &mut Context<WorkspaceWindow>,
 ) -> impl IntoElement {
     let state_color = match row.state_kind {
-        RowState::Waiting => c.status(Some("blocked")),
-        RowState::Done => c.added(),
-        RowState::Failed => c.removed(),
+        RowState::Waiting => c.attention,
+        RowState::Done => c.success,
+        RowState::Failed => c.danger,
         RowState::Quiet => c.muted,
     };
     let hover = c.hover;
@@ -121,43 +132,80 @@ fn task_row(
         .id(("task", id))
         .flex_none()
         .flex()
-        .flex_col()
-        .gap(px(4.))
-        .px(px(10.))
-        .py(px(8.))
-        .rounded(px(theme::RADIUS + 3.))
-        .when(selected, |card| card.bg(c.raised))
+        .flex_row()
+        .items_start()
+        .gap(px(ROW_GAP))
+        .px(px(theme::ROW_INSET))
+        .py(px(ROW_PAD_Y))
+        .rounded(px(theme::RADIUS))
+        .when(selected, |card| {
+            card.bg(c.card).shadow(vec![BoxShadow {
+                color: c.shadow,
+                offset: point(px(0.), px(1.)),
+                blur_radius: px(1.),
+                spread_radius: px(0.),
+            }])
+        })
         .when(!selected, |card| card.hover(move |s| s.bg(hover)))
         .cursor_pointer()
         .on_click(cx.listener(move |w, _, window, cx| w.select_tab(id, window, cx)))
-        .child(
-            line()
-                .text_size(px(theme::TEXT_XS))
-                .text_color(c.muted)
-                .child(text(row.repo))
-                .when(!row.state.is_empty(), |l| {
-                    l.child(div().flex_none().text_color(state_color).child(row.state))
-                })
-                .children(done.map(|address| diff_control(address, id, c, cx)))
-                .children(row.key.map(|key| theme::kbd(&key, KbdSize::Small, c))),
-        )
+        .child(agent_tile(row.agent_icon, c))
         .child(
             div()
-                .overflow_hidden()
-                .whitespace_nowrap()
-                .text_ellipsis()
-                .text_color(c.text)
-                .font_weight(FontWeight::MEDIUM)
-                .child(row.title),
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(px(LINE_GAP))
+                .child(
+                    line()
+                        .text_size(px(theme::TEXT_SM))
+                        .text_color(c.muted)
+                        .child(
+                            div()
+                                .flex_none()
+                                .size(px(theme::PROJECT_DOT))
+                                .rounded_full()
+                                .bg(c.tint(&row.project_key)),
+                        )
+                        .child(text(row.repo))
+                        .when(!row.state.is_empty(), |l| {
+                            l.child(div().flex_none().text_color(state_color).child(row.state))
+                        })
+                        .children(row.key.map(|key| theme::kbd(&key, KbdSize::Small, c))),
+                )
+                .child(
+                    div()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .text_size(px(theme::TEXT_BODY))
+                        .text_color(c.text)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(row.title),
+                )
+                .child(
+                    line()
+                        .text_size(px(theme::TEXT_XS))
+                        .text_color(c.muted)
+                        .child(place(row.place, mono))
+                        .children(row.fact.map(|fact| div().flex_none().child(fact)))
+                        .children(done.map(|address| diff_control(address, id, c, cx))),
+                ),
         )
-        .child(
-            line()
-                .text_size(px(theme::TEXT_XS))
-                .text_color(c.muted)
-                .child(place(row.place, mono))
-                .children(row.fact.map(|fact| div().flex_none().child(fact)))
-                .children(row.agent.map(|agent| div().flex_none().child(agent))),
-        )
+}
+
+/// The agent's icon on a `raised` tile, a shell's terminal without one.
+fn agent_tile(agent: AgentIcon, c: &Chrome) -> impl IntoElement {
+    div()
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .size(px(TILE))
+        .rounded(px(theme::CHIP_RADIUS))
+        .bg(c.raised)
+        .child(icon(agent.path(), TILE_ICON, agent.color(c)))
 }
 
 /// The branch or folder, in the terminal's font, cut short to leave room for the rest.

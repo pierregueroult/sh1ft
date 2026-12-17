@@ -100,11 +100,19 @@ Not covered yet: IME, grapheme clusters under mode 2027.
 - One row per task (`sidebar/tasks.rs`), sorted by what it needs (`sections::task_sections`):
   "Needs you" and "Shells" on top, "Working" and "Settled" docked at the bottom, each folding
   (Settled folded by default; folding is saved in `ui.json`). A task goes where its most urgent
-  agent goes, a shelved pane included; a task with no agent is a shell. A row has three lines:
-  the repository, the state and the key caps of the task's binding (`⌘` `1`, or `⌃` `A` `1` in
-  the prefix mode, as `KeymapView::caps` reads the keymap in force); the title; the branch or
-  folder, one fact (`N panes`, `MR !N`) and the agent's name. "New task" and `+ Add` show their
-  bindings' caps too (`theme::kbd`). A task keeps its number while it moves between sections.
+  agent goes, a shelved pane included; a task with no agent is a shell. On a row's left, a
+  24 × 24 `raised` tile holds the agent's icon (`sections::agent_icon`,
+  [agents](agents.md#icons)). Then three lines: at 12 px, the project's 7 px dot, the
+  repository, the state ("Waiting 4m" in `attention`, "Done" in `success`, "Failed" in
+  `danger`, else the age) and the key caps of the task's binding (`⌘` `1`, or `⌃` `A` `1` in the
+  prefix mode, as `KeymapView::caps` reads the keymap in force); at 13 px semibold, the title; at
+  11 px, the branch or folder in the terminal's font, one fact (`N panes`, `MR !N`) and the
+  "diff" control of a finished agent. Padding 8 10, radius 8, 10 between the tile and the lines,
+  3 between lines; the selected row is `card` with `shadow`. The dot's color is
+  `Chrome::tint(TaskRow::project_key)`: the git folder every worktree of the repository shares
+  (`Project::repo`, read from the `.git` files when a pane's cwd changes, no git run), the folder
+  outside git, else the cwd. The top bar's task pill keys its dot on the same string. "New task"
+  and `+ Add` show their bindings' caps too (`theme::kbd`). A task keeps its number while it moves between sections.
   `sidebar::drawn` lists the rows the sidebar draws, for tests: it and the render walk the
   sections apart, and a unit test holds them together.
 - An agent done or failed while on another pane stays in attention until its pane is focused

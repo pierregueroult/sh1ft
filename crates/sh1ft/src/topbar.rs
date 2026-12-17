@@ -20,8 +20,6 @@ const PILL_RADIUS: f32 = 8.;
 /// The inset of the task pill's content, and of a shelf chip's.
 const TASK_PAD: f32 = 12.;
 const CHIP_PAD: f32 = 10.;
-/// The project dot before the task's title.
-const DOT: f32 = 7.;
 
 /// A shelf chip's words: its pane's bar title, and whether that pane waits for the owner (it
 /// would put its task in Needs you).
@@ -72,11 +70,11 @@ pub(crate) fn top_bar(w: &WorkspaceWindow, c: &Chrome, cx: &mut Context<Workspac
     let ws = w.workspace();
     let now = now_ms();
     let home = std::env::var_os("HOME").map(PathBuf::from);
-    // The project's color keys on the name the sidebar shows for it.
+    // The project's color keys on what the sidebar's dot keys on.
     let title = ws.selected_tab().map(|tab| {
         let row = task_row(ws, tab, now, home.as_deref(), w.keymap());
         let (title, muted) = title_words(&row);
-        (title, muted, row.repo)
+        (title, muted, row.project_key)
     });
     let chips = chips(ws, now)
         .into_iter()
@@ -131,7 +129,7 @@ fn title_chip(title: String, muted: String, project: &str, c: &Chrome) -> Div {
         .child(
             div()
                 .flex_none()
-                .size(px(DOT))
+                .size(px(theme::PROJECT_DOT))
                 .rounded_full()
                 .bg(c.tint(project)),
         )
@@ -212,7 +210,7 @@ mod tests {
     use sh1ft_hc::{CoreEvent, Status, TerminalInfo};
 
     use super::*;
-    use crate::sections::RowState;
+    use crate::sections::{AgentIcon, RowState};
 
     fn terminal(address: &str, state: Option<&str>) -> TerminalInfo {
         TerminalInfo {
@@ -344,6 +342,8 @@ mod tests {
             place: "feat/task-view".into(),
             fact: None,
             agent: Some("Claude Code".into()),
+            agent_icon: AgentIcon::Claude,
+            project_key: "/w/sh1ft/.git".into(),
         };
         assert_eq!(
             title_words(&row),

@@ -15,6 +15,8 @@ use crate::appearance::UiTheme;
 pub const RADIUS: f32 = 8.;
 /// Corner radius of chips.
 pub const CHIP_RADIUS: f32 = 6.;
+/// A project's color dot, in a sidebar row and in the top bar's task pill.
+pub const PROJECT_DOT: f32 = 7.;
 /// Smallest text.
 pub const TEXT_XS: f32 = 11.;
 /// Small text: the pane bars.

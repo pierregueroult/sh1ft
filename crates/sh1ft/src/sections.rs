@@ -3,11 +3,13 @@
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
+use gpui::Hsla;
 use sh1ft_hc::Status;
 
 use crate::keymap::KeymapView;
 use crate::sidebar::URGENCY;
 use crate::tab::Tab;
+use crate::theme::Chrome;
 use crate::workspace::{Pane, Workspace, display_title};
 
 /// Where an agent goes in the agents view.
@@ -153,6 +155,12 @@ pub(crate) struct TaskRow {
     pub fact: Option<String>,
     /// The agent's name, as [`agent_name`] spells it.
     pub agent: Option<String>,
+    pub agent_icon: AgentIcon,
+    /// What the project's color keys on, the same in the sidebar and the top bar: the git folder
+    /// every worktree of the repository shares, the folder outside git, the cwd without a
+    /// project, else empty. Read from [`Project::repo`], found when the cwd changes: no disk, no
+    /// git here.
+    pub project_key: String,
 }
 
 pub(crate) fn task_row(
@@ -191,6 +199,12 @@ pub(crate) fn task_row(
         agent: status
             .map(|s| agent_name(&s.app))
             .filter(|name| !name.is_empty()),
+        agent_icon: agent_icon(status.map(|s| s.app.as_str())),
+        project_key: project
+            .map(|p| p.repo.as_path())
+            .or_else(|| pane.and_then(|p| p.cwd.as_deref()))
+            .map(|key| key.display().to_string())
+            .unwrap_or_default(),
     }
 }
 
@@ -252,6 +266,54 @@ pub(crate) fn agent_name(app: &str) -> String {
         "Vibe".into()
     } else {
         app.into()
+    }
+}
+
+/// The icon on the left of a task's row: whose agent works in it, or a shell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AgentIcon {
+    Claude,
+    Codex,
+    Vibe,
+    /// An agent sh1ft has no logo for.
+    Other,
+    /// No agent: a plain terminal.
+    Shell,
+}
+
+impl AgentIcon {
+    /// The icon's asset. Simple Icons ships no OpenAI logo any more: Codex gets Phosphor's
+    /// curly brackets.
+    pub(crate) fn path(self) -> &'static str {
+        match self {
+            Self::Claude => "icons/agents/claude.svg",
+            Self::Codex => "icons/brackets-curly.svg",
+            Self::Vibe => "icons/agents/mistralai.svg",
+            Self::Other => "icons/robot.svg",
+            Self::Shell => "icons/terminal-window.svg",
+        }
+    }
+
+    pub(crate) fn color(self, c: &Chrome) -> Hsla {
+        match self {
+            Self::Claude => c.warm,
+            Self::Codex => c.text,
+            Self::Vibe => c.attention,
+            Self::Other | Self::Shell => c.muted,
+        }
+    }
+}
+
+/// The icon for an agent's OSC 7501 `app`, through [`agent_name`]; None is a shell.
+pub(crate) fn agent_icon(app: Option<&str>) -> AgentIcon {
+    let Some(app) = app else {
+        return AgentIcon::Shell;
+    };
+    match agent_name(app).as_str() {
+        "Claude Code" => AgentIcon::Claude,
+        "Codex" => AgentIcon::Codex,
+        "Vibe" => AgentIcon::Vibe,
+        _ => AgentIcon::Other,
     }
 }
 
@@ -888,6 +950,139 @@ mod tests {
         assert_eq!(agent_name("vibe"), "Vibe");
         assert_eq!(agent_name("mistral-vibe"), "Vibe");
         assert_eq!(agent_name("aider"), "aider");
+    }
+
+    #[test]
+    fn agents_get_their_icons() {
+        assert_eq!(agent_icon(Some("claude-code")), AgentIcon::Claude);
+        assert_eq!(agent_icon(Some("codex")), AgentIcon::Codex);
+        assert_eq!(agent_icon(Some("vibe")), AgentIcon::Vibe);
+        assert_eq!(agent_icon(Some("mistral-vibe")), AgentIcon::Vibe);
+        assert_eq!(agent_icon(Some("aider")), AgentIcon::Other);
+        assert_eq!(
+            agent_icon(Some("")),
+            AgentIcon::Other,
+            "an agent all the same"
+        );
+        assert_eq!(agent_icon(None), AgentIcon::Shell);
+    }
+
+    #[test]
+    fn every_agent_icon_is_a_built_in_asset() {
+        use gpui::AssetSource;
+        for icon in [
+            AgentIcon::Claude,
+            AgentIcon::Codex,
+            AgentIcon::Vibe,
+            AgentIcon::Other,
+            AgentIcon::Shell,
+        ] {
+            assert!(
+                crate::assets::Assets.load(icon.path()).unwrap().is_some(),
+                "{icon:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_row_carries_its_agents_icon() {
+        let mut ws = Workspace::default();
+        ws.apply(&CoreEvent::Snapshot(vec![
+            TerminalInfo {
+                status: Some(Status {
+                    state: "working".into(),
+                    app: "codex".into(),
+                    ..Status::default()
+                }),
+                ..terminal("a", None, None)
+            },
+            terminal("b", None, None),
+        ]));
+        let row = |i: usize| task_row(&ws, &ws.tabs[i], 0, None, &keys()).agent_icon;
+        assert_eq!(row(0), AgentIcon::Codex);
+        assert_eq!(row(1), AgentIcon::Shell);
+    }
+
+    /// Runs git in `dir`, away from the owner's config and any repository the tests run in.
+    fn git(dir: &Path, args: &[&str]) {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args([
+                "-c",
+                "user.name=Hôtel Brumelonde",
+                "-c",
+                "user.email=brumelonde@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_INDEX_FILE")
+            .env_remove("GIT_WORK_TREE")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    fn two_worktrees_of_one_repo_share_a_project_color() {
+        let dir = tempfile::tempdir().unwrap();
+        let main = dir.path().join("brumelonde-api");
+        std::fs::create_dir(&main).unwrap();
+        git(&main, &["init", "-q", "-b", "main"]);
+        std::fs::write(main.join("rooms.txt"), "Chambre 11\n").unwrap();
+        git(&main, &["add", "-A"]);
+        git(&main, &["commit", "-q", "-m", "list the rooms"]);
+        let tree = dir.path().join("brumelonde-api-spa");
+        git(
+            &main,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "feat/spa",
+                tree.to_str().unwrap(),
+            ],
+        );
+        let other = dir.path().join("marnegrise-site");
+        std::fs::create_dir(&other).unwrap();
+        git(&other, &["init", "-q", "-b", "main"]);
+
+        let mut ws = Workspace::default();
+        ws.apply(&CoreEvent::Snapshot(vec![
+            terminal("a", Some(&main), None),
+            terminal("b", Some(&tree), None),
+            terminal("c", Some(&other), None),
+            terminal("d", None, None),
+        ]));
+        let key = |i: usize| task_row(&ws, &ws.tabs[i], 0, None, &keys()).project_key;
+        assert_eq!(key(0), key(1), "two worktrees, one project");
+        assert_ne!(key(0), key(2), "another repository");
+        // The key is the repository's shared git folder, as git itself names it.
+        let common = sh1ft_git::common_dir(&tree).unwrap();
+        assert_eq!(key(1), common.display().to_string());
+        // Outside git, the folder; with no folder at all, still a key.
+        let plain = dir.path().join("plain");
+        std::fs::create_dir(&plain).unwrap();
+        let mut outside = Workspace::default();
+        outside.apply(&CoreEvent::Snapshot(vec![terminal(
+            "p",
+            Some(&plain),
+            None,
+        )]));
+        assert_eq!(
+            task_row(&outside, &outside.tabs[0], 0, None, &keys()).project_key,
+            plain.display().to_string()
+        );
+        assert_eq!(key(3), "");
     }
 
     #[test]
