@@ -239,7 +239,7 @@ fn min_pane(window: &Window, cx: &App) -> (f32, f32) {
 /// Where the terminals' area starts in the window: right of the sidebar, under the main area's
 /// padding, the top bar and a gap.
 pub(crate) const CENTER_ORIGIN: (f32, f32) = (
-    sidebar::WIDTH,
+    theme::SIDEBAR_WIDTH,
     theme::MAIN_PAD + theme::TOP_BAR + theme::GAP,
 );
 
@@ -247,7 +247,7 @@ pub(crate) const CENTER_ORIGIN: (f32, f32) = (
 /// under the top bar and a gap: where the panes lie.
 fn center_of(window: &Window) -> Size<Pixels> {
     let mut center = window.viewport_size();
-    center.width -= px(sidebar::WIDTH + theme::MAIN_PAD);
+    center.width -= px(theme::SIDEBAR_WIDTH + theme::MAIN_PAD);
     center.height -= px(2. * theme::MAIN_PAD + theme::TOP_BAR + theme::GAP);
     center
 }

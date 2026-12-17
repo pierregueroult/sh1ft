@@ -12,10 +12,12 @@ use crate::window::WorkspaceWindow;
 use crate::workspace::{SidebarPrefs, Workspace};
 
 mod tasks;
+mod width;
+
+pub(crate) use width::clamp_width;
 
 pub(crate) use tasks::drawn;
 
-pub(crate) const WIDTH: f32 = 272.;
 /// The content's padding at the top, under the traffic lights' band.
 const PAD_TOP: f32 = 14.;
 /// The space between two sections.
@@ -103,7 +105,7 @@ pub(crate) fn sidebar(input: SidebarInput, cx: &mut Context<WorkspaceWindow>) ->
     div()
         .id("sidebar")
         .flex_none()
-        .w(px(WIDTH))
+        .w(px(theme::SIDEBAR_WIDTH))
         .h_full()
         .flex()
         .flex_col()

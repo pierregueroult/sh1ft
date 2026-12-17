@@ -13,7 +13,7 @@ use crate::appearance::AppearanceMode;
 use crate::diff::{diff_leaf, diff_target};
 use crate::layout::{Dir, Direction, Layout, Rect, RemoveResult};
 use crate::tab::{Shelved, Tab};
-use crate::{sections, sidebar};
+use crate::{sections, sidebar, theme};
 
 /// Whether the window holds a terminal view for a pane.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -151,14 +151,36 @@ pub fn now_ms() -> u64 {
 }
 
 /// What the sidebar remembers between launches.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SidebarPrefs {
     /// The sections and folders folded or opened against their default, by key.
     pub open: BTreeMap<String, bool>,
+    /// The width dragged to; absent at the default.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub width: Option<f32>,
+    /// The sidebar is hidden.
+    pub collapsed: bool,
 }
 
 impl SidebarPrefs {
+    /// The saved width, held between the bounds; the default when none was saved.
+    pub fn width(&self) -> f32 {
+        self.width.map_or(theme::SIDEBAR_WIDTH, |w| {
+            sidebar::clamp_width(w, f32::INFINITY)
+        })
+    }
+
+    /// Remembers `width` held between the bounds; the default width is forgotten.
+    pub fn set_width(&mut self, width: f32) {
+        let width = sidebar::clamp_width(width, f32::INFINITY);
+        self.width = (width != theme::SIDEBAR_WIDTH).then_some(width);
+    }
+
+    pub fn toggle_collapsed(&mut self) {
+        self.collapsed = !self.collapsed;
+    }
+
     pub fn is_open(&self, key: &str, default: bool) -> bool {
         self.open.get(key).copied().unwrap_or(default)
     }
@@ -1495,6 +1517,31 @@ mod tests {
         ws.sidebar.toggle("section:working", true);
         ws.save(&path).unwrap();
         assert_eq!(Workspace::load(&path).sidebar, ws.sidebar);
+    }
+
+    #[test]
+    fn the_sidebar_width_and_fold_are_saved() {
+        let (_dir, old) = write(serde_json::json!({"version": 3, "tabs": [], "selected": null}));
+        let ws = Workspace::load(&old);
+        assert_eq!(ws.sidebar.width(), 272.);
+        assert!(!ws.sidebar.collapsed);
+        for (stored, shown) in [(-5., 220.), (1e9, 420.)] {
+            let (_dir, path) = write(serde_json::json!({
+                "version": 3, "tabs": [], "selected": null, "sidebar": {"width": stored}
+            }));
+            assert_eq!(Workspace::load(&path).sidebar.width(), shown);
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ui.json");
+        let mut ws = Workspace::default();
+        ws.sidebar.set_width(300.);
+        ws.sidebar.toggle_collapsed();
+        ws.save(&path).unwrap();
+        let back = Workspace::load(&path).sidebar;
+        assert_eq!(back.width(), 300.);
+        assert!(back.collapsed);
+        ws.sidebar.set_width(272.);
+        assert_eq!(ws.sidebar.width, None);
     }
 
     #[test]
