@@ -1816,6 +1816,44 @@ mod tests {
         assert_eq!(sel(&ws), Some("t3"));
     }
 
+    #[test]
+    fn a_hidden_pane_leaving_a_filled_task_ends_the_fill() {
+        let mut ws = Workspace::default();
+        ws.apply(&live(&["t1"]));
+        ws.split_focused(Dir::Row, "t2");
+        ws.apply(&CoreEvent::Created(info("t2", "live")));
+        ws.toggle_zoom();
+        assert!(ws.tabs[0].zoomed);
+        ws.apply(&CoreEvent::Finished {
+            terminal: "t1".into(),
+            exit_code: Some(0),
+        });
+        assert_eq!(ws.tabs[0].layout, Layout::Leaf("t2".into()));
+        assert!(
+            !ws.tabs[0].zoomed,
+            "the hidden pane exited: nothing left to fill"
+        );
+    }
+
+    #[test]
+    fn a_hidden_pane_moved_out_of_a_filled_task_ends_the_fill() {
+        let mut ws = Workspace::default();
+        ws.apply(&live(&["t1", "t3"]));
+        let (filled, other) = (ws.tabs[0].id, ws.tabs[1].id);
+        ws.select(filled);
+        ws.split_focused(Dir::Row, "t2");
+        ws.apply(&CoreEvent::Created(info("t2", "live")));
+        ws.toggle_zoom();
+        assert!(ws.tab_mut(filled).unwrap().zoomed);
+        assert!(ws.move_leaf("t1", other));
+        let tab = ws.tabs.iter().find(|t| t.id == filled).unwrap();
+        assert_eq!(tab.layout, Layout::Leaf("t2".into()));
+        assert!(
+            !tab.zoomed,
+            "the hidden pane moved away: nothing left to fill"
+        );
+    }
+
     fn two_tasks() -> Workspace {
         let mut ws = Workspace::default();
         ws.apply(&live(&["a", "c"]));

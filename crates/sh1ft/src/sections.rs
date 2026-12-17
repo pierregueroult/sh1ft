@@ -29,25 +29,6 @@ pub(crate) fn section(status: Option<&Status>, unseen: bool) -> Option<Section> 
     })
 }
 
-/// What in these tabs waits for the user, the most urgent first.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the task rows use it again once the task view lands"
-    )
-)]
-pub(crate) fn waiting<'a>(ws: &'a Workspace, tabs: &[usize]) -> Option<&'a str> {
-    let states = tabs
-        .iter()
-        .filter_map(|&i| ws.tabs.get(i))
-        .flat_map(|tab| tab.leaves())
-        .filter_map(|address| ws.pane(address))
-        .filter(|p| section(p.status.as_ref(), p.unseen) == Some(Section::Attention))
-        .map(|p| p.status.as_ref().map(|s| s.state.as_str()));
-    crate::sidebar::urgent(states)
-}
-
 /// The next pane that waits for the user after the focused one, in tab order, round again
 /// from the first.
 pub(crate) fn next_waiting(ws: &Workspace) -> Option<String> {
@@ -586,29 +567,6 @@ mod tests {
         assert_eq!(waiting_in(&ws, one).as_deref(), Some("c"));
         assert_eq!(waiting_in(&ws, two), None, "idle waits for nobody");
         assert_eq!(waiting_in(&ws, 999), None);
-    }
-
-    #[test]
-    fn a_folded_folder_shows_what_waits_inside() {
-        let mut ws = Workspace::default();
-        ws.apply(&CoreEvent::Snapshot(vec![
-            terminal("a", None, Some("working")),
-            terminal("b", None, Some("done")),
-            terminal("c", None, Some("blocked")),
-        ]));
-        assert_eq!(
-            waiting(&ws, &[0, 1]),
-            None,
-            "working, and done before launch"
-        );
-        assert_eq!(waiting(&ws, &[0, 1, 2]), Some("blocked"));
-        ws.focus("a");
-        ws.apply(&CoreEvent::Status {
-            terminal: "b".into(),
-            status: Some(status("error")),
-        });
-        assert_eq!(waiting(&ws, &[0, 1]), Some("error"), "ended off screen");
-        assert_eq!(waiting(&ws, &[0, 2]), Some("blocked"), "blocked first");
     }
 
     #[test]

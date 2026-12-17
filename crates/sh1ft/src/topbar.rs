@@ -6,12 +6,13 @@ use std::path::PathBuf;
 use gpui::{Context, Div, MouseButton, Stateful, div, prelude::*, px};
 
 use crate::panebar::bar_text;
-use crate::sections::{TaskRow, task_row};
+use crate::sections::{Section, TaskRow, section, task_row};
 use crate::theme::{self, Chrome};
 use crate::window::WorkspaceWindow;
 use crate::workspace::{Workspace, now_ms};
 
-/// A shelf chip's words: its pane's bar title, and whether that pane waits for the owner.
+/// A shelf chip's words: its pane's bar title, and whether that pane waits for the owner (it
+/// would put its task in Needs you).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Chip {
     pub title: String,
@@ -35,10 +36,9 @@ pub(crate) fn chips(ws: &Workspace, now_ms: u64) -> Vec<Chip> {
             Chip {
                 title: text.title.clone(),
                 place: Some(text.sub.clone()).filter(|sub| twin && !sub.is_empty()),
-                waits: ws
-                    .pane(leaf)
-                    .and_then(|p| p.status.as_ref())
-                    .is_some_and(|s| s.state == "blocked"),
+                waits: ws.pane(leaf).is_some_and(|p| {
+                    section(p.status.as_ref(), p.unseen) == Some(Section::Attention)
+                }),
             }
         })
         .collect()
@@ -219,6 +219,45 @@ mod tests {
         assert_eq!(all.len(), 2);
         assert_eq!(all[0], shelf[0]);
         assert!(!all[1].waits);
+    }
+
+    #[test]
+    fn a_shelved_agent_done_off_screen_waits_too() {
+        let mut ws = Workspace::default();
+        ws.apply(&CoreEvent::Snapshot(vec![
+            terminal("a", None),
+            terminal("b", Some("working")),
+            terminal("c", Some("working")),
+        ]));
+        let here = ws.tabs[0].id;
+        ws.move_leaf("b", here);
+        ws.move_leaf("c", here);
+        ws.focus("b");
+        ws.minimize_focused();
+        ws.focus("c");
+        ws.minimize_focused();
+        ws.focus("a");
+        for (terminal, state) in [("b", "done"), ("c", "error")] {
+            ws.apply(&CoreEvent::Status {
+                terminal: terminal.into(),
+                status: Some(Status {
+                    state: state.into(),
+                    app: "claude-code".into(),
+                    ..Status::default()
+                }),
+            });
+        }
+        let waits: Vec<bool> = chips(&ws, 0).iter().map(|c| c.waits).collect();
+        assert_eq!(waits, [true, true], "unseen done and error need you");
+        for leaf in ["b", "c"] {
+            ws.panes
+                .iter_mut()
+                .find(|p| p.address == leaf)
+                .unwrap()
+                .unseen = false;
+        }
+        let waits: Vec<bool> = chips(&ws, 0).iter().map(|c| c.waits).collect();
+        assert_eq!(waits, [false, false], "seen, they have settled");
     }
 
     #[test]

@@ -106,8 +106,12 @@ impl Tab {
         }
         match self.layout.remove(leaf) {
             RemoveResult::Removed { sibling_focus } => {
-                if self.focused == leaf {
+                let filled_left = self.focused == leaf;
+                if filled_left {
                     self.focused = sibling_focus.clone();
+                }
+                // The filled pane going, or the last one it hid, leaves nothing to fill.
+                if filled_left || matches!(self.layout, Layout::Leaf(_)) {
                     self.zoomed = false;
                 }
                 RemoveResult::Removed { sibling_focus }
