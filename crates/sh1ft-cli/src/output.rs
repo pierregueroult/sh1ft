@@ -54,7 +54,7 @@ pub fn render(command: &Command, response: Response) -> Result<String, String> {
                 printable(&mr.project)
             ))
         }
-        Command::Help => Ok(String::new()),
+        Command::Help | Command::Context { .. } => Ok(String::new()),
     }
 }
 

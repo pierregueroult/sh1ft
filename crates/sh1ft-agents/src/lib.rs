@@ -1,6 +1,7 @@
 //! Which agents are installed and whether they report their status. No UI.
 
 mod detect;
+pub mod hooks;
 mod registry;
 mod state;
 

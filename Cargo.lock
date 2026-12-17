@@ -5066,6 +5066,7 @@ dependencies = [
 name = "sh1ft-agents"
 version = "0.0.0"
 dependencies = [
+ "serde_json",
  "tempfile",
 ]
 

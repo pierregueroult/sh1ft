@@ -14,7 +14,7 @@ use crate::api::shell_env::{ShellEnv, link_cli};
 use crate::api::tokens::{self, ApiTokens, Tokens};
 use crate::core::{CorePaths, ensure_core, hc_binary, login_env, run_dir, take_clean_quit};
 use crate::diff::mr::Banner;
-use crate::settings::AgentPath;
+use crate::settings::{AgentEnv, AgentPath};
 use crate::window::{CoreLaunch, WindowSettings, WorkspaceWindow};
 use crate::workspace::Workspace;
 
@@ -104,6 +104,8 @@ impl Root {
                         if let Some(path) = path {
                             cx.set_global(AgentPath(path.into()));
                         }
+                        // Agents' configs are found where the login shell says.
+                        cx.set_global(AgentEnv::from_login(&core.env));
                         cx.set_global(api.shell_env);
                         cx.set_global(api.tokens);
                         if let Some(server) = api.server {

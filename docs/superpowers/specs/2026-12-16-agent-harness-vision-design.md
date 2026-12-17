@@ -74,7 +74,8 @@ This is recorded as decision `0005` in `docs/architecture/decisions/`, and `over
 
 1. **A `sh1ft` command in every pane** (`sh1ft diff`, `sh1ft mr open`, `sh1ft browser open <url>`).
    Works with every agent and in any shell, hooks can call it. No typed tools: agents learn it
-   from a skill.
+   from a skill (replaced by a session start hook running `sh1ft context`:
+   [agent context](2026-12-17-agent-context-design.md)).
 2. **An MCP server from sh1ft, wired into agents started by sh1ft.** Typed tools, discovered
    automatically, under the agent's own permissions. Not usable from a shell.
 3. **Both, on one core (chosen).** sh1ft serves a local API; the command and the MCP server are

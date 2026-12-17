@@ -1,7 +1,7 @@
 //! `sh1ft`: the command agents and people run inside sh1ft panes to reach the app's local API.
 //!
 //! Exit codes: 0 success, 1 refused or failed (`sh1ft: <message> (<code>)` on stderr), 2 usage,
-//! 3 not inside a sh1ft pane.
+//! 3 not inside a sh1ft pane. `context` never exits 3: outside a pane it prints nothing.
 
 mod args;
 mod output;
@@ -33,6 +33,7 @@ fn run() -> u8 {
     };
     let command = match args::parse(&args) {
         Ok(Command::Help) => return print(args::USAGE),
+        Ok(Command::Context { .. }) => return context(),
         Ok(command) => command,
         Err(message) => return usage(&message),
     };
@@ -63,10 +64,20 @@ fn env(name: &str) -> Option<std::ffi::OsString> {
     std::env::var_os(name).filter(|v| !v.is_empty())
 }
 
+/// The text agents' hooks add to their context, in a pane that can reach sh1ft; elsewhere
+/// nothing, so a hook left behind stays silent. Never calls the API: a hook must not wait.
+fn context() -> u8 {
+    if env(ENV_SOCKET).is_some() && env(ENV_TOKEN).is_some() {
+        print(include_str!("context.md"))
+    } else {
+        0
+    }
+}
+
 fn call_of(command: &Command, cwd: PathBuf) -> Call {
     match command {
-        // Never sent: `Help` returns before.
-        Command::Hello { .. } | Command::Help => Call::Hello,
+        // Never sent: `Help` and `Context` return before.
+        Command::Hello { .. } | Command::Help | Command::Context { .. } => Call::Hello,
         Command::Diff { print: false, .. } => Call::DiffShow { cwd },
         Command::Diff { print: true, .. } => Call::DiffGet { cwd },
         Command::MrOpen {

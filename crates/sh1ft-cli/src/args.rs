@@ -1,4 +1,4 @@
-//! The command line: `sh1ft <hello|diff|mr open|help> [options]`.
+//! The command line: `sh1ft <hello|diff|mr open|context|help> [options]`.
 
 /// What the command line asks for. `json` prints the raw result.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -16,8 +16,15 @@ pub enum Command {
         draft: bool,
         json: bool,
     },
+    /// What agents in sh1ft should know; `agent` is `claude` or `codex`.
+    Context {
+        agent: Option<String>,
+    },
     Help,
 }
+
+/// The agents `context --agent` accepts.
+const CONTEXT_AGENTS: [&str; 2] = ["claude", "codex"];
 
 /// The text `sh1ft help` prints.
 pub const USAGE: &str = "\
@@ -28,9 +35,10 @@ commands:
   diff [--print]             open the diff of this pane's task beside it; --print writes it here
   mr open [--title T] [--description D] [--draft]
                              push the branch and open its merge request
+  context [--agent A]        what agents in sh1ft should know (run by their hooks)
   help                       this text
 
-every command takes --json to print the raw result
+every command but context takes --json to print the raw result
 ";
 
 /// What a command accepts after its name.
@@ -39,6 +47,7 @@ enum Verb {
     Hello,
     Diff,
     MrOpen,
+    Context,
 }
 
 /// The options seen so far.
@@ -49,6 +58,7 @@ struct Options {
     draft: bool,
     title: Option<String>,
     description: Option<String>,
+    agent: Option<String>,
 }
 
 /// The arguments after the program's name.
@@ -58,6 +68,7 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
         None | Some("help" | "--help" | "-h") => return Ok(Command::Help),
         Some("hello") => Verb::Hello,
         Some("diff") => Verb::Diff,
+        Some("context") => Verb::Context,
         Some("mr") => match rest.next() {
             Some("open") => Verb::MrOpen,
             Some(other) => return Err(format!("unknown mr command '{other}': try 'mr open'")),
@@ -78,6 +89,8 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
             None => (flag, None),
         };
         match (verb, name) {
+            (Verb::Context, "agent") => value(&mut options.agent, name, inline, &mut rest)?,
+            (Verb::Context, _) => return Err(format!("unknown option '--{name}'")),
             (_, "json") => switch(&mut options.json, arg, inline)?,
             (Verb::Diff, "print") => switch(&mut options.print, arg, inline)?,
             (Verb::MrOpen, "draft") => switch(&mut options.draft, arg, inline)?,
@@ -88,8 +101,16 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
             _ => return Err(format!("unknown option '--{name}'")),
         }
     }
+    if let Some(agent) = options.agent.as_deref()
+        && !CONTEXT_AGENTS.contains(&agent)
+    {
+        return Err(format!("unknown agent '{agent}': try claude or codex"));
+    }
     let json = options.json;
     Ok(match verb {
+        Verb::Context => Command::Context {
+            agent: options.agent,
+        },
         Verb::Hello => Command::Hello { json },
         Verb::Diff => Command::Diff {
             print: options.print,
@@ -213,6 +234,30 @@ mod tests {
                 draft: false,
                 json: false
             })
+        );
+    }
+
+    #[test]
+    fn context() {
+        assert_eq!(parsed(&["context"]), Ok(Command::Context { agent: None }));
+        assert_eq!(
+            parsed(&["context", "--agent", "codex"]),
+            Ok(Command::Context {
+                agent: Some("codex".into())
+            })
+        );
+        assert_eq!(
+            parsed(&["context", "--agent=claude"]),
+            Ok(Command::Context {
+                agent: Some("claude".into())
+            })
+        );
+        let error = parsed(&["context", "--agent", "vibe"]).unwrap_err();
+        assert!(error.contains("unknown agent 'vibe'"), "{error}");
+        assert!(parsed(&["context", "--json"]).is_err(), "no JSON form");
+        assert!(
+            parsed(&["diff", "--agent", "claude"]).is_err(),
+            "--agent is context's"
         );
     }
 

@@ -6,6 +6,8 @@ publish.workspace = true
 description = "Agent detection and status support"
 
 [dependencies]
+# `preserve_order`: a user's config keeps its key order. Already on in the app through gpui.
+serde_json = { version = "1", features = ["preserve_order"] }
 
 [dev-dependencies]
 tempfile = "3"

@@ -87,3 +87,73 @@ fn no_app_listening_exits_1() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.starts_with("sh1ft: cannot connect"), "{stderr}");
 }
+
+/// `sh1ft context` with the pane's variables (no server: it never calls the API).
+fn context(args: &[&str], in_pane: bool) -> Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_sh1ft-cli"));
+    command
+        .arg("context")
+        .args(args)
+        .env_remove("SH1FT_SOCKET")
+        .env_remove("SH1FT_TOKEN")
+        .stdin(std::process::Stdio::null());
+    if in_pane {
+        command
+            .env("SH1FT_SOCKET", "/nonexistent/api.sock")
+            .env("SH1FT_TOKEN", "t");
+    }
+    command.output().unwrap()
+}
+
+#[test]
+fn context_prints_the_text_in_a_pane() {
+    let out = context(&[], true);
+    assert_eq!(out.status.code(), Some(0));
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(text.contains("sh1ft diff"), "{text}");
+    assert!(text.contains("sh1ft mr open"), "{text}");
+    assert!(
+        text.chars().count() < 2000,
+        "{} characters",
+        text.chars().count()
+    );
+    assert!(out.stderr.is_empty());
+}
+
+#[test]
+fn context_is_silent_outside_a_pane() {
+    let out = context(&[], false);
+    assert_eq!(out.status.code(), Some(0));
+    assert!(out.stdout.is_empty());
+    assert!(out.stderr.is_empty());
+}
+
+#[test]
+fn context_with_agent_prints_the_same_text() {
+    let plain = context(&[], true).stdout;
+    for agent in ["claude", "codex"] {
+        let out = context(&["--agent", agent], true);
+        assert_eq!(out.status.code(), Some(0), "{agent}");
+        assert_eq!(out.stdout, plain, "{agent}");
+    }
+}
+
+/// Hooks send their JSON on stdin and may keep it open: the command must not wait for it.
+#[test]
+fn context_ignores_stdin() {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_sh1ft-cli"))
+        .arg("context")
+        .env("SH1FT_SOCKET", "/nonexistent/api.sock")
+        .env("SH1FT_TOKEN", "t")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let _stdin = child.stdin.take();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while child.try_wait().unwrap().is_none() {
+        assert!(std::time::Instant::now() < deadline, "waited on stdin");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(child.wait().unwrap().success());
+}
