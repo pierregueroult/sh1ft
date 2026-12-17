@@ -1976,3 +1976,110 @@ fn cards_lie_where_the_hit_tests_look_shown_and_collapsed(cx: &mut TestAppContex
         assert_eq!(hit.size, drawn.size, "collapsed {collapsed}");
     }
 }
+
+/// Presses the left button on the sidebar's drag handle, `clicks` being the click count.
+fn press_handle(cx: &mut VisualTestContext, clicks: usize) -> gpui::Point<gpui::Pixels> {
+    let handle = cx.debug_bounds("sidebar-handle").expect("the drag handle");
+    let at = handle.center();
+    cx.simulate_event(gpui::MouseDownEvent {
+        button: gpui::MouseButton::Left,
+        position: at,
+        modifiers: gpui::Modifiers::default(),
+        click_count: clicks,
+        first_mouse: false,
+    });
+    at
+}
+
+/// Moves the held pointer to `x` on the handle's line.
+fn drag_handle_to(cx: &mut VisualTestContext, from: gpui::Point<gpui::Pixels>, x: f32) {
+    let to = gpui::point(gpui::px(x), from.y);
+    cx.simulate_mouse_move(to, gpui::MouseButton::Left, gpui::Modifiers::default());
+}
+
+/// Lets the button go at `x` on the handle's line.
+fn release_handle(cx: &mut VisualTestContext, x: f32, y: gpui::Pixels) {
+    cx.simulate_mouse_up(
+        gpui::point(gpui::px(x), y),
+        gpui::MouseButton::Left,
+        gpui::Modifiers::default(),
+    );
+}
+
+/// The handle straddles the sidebar's edge under the band; dragging it moves the edge live,
+/// shows the width chip, and `ui.json` takes the width once, on release.
+#[gpui::test]
+fn dragging_the_sidebar_handle_sets_its_width(cx: &mut TestAppContext) {
+    use gpui::px;
+    use sh1ft::theme;
+
+    let (iso, window, cx) = open_at_300(cx);
+    let ui_path = iso.dir.path().join("ui.json");
+    let handle = cx.debug_bounds("sidebar-handle").expect("the drag handle");
+    assert_eq!(handle.size.width, px(6.), "{handle:?}");
+    assert_eq!(handle.left(), px(297.), "{handle:?}");
+    assert_eq!(handle.top(), px(theme::TRAFFIC_BAND), "{handle:?}");
+
+    let at = press_handle(cx, 1);
+    drag_handle_to(cx, at, 330.);
+    assert_eq!(window.read_with(cx, |w, _| w.sidebar_width()), 330., "live");
+    assert_eq!(window.read_with(cx, |w, _| w.center_origin()).0, 330.);
+    let sidebar = cx.debug_bounds("sidebar").expect("the sidebar");
+    assert_eq!(sidebar.size.width, px(330.), "{sidebar:?}");
+    assert!(cx.debug_bounds("sidebar-width-chip").is_some(), "the chip");
+    assert_eq!(
+        Workspace::load(&ui_path).sidebar.width(),
+        300.,
+        "nothing saved while held"
+    );
+
+    release_handle(cx, 330., at.y);
+    assert_eq!(window.read_with(cx, |w, _| w.sidebar_width()), 330.);
+    assert_eq!(
+        window.read_with(cx, |w, _| w.workspace().sidebar.width()),
+        330.
+    );
+    assert_eq!(Workspace::load(&ui_path).sidebar.width(), 330., "saved");
+}
+
+/// Under 160 px the drag hides the sidebar: it draws at 220 while held, collapses on release,
+/// and keeps the width it had.
+#[gpui::test]
+fn dragging_the_handle_far_left_hides_the_sidebar(cx: &mut TestAppContext) {
+    let (iso, window, cx) = open_at_300(cx);
+    let ui_path = iso.dir.path().join("ui.json");
+    let at = press_handle(cx, 1);
+    drag_handle_to(cx, at, 100.);
+    assert_eq!(
+        window.read_with(cx, |w, _| w.sidebar_width()),
+        220.,
+        "never under 220"
+    );
+    release_handle(cx, 100., at.y);
+    assert_eq!(window.read_with(cx, |w, _| w.sidebar_width()), 0.);
+    let saved = Workspace::load(&ui_path).sidebar;
+    assert!(saved.collapsed, "saved collapsed");
+    assert_eq!(saved.width(), 300., "the width it had");
+    assert_eq!(
+        window.read_with(cx, |w, _| w.workspace().sidebar.width()),
+        300.
+    );
+}
+
+/// A double-click on the handle brings the default width back.
+#[gpui::test]
+fn double_clicking_the_handle_resets_the_width(cx: &mut TestAppContext) {
+    let (iso, window, cx) = open_at_300(cx);
+    let ui_path = iso.dir.path().join("ui.json");
+    let at = press_handle(cx, 1);
+    release_handle(cx, f32::from(at.x), at.y);
+    assert_eq!(
+        window.read_with(cx, |w, _| w.sidebar_width()),
+        300.,
+        "a click alone changes nothing"
+    );
+    let at = press_handle(cx, 2);
+    release_handle(cx, f32::from(at.x), at.y);
+    assert_eq!(window.read_with(cx, |w, _| w.sidebar_width()), 272.);
+    assert_eq!(Workspace::load(&ui_path).sidebar.width(), 272., "saved");
+}

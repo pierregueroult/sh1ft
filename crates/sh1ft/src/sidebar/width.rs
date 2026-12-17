@@ -13,14 +13,12 @@ pub fn clamp_width(width: f32, cap: f32) -> f32 {
 
 /// What a drag on the sidebar's edge asks for.
 #[derive(Debug, Clone, Copy, PartialEq)]
-#[allow(dead_code)] // read by the sidebar's drag handle, which comes next
 pub enum Drag {
     Width(f32),
     Hide,
 }
 
 /// The drag with the pointer at `pointer_x`: past the threshold the sidebar hides.
-#[allow(dead_code)] // called by the sidebar's drag handle, which comes next
 pub fn drag_to(pointer_x: f32, cap: f32) -> Drag {
     if pointer_x < SIDEBAR_HIDE_BELOW {
         Drag::Hide

@@ -2,8 +2,8 @@
 //! the task needs from you.
 
 use gpui::{
-    Context, FontWeight, Hsla, IntoElement, ParentElement, SharedString, Styled, div, prelude::*,
-    px,
+    Context, CursorStyle, FontWeight, Hsla, IntoElement, MouseButton, MouseDownEvent,
+    ParentElement, Pixels, Point, SharedString, Styled, div, prelude::*, px,
 };
 
 use crate::keymap::KeymapView;
@@ -15,7 +15,7 @@ use crate::workspace::{SidebarPrefs, Workspace};
 mod tasks;
 mod width;
 
-pub(crate) use width::clamp_width;
+pub(crate) use width::{Drag, clamp_width, drag_to};
 
 pub(crate) use tasks::drawn;
 
@@ -155,6 +155,69 @@ pub(crate) fn sidebar(input: SidebarInput, cx: &mut Context<WorkspaceWindow>) ->
                         .child(new_tab(keymap.action_caps("new_tab"), &c, cx)),
                 ),
         )
+}
+
+/// The drag handle's width: it straddles the sidebar's right edge, half on each side.
+const HANDLE: f32 = 6.;
+/// The accent line the handle shows on the edge, hovered or held.
+const HANDLE_LINE: f32 = 2.;
+/// Where the width chip sits from the pointer: right of it and below.
+const CHIP_OFFSET: f32 = 12.;
+
+/// The handle on the sidebar's right edge, under the band: drag to resize, double-click for the
+/// default width. `held` keeps its line shown while dragging.
+pub(crate) fn handle(
+    width: f32,
+    held: bool,
+    c: &Chrome,
+    cx: &mut Context<WorkspaceWindow>,
+) -> impl IntoElement {
+    let accent = c.accent;
+    div()
+        .id("sidebar-handle")
+        .debug_selector(|| "sidebar-handle".into())
+        .group("sidebar-handle")
+        .absolute()
+        .left(px(width - HANDLE / 2.))
+        .top(px(theme::TRAFFIC_BAND))
+        .bottom_0()
+        .w(px(HANDLE))
+        .cursor(CursorStyle::ResizeLeftRight)
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|w, e: &MouseDownEvent, _, cx| {
+                w.start_sidebar_drag(e.position, e.click_count, cx);
+                cx.stop_propagation();
+            }),
+        )
+        .child(
+            div()
+                .absolute()
+                .left(px((HANDLE - HANDLE_LINE) / 2.))
+                .top_0()
+                .bottom_0()
+                .w(px(HANDLE_LINE))
+                .when(held, |line| line.bg(accent))
+                .group_hover("sidebar-handle", |s| s.bg(accent)),
+        )
+}
+
+/// The width a drag would leave, next to the pointer: "<n> px", or "Hide" past the threshold.
+pub(crate) fn width_chip(drag: Drag, at: Point<Pixels>, c: &Chrome) -> impl IntoElement {
+    let text = match drag {
+        Drag::Width(width) => format!("{} px", width.round()),
+        Drag::Hide => "Hide".to_owned(),
+    };
+    div()
+        .debug_selector(|| "sidebar-width-chip".into())
+        .absolute()
+        .left(at.x + px(CHIP_OFFSET))
+        .top(at.y + px(CHIP_OFFSET))
+        .rounded(px(theme::CHIP_RADIUS))
+        .bg(c.raised)
+        .border_1()
+        .border_color(c.hairline)
+        .child(theme::chip(text, c.accent))
 }
 
 /// The room the collapse button leaves at the band's right end, with a gap before it.

@@ -171,6 +171,8 @@ pub struct WorkspaceWindow {
     /// The center's size at the last render: where the selected tab's panes are laid out.
     center: Size<Pixels>,
     dragging: Option<DividerDrag>,
+    /// The sidebar's edge while held.
+    sidebar_drag: Option<SidebarDrag>,
     /// The prefix machine; None in the default keyboard mode.
     prefix: Option<Prefix>,
     /// The keys the chrome shows, in the keyboard mode in force.
@@ -235,6 +237,27 @@ fn min_pane(window: &Window, cx: &App) -> (f32, f32) {
         MIN_COLS * f32::from(cell_w) + 2. * padding.0 + theme::GAP,
         MIN_ROWS * f32::from(line_h) + 2. * padding.1 + theme::PANE_BAR + theme::GAP,
     )
+}
+
+/// A drag on the sidebar's edge, while the button is held.
+#[derive(Debug, Clone, Copy)]
+struct SidebarDrag {
+    /// What letting go does: the live width, or hide.
+    to: sidebar::Drag,
+    /// Where the pointer is, for the width chip.
+    pointer: Point<Pixels>,
+    /// How far right of the edge the press landed, so a press alone moves nothing.
+    grab: f32,
+}
+
+impl SidebarDrag {
+    /// The width the sidebar draws at while held: never under the minimum.
+    fn width(self) -> f32 {
+        match self.to {
+            sidebar::Drag::Width(width) => width,
+            sidebar::Drag::Hide => theme::SIDEBAR_MIN,
+        }
+    }
 }
 
 /// The sidebar's width on screen: its saved width, 0 when collapsed.
@@ -346,6 +369,7 @@ impl WorkspaceWindow {
             clock: None,
             center,
             dragging: None,
+            sidebar_drag: None,
             confirm: None,
             palette: None,
             palette_loads: Vec::new(),
@@ -1361,9 +1385,12 @@ impl WorkspaceWindow {
             .map(|(_, r)| panes::card(r))
     }
 
-    /// The sidebar's width on screen, 0 when collapsed.
+    /// The sidebar's width on screen, 0 when collapsed; the live width while its edge is held.
     pub fn sidebar_width(&self) -> f32 {
-        shown_width(&self.workspace.sidebar)
+        match self.sidebar_drag {
+            Some(drag) if !self.workspace.sidebar.collapsed => drag.width(),
+            _ => shown_width(&self.workspace.sidebar),
+        }
     }
 
     /// Where the terminals' area starts in the window, for the layout and the hit tests alike.
@@ -1801,6 +1828,97 @@ impl WorkspaceWindow {
         }
     }
 
+    /// A press on the sidebar's edge: the second click of a double-click resets the width, a
+    /// first one holds the edge.
+    pub(crate) fn start_sidebar_drag(
+        &mut self,
+        position: Point<Pixels>,
+        clicks: usize,
+        cx: &mut Context<Self>,
+    ) {
+        if clicks == 2 {
+            self.sidebar_drag = None;
+            self.workspace.sidebar.set_width(theme::SIDEBAR_WIDTH);
+            self.save_ui();
+            cx.notify();
+            return;
+        }
+        let width = self.sidebar_width();
+        self.sidebar_drag = Some(SidebarDrag {
+            to: sidebar::Drag::Width(width),
+            pointer: position,
+            grab: f32::from(position.x) - width,
+        });
+        cx.notify();
+    }
+
+    /// The widest the sidebar may go: what leaves the selected tab's panes their narrowest.
+    fn sidebar_cap(&self, window: &Window, cx: &App) -> f32 {
+        let columns = self
+            .workspace
+            .selected_tab()
+            .map_or(1, |tab| if tab.zoomed { 1 } else { tab.layout.columns() });
+        f32::from(window.viewport_size().width)
+            - theme::MAIN_PAD
+            - min_pane(window, cx).0 * columns as f32
+    }
+
+    /// Follows the pointer while the sidebar's edge is held: the panes are laid out at the live
+    /// width on every move. The button up, seen here or on the root, ends the drag.
+    fn sidebar_drag_to(
+        &mut self,
+        position: Point<Pixels>,
+        held: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(drag) = self.sidebar_drag else {
+            return;
+        };
+        if !held {
+            self.end_sidebar_drag(cx);
+            return;
+        }
+        let cap = self.sidebar_cap(window, cx);
+        self.sidebar_drag = Some(SidebarDrag {
+            to: sidebar::drag_to(f32::from(position.x) - drag.grab, cap),
+            pointer: position,
+            ..drag
+        });
+        cx.notify();
+    }
+
+    /// Lets the sidebar's edge go: it keeps the live width, or hides at the width it had.
+    /// `ui.json` is written here only, once per drag.
+    fn end_sidebar_drag(&mut self, cx: &mut Context<Self>) {
+        let Some(drag) = self.sidebar_drag.take() else {
+            return;
+        };
+        let prefs = &mut self.workspace.sidebar;
+        let changed = match drag.to {
+            sidebar::Drag::Hide => {
+                prefs.collapsed = true;
+                true
+            }
+            sidebar::Drag::Width(width) => {
+                let before = prefs.width();
+                prefs.set_width(width);
+                prefs.width() != before
+            }
+        };
+        if changed {
+            self.save_ui();
+        }
+        cx.notify();
+    }
+
+    /// Writes `ui.json`, when the window has one.
+    fn save_ui(&self) {
+        if let Some(path) = &self.settings.ui_path {
+            let _ = self.workspace.save(path);
+        }
+    }
+
     /// Kills a terminal; its tab goes on `finished`. A diff pane's leaf closes the diff pane.
     pub(crate) fn close_address(
         &mut self,
@@ -2113,9 +2231,16 @@ impl Render for WorkspaceWindow {
             .on_action(cx.listener(|_, _: &OpenConfig, _, cx| open_config(cx)))
             .on_action(cx.listener(|_, _: &OpenKeymap, _, cx| open_keymap(cx)))
             .on_mouse_move(cx.listener(|w, e: &MouseMoveEvent, window, cx| {
-                w.drag_to(e.position, e.dragging(), window, cx)
+                w.drag_to(e.position, e.dragging(), window, cx);
+                w.sidebar_drag_to(e.position, e.dragging(), window, cx);
             }))
-            .on_mouse_up(MouseButton::Left, cx.listener(|w, _, _, _| w.end_drag()))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|w, _, _, cx| {
+                    w.end_drag();
+                    w.end_sidebar_drag(cx);
+                }),
+            )
             .on_action(cx.listener(|w, _: &NextTab, window, cx| {
                 w.select_with(window, cx, Workspace::select_next)
             }))
@@ -2152,6 +2277,19 @@ impl Render for WorkspaceWindow {
                     .pr(px(theme::MAIN_PAD))
                     .pb(px(theme::MAIN_PAD))
                     .child(center),
+            )
+            // Over the main area, so the half of it right of the edge still takes the press.
+            .when(sidebar_width > 0., |root| {
+                root.child(sidebar::handle(
+                    sidebar_width,
+                    self.sidebar_drag.is_some(),
+                    &c,
+                    cx,
+                ))
+            })
+            .children(
+                self.sidebar_drag
+                    .map(|drag| sidebar::width_chip(drag.to, drag.pointer, &c)),
             )
             .children(self.prefix_chip().map(|chip| {
                 let hints = self

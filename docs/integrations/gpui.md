@@ -138,6 +138,19 @@ Not covered yet: IME, grapheme clusters under mode 2027.
   width. `WorkspaceWindow::sidebar_width` (0 when collapsed) and `center_origin` (the width, or
   `MAIN_PAD` collapsed) feed the layout (`center_of`) and the hit tests (`pane_rect`, the divider
   drag) alike.
+- Width handle (`sidebar::handle`): 6 px wide, centered on the sidebar's edge, from the band
+  down. It is a child of the window's root drawn after the main area, so its right half, over
+  the main area's padding, still takes the press. `CursorStyle::ResizeLeftRight`, and a 2 px
+  `accent` line on the edge through `group_hover`, kept while held. A press holds the edge
+  (`WorkspaceWindow::sidebar_drag`), remembering how far from the edge it landed so a press
+  alone moves nothing; the root's `on_mouse_move` turns the pointer into `sidebar::drag_to`,
+  capped at the viewport minus `MAIN_PAD` minus `min_pane`'s width times the selected tab's
+  `Layout::columns` (1 when zoomed), and `sidebar_width` returns the live width, so the panes
+  are laid out on every move as the divider drag does. Under 160 px the sidebar draws at 220
+  and the chip by the pointer (`sidebar::width_chip`, 12 px right and below) reads "Hide"
+  instead of "<n> px". Letting go (`on_mouse_up` on the root, or a move with no button) stores
+  the width with `set_width`, or collapses at the stored width, and writes `ui.json` once, only
+  when something changed. A press with `MouseDownEvent::click_count == 2` resets to 272.
 - GPUI's test frames never clear their debug bounds (`Frame::clear` leaves `debug_bounds`), so a
   window test cannot see an element go away through `debug_bounds`: it checks "not drawn" on a
   window opened afresh, or on what moved instead.
