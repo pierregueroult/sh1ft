@@ -208,6 +208,63 @@ Not covered yet: IME, grapheme clusters under mode 2027.
 - The top bar holds the task's title chip, the shelf's chips (with the other panes while one
   fills the task), Keep Awake's cup and `+ Add`.
 
+## Motion (`motion.rs`, `panes/motion.rs`, `panes/drag.rs`, `sidebar.rs`)
+
+GPUI 0.2.2 has `with_animation`, a one-shot keyed on an element id, but nothing that eases a
+value toward a target that changes. `motion.rs` is that piece, in house, with no new dependency.
+
+- A `Tween<T>` goes from where it is drawn to a target over an `Arm` (a duration and a curve:
+  ease-in-out for moves, ease-out for entries). `Tracks<T>` keeps one per key, such as each card
+  by its pane address. `drive(key, target, now, arm)` returns where to draw this frame.
+- **Arm against snap.** A tween eases only when the change that moved its target armed it:
+  `after_change` arms `PANES` for a split or a close, minimize, restore and fill arm `SHELF`, a
+  key move or a drop arms `DROP`, the sidebar toggle arms `SIDEBAR`. The first arm of a frame
+  wins. Anything else snaps: a divider drag, a sidebar resize or a window resize changes the
+  rects every frame and must follow the pointer, never lag behind it. A running tween whose
+  target moves without an arm keeps its course and timing toward the new target.
+- **State changes at once.** The workspace changes on the key or the click; the tweens only draw
+  the way there. A second change during a motion starts from the drawn rects.
+- **Terminals at their destination size.** A card is drawn at its tweened rect, but its terminal
+  is laid out and resized from the final rects (`frames(drawn, last)`), so the core sees one
+  SIGWINCH per change, never one per frame; the card clips it on the way. A pane that leaves
+  keeps its last size.
+- **Frames only while something runs.** The window asks `request_animation_frame` while a tween
+  of the panes or the sidebar's slide runs, or a section folds, and not otherwise; the palette's
+  entry and the task fade are GPUI `with_animation`s, which ask for their own frames until they
+  end. An idle window renders only on input or output.
+- **The shelf.** A minimized card flies to its chip in the top bar, whose rect is measured the
+  next frame; the flight retargets to it, stays whole for the first half of its time and fades
+  over the second, linear in time (`Tween::elapsed`), so it is seen arriving. The focus ring does
+  not move: it is pinned to its card (owner's call after the first pass), and the focused card is
+  drawn last so a card sliding past never covers it.
+- **Reduce motion** (`motion::reduced`): macOS "Reduce motion", read live through `macos.rs`
+  (GPUI has no API for it), or `motion::hold_still()`, which the window tests call so they read
+  final bounds. Every move then becomes a fade at the destination, and the highlight snaps.
+
+### Drag and drop
+
+- GPUI's drag starts from an element's own mouse down (`on_drag(value, constructor)`, past a 2 px
+  threshold), needs an id, and draws the constructor's view at the pointer minus where the
+  element was pressed. The ghost (`panes::drag::Ghost`) pads itself by that offset to sit just
+  right of and below the pointer. A bar button stops its mouse down, so a drag never starts from
+  it, and a press without a move is still a click.
+- **The panes container is the drop target**, not each card: one `on_drag_move::<T>` on
+  `#panes` hit-tests the final layout rects (the same `card()` inset the cards use) and stores
+  the target and its zone on the window (`drop`), so the preview, the dimmed source and the drop
+  agree on one answer per frame. `on_drag_move` fires for every move of a `T` drag anywhere in
+  the window, so it checks the pointer against the container's bounds first.
+- The window holds the drop target because `on_drop` only hands over the dragged value: the zone
+  under the pointer has to be remembered from the last move. A drag that ends anywhere else is
+  cleared at the next render (`!cx.has_active_drag()`).
+- Gesture 1 (`PaneDrag`, from a pane's bar, only when the task shows more than one card): the
+  center third of a card swaps, each side splits it, by the card's diagonals. Gesture 2
+  (`RowDrag`, from any sidebar row but the selected one): sides only, onto the selected task's
+  visible cards (the one card when it fills the task); the task's focused pane leaves it
+  (`Workspace::move_leaf_to`), and a task left empty is gone. A task or pane gone mid-drag makes
+  the drop do nothing.
+- The preview eases between zones (`PREVIEW`, 100 ms); on the drop the moved pane glides from
+  the preview's rect to its place and the others to theirs (`DROP`).
+
 ## Keyboard modes, palette and modal keys (`crates/sh1ft/src/window.rs`, `keymap.rs`)
 
 - GPUI runs a bound key's action before any key listener. The prefix machine is a
