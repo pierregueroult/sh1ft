@@ -302,7 +302,7 @@ pub fn entries(workspace: &Workspace, problems: usize, theme: &ThemeChoice) -> V
             let run = Command::Action(Box::new(RestorePane(i)));
             Entry::Action {
                 name: "restore_pane",
-                label: format!("Restore Pane: {}", bar_text(workspace, &leaf, now).title),
+                label: format!("Restore pane: {}", bar_text(workspace, &leaf, now).title),
                 run,
             }
         })
@@ -1251,7 +1251,7 @@ mod tests {
             _ => None,
         });
         let (label, run) = restore.expect("a restore entry");
-        assert!(label.starts_with("Restore Pane: "), "{label}");
+        assert!(label.starts_with("Restore pane: "), "{label}");
         assert_eq!(keymap.caps(&run), strings(&["⌥", "⌘", "1"]));
         assert!(matches!(run, Command::Action(a) if a.partial_eq(&crate::window::RestorePane(0))));
         let labels: Vec<String> = list.iter().map(Entry::text).collect();

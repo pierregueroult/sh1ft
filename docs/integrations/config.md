@@ -141,7 +141,7 @@ shelf, 1 to 9) and `["send_text", "..."]` (JSON escapes).
   pane back in its place (`Tab::forget`).
 - `restore_pane` brings a shelf chip's pane back where it was, focused. While a pane fills the
   task (`zoom`, `Fill pane` in the palette), the other panes show as chips after the shelf's:
-  restoring one ends the fill and focuses it. The palette lists each chip as `Restore Pane:
+  restoring one ends the fill and focuses it. The palette lists each chip as `Restore pane:
   <title>`.
 - Restoring is exact only when the pane's neighbour was a single pane. When it was a split, the
   pane comes back beside that split's first pane alone, in the same direction and side, so the
@@ -257,7 +257,7 @@ The cmd keys above stay bound. After the prefix:
 | `1` .. `9` | go to task 1 .. 9 | `&` `é` `"` `'` `(` `§` `è` `!` `ç` | the same on AZERTY |
 
 The shelf's chips have no key after the prefix: click them, use `cmd-alt-<n>`, or pick
-`Restore Pane: <title>` in the palette.
+`Restore pane: <title>` in the palette.
 
 The prefix twice sends it to the program; `escape` cancels. The pane shows a chip with the prefix
 while it waits.
