@@ -63,7 +63,14 @@ pub struct Pane {
     pub exit_code: Option<i32>,
     /// Its program ended: only a child keeps its pane then, until its task goes.
     pub finished: bool,
+    /// An agent, not a plain command: it reported a status, or its foreground program is one
+    /// of [`AGENT_PROGRAMS`]. Never cleared once set.
+    pub agent: bool,
 }
+
+/// The foreground programs that make a terminal an agent from its start, before its first
+/// status.
+const AGENT_PROGRAMS: [&str; 3] = ["claude", "codex", "vibe"];
 
 /// The shell's current folder when the core knows it, else the one it started in.
 fn current_cwd(
@@ -97,6 +104,7 @@ impl Pane {
             die_with_parent: false,
             exit_code: None,
             finished: false,
+            agent: false,
         }
     }
 
@@ -124,6 +132,10 @@ impl Pane {
     /// The program in front: its name, and its argv unless it is the terminal's own program.
     fn set_foreground(&mut self, foreground: Option<&sh1ft_hc::Foreground>) {
         self.program = foreground.map(|f| f.name.clone());
+        self.agent |= self
+            .program
+            .as_deref()
+            .is_some_and(|p| AGENT_PROGRAMS.contains(&p));
         let pid = self.pid;
         self.command = foreground
             .filter(|f| pid.is_some_and(|pid| i64::from(pid) != i64::from(f.pid)))
@@ -155,6 +167,7 @@ impl Pane {
             None => self.worked = false,
             Some(_) => {}
         }
+        self.agent |= status.is_some();
         self.status = status;
     }
 }
