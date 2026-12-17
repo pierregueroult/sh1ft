@@ -144,9 +144,10 @@ Not covered yet: IME, grapheme clusters under mode 2027.
   `sidebar.width`, absent at the default, next to `sidebar.collapsed`; a saved width out of the
   bounds loads clamped, and collapsing keeps it.
 - Width handle (`sidebar::handle`): 6 px wide, inside the sidebar's right inset (12 px, so it
-  covers no content) and flush with its edge, from the band down. It never lies over a card.
+  covers no content), 2 px short of the edge so it leaves the focus ring a left pane draws there
+  (`theme::FOCUS_RING`) uncovered, from the band down. It never lies over a card.
   It is a child of the window's root drawn after the sidebar. `CursorStyle::ResizeLeftRight`, and a 2 px
-  `accent` line on the edge through `group_hover`, kept while held. A press holds the edge
+  `accent` line along the edge through `group_hover`, kept while held. A press holds the edge
   (`WorkspaceWindow::sidebar_drag`), remembering how far from the edge it landed so a press
   alone moves nothing; the root's `on_mouse_move` turns the pointer into `sidebar::drag_to`,
   capped at the viewport minus `MAIN_PAD` minus `min_pane`'s width times the selected tab's

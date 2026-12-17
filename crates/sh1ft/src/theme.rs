@@ -40,6 +40,9 @@ pub const GAP: f32 = 8.;
 pub const MAIN_PAD: f32 = 10.;
 /// Corner radius of a terminal card.
 pub const PANE_RADIUS: f32 = 10.;
+/// Width of the focused card's ring, drawn outside the card: whole pixels, so it draws the same on
+/// every side at 1x.
+pub const FOCUS_RING: f32 = 2.;
 /// Corner radius of a floating panel: the palette and the dialogs.
 pub const OVERLAY_RADIUS: f32 = 12.;
 /// Height of the bar at the top of every pane card.

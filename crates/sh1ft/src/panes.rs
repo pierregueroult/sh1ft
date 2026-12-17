@@ -32,8 +32,6 @@ impl DividerDrag {
     }
 }
 
-/// Width of the focused card's ring: whole pixels, so it draws the same on every side at 1x.
-const FOCUS_RING: f32 = 2.;
 /// A bar icon's size, and its button's: the bar's 27 px under its divider leave 3 px above and
 /// below a button, and a button leaves 4 px around its icon, whole pixels at 1x.
 const BAR_ICON: f32 = 13.;
@@ -376,11 +374,11 @@ fn focus_ring(card: Rect, c: &Chrome) -> Div {
     div()
         .debug_selector(|| "focus-ring".into())
         .absolute()
-        .left(px(card.x - FOCUS_RING))
-        .top(px(card.y - FOCUS_RING))
-        .w(px(card.w + 2. * FOCUS_RING))
-        .h(px(card.h + 2. * FOCUS_RING))
-        .rounded(px(theme::PANE_RADIUS + FOCUS_RING))
+        .left(px(card.x - theme::FOCUS_RING))
+        .top(px(card.y - theme::FOCUS_RING))
+        .w(px(card.w + 2. * theme::FOCUS_RING))
+        .h(px(card.h + 2. * theme::FOCUS_RING))
+        .rounded(px(theme::PANE_RADIUS + theme::FOCUS_RING))
         .map(|mut ring| {
             let edges = &mut ring.style().border_widths;
             for side in [
@@ -389,7 +387,7 @@ fn focus_ring(card: Rect, c: &Chrome) -> Div {
                 &mut edges.bottom,
                 &mut edges.left,
             ] {
-                *side = Some(px(FOCUS_RING).into());
+                *side = Some(px(theme::FOCUS_RING).into());
             }
             ring
         })
@@ -551,7 +549,7 @@ mod tests {
             h: 100.,
         };
         let outer = Some(gpui::AbsoluteLength::Pixels(px(
-            theme::PANE_RADIUS + FOCUS_RING
+            theme::PANE_RADIUS + theme::FOCUS_RING
         )));
         assert_eq!(corners(focus_ring(card, &c)), [outer; 4]);
     }

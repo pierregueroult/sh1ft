@@ -1991,7 +1991,7 @@ fn press_handle(cx: &mut VisualTestContext, clicks: usize) -> gpui::Point<gpui::
     at
 }
 
-/// Moves the held pointer so the edge lands at `x`: the press grabbed the handle 3 px inside it.
+/// Moves the held pointer so the edge lands at `x`, keeping where the press grabbed the handle.
 fn drag_handle_to(cx: &mut VisualTestContext, from: gpui::Point<gpui::Pixels>, x: f32) {
     let to = gpui::point(gpui::px(x) + (from.x - gpui::px(300.)), from.y);
     cx.simulate_mouse_move(to, gpui::MouseButton::Left, gpui::Modifiers::default());
@@ -2021,10 +2021,13 @@ fn dragging_the_sidebar_handle_sets_its_width(cx: &mut TestAppContext) {
     });
     let handle = cx.debug_bounds("sidebar-handle").expect("the drag handle");
     assert_eq!(handle.size.width, px(6.), "{handle:?}");
-    assert_eq!(handle.left(), px(294.), "{handle:?}");
-    assert_eq!(handle.right(), px(300.), "{handle:?}");
+    assert_eq!(handle.left(), px(292.), "{handle:?}");
+    assert_eq!(handle.right(), px(298.), "{handle:?}");
     let card = cx.debug_bounds("pane-card").expect("the first card");
-    assert!(handle.right() <= card.left(), "{handle:?} over {card:?}");
+    assert!(
+        handle.right() <= card.left() - px(theme::FOCUS_RING),
+        "{handle:?} over {card:?} or its focus ring"
+    );
     assert_eq!(handle.top(), px(theme::TRAFFIC_BAND), "{handle:?}");
 
     let at = press_handle(cx, 1);

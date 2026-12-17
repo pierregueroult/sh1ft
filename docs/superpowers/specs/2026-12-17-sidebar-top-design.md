@@ -111,9 +111,9 @@ Focus ring: **outside the pane (picked)** against inside (today).
   narrower than the current tab's layout can go (its columns times `min_pane`'s width, or one
   pane if the layout has no such measure): the drag stops there. When a narrow window pushes that
   cap under 220, the minimum wins.
-- A drag handle 6 px wide sits inside the sidebar's 12 px right inset, flush with its edge
-  (it covers width-6 to width), over the whole height under the band. It never overlaps a card,
-  a divider or sidebar content. Hover shows the column resize cursor and a 2 px line in the accent on the edge; dragging
+- A drag handle 6 px wide sits inside the sidebar's 12 px right inset, clear of the 2 px focus
+  ring a left pane draws over the edge (it covers width-8 to width-2), over the whole height
+  under the band. It never overlaps a card, the focus ring, a divider or sidebar content. Hover shows the column resize cursor and a 2 px line in the accent along the edge; dragging
   shows a small chip with the width in px next to the pointer.
 - During a drag the sidebar never draws narrower than 220. When the pointer goes below 160 px,
   the width chip reads "Hide" and the release collapses the sidebar (its stored width stays the

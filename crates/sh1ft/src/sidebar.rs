@@ -157,15 +157,16 @@ pub(crate) fn sidebar(input: SidebarInput, cx: &mut Context<WorkspaceWindow>) ->
         )
 }
 
-/// The drag handle's width: it sits inside the sidebar's right inset, against its edge, never
-/// over the main area.
+/// The drag handle's width: it sits inside the sidebar's right inset, clear of the focus ring a
+/// left pane draws over the sidebar's edge, never over the main area.
 const HANDLE: f32 = 6.;
-/// The accent line the handle shows on the edge, hovered or held.
+/// The accent line the handle shows, hovered or held: centered in it, so a gap keeps it apart
+/// from the focus ring.
 const HANDLE_LINE: f32 = 2.;
 /// Where the width chip sits from the pointer: right of it and below.
 const CHIP_OFFSET: f32 = 12.;
 
-/// The handle against the sidebar's right edge, under the band: drag to resize, double-click for the
+/// The handle along the sidebar's right edge, under the band: drag to resize, double-click for the
 /// default width. `held` keeps its line shown while dragging.
 pub(crate) fn handle(
     width: f32,
@@ -179,7 +180,7 @@ pub(crate) fn handle(
         .debug_selector(|| "sidebar-handle".into())
         .group("sidebar-handle")
         .absolute()
-        .left(px(width - HANDLE))
+        .left(px(width - theme::FOCUS_RING - HANDLE))
         .top(px(theme::TRAFFIC_BAND))
         .bottom_0()
         .w(px(HANDLE))
@@ -194,7 +195,7 @@ pub(crate) fn handle(
         .child(
             div()
                 .absolute()
-                .right_0()
+                .left(px((HANDLE - HANDLE_LINE) / 2.))
                 .top_0()
                 .bottom_0()
                 .w(px(HANDLE_LINE))
