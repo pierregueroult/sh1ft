@@ -653,15 +653,17 @@ impl WorkspaceWindow {
         }
     }
 
-    /// Panes whose agent works or waits on the user: quitting would stop them.
+    /// Panes whose agent works or waits on the user: quitting would stop them. A finished
+    /// child's last status is stale.
     pub fn busy_agents(&self) -> usize {
         self.workspace
             .panes
             .iter()
             .filter(|p| {
-                p.status
-                    .as_ref()
-                    .is_some_and(|s| matches!(s.state.as_str(), "working" | "blocked"))
+                !p.finished
+                    && p.status
+                        .as_ref()
+                        .is_some_and(|s| matches!(s.state.as_str(), "working" | "blocked"))
             })
             .count()
     }

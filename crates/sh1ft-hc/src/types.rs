@@ -82,6 +82,9 @@ pub struct TerminalInfo {
     pub foreground: Option<Foreground>,
     /// The terminal that started it, set once at start.
     pub parent: Option<String>,
+    /// It ends when its parent's program ends (started with a parent, without
+    /// `outlive_parent`).
+    pub die_with_parent: bool,
 }
 
 /// An OSC 7501 program status report.
@@ -172,9 +175,15 @@ mod tests {
             serde_json::from_value(json!({"address": "t4", "state": "live", "parent": "t1"}))
                 .unwrap();
         assert_eq!(child.parent.as_deref(), Some("t1"));
+        assert!(!child.die_with_parent, "absent: false");
         let root: TerminalInfo =
             serde_json::from_value(json!({"address": "t1", "state": "live"})).unwrap();
         assert_eq!(root.parent, None);
+        let ending: TerminalInfo = serde_json::from_value(
+            json!({"address": "t5", "state": "live", "parent": "t1", "die_with_parent": true}),
+        )
+        .unwrap();
+        assert!(ending.die_with_parent);
     }
 
     #[test]
