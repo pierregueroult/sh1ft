@@ -9,7 +9,8 @@ use gpui::{
 };
 
 use super::{
-    ATTENTION, SETTLED, SHELLS, WORKING, header, header_row, icon, is_open, opens_by_default,
+    ATTENTION, HEADER_PAD_X, SETTLED, SHELLS, WORKING, header, header_row, icon, is_open,
+    opens_by_default,
 };
 use crate::keymap::KeymapView;
 use crate::sections::{self, AgentIcon, RowState, TaskRow, TaskSections};
@@ -41,6 +42,26 @@ fn folds(key: &str) -> bool {
     key == WORKING || key == SETTLED
 }
 
+/// What an empty section says under its header. Only "Needs you" and "Working" stay when
+/// empty, so the user sees there is nothing; the others go.
+fn empty_text(key: &str) -> Option<&'static str> {
+    match key {
+        ATTENTION => Some("Nothing needs you"),
+        WORKING => Some("No agent working"),
+        _ => None,
+    }
+}
+
+/// The line a section shows under its header: its empty text, while it has no task and is open.
+fn empty_shown(key: &str, ids: &[u64], shown: bool) -> Option<&'static str> {
+    empty_text(key).filter(|_| ids.is_empty() && shown)
+}
+
+/// Whether a section is drawn: with tasks, or empty when it says so.
+fn listed(key: &str, ids: &[u64]) -> bool {
+    !ids.is_empty() || empty_text(key).is_some()
+}
+
 /// Whether a section's rows show: always at the top, as last toggled at the bottom.
 fn shown(open: &SidebarPrefs, key: &str) -> bool {
     !folds(key) || is_open(open, key, opens_by_default(key))
@@ -70,7 +91,7 @@ pub(super) fn tasks(
         .map(|a| a.font_family.clone());
     let (mut top, mut bottom) = (Vec::new(), Vec::new());
     for (key, label, ids) in sections(&sections::task_sections(ws)) {
-        if ids.is_empty() {
+        if !listed(key, ids) {
             continue;
         }
         let shown = shown(open, key);
@@ -79,6 +100,9 @@ pub(super) fn tasks(
         } else {
             top_header(label, ids.len(), c).into_any_element()
         }];
+        if let Some(text) = empty_shown(key, ids, shown) {
+            items.push(empty_line(key, text, c).into_any_element());
+        }
         for &id in ids.iter().filter(|_| shown) {
             let Some(tab) = ws.tabs.iter().find(|t| t.id == id) else {
                 continue;
@@ -108,6 +132,17 @@ pub(super) fn tasks(
 /// A top section's header: its label and count, always open.
 fn top_header(label: &'static str, count: usize, c: &Chrome) -> impl IntoElement {
     header_row(label, count, c)
+}
+
+/// The muted line under an empty section's header, inset as the header's label.
+fn empty_line(key: &'static str, text: &'static str, c: &Chrome) -> impl IntoElement {
+    div()
+        .debug_selector(move || format!("empty-{key}"))
+        .flex_none()
+        .px(px(HEADER_PAD_X))
+        .text_size(px(theme::TEXT_SM))
+        .text_color(c.muted)
+        .child(text)
 }
 
 /// A task's row: its agent's tile on the left; then its project, state and key; its title; where
@@ -264,7 +299,7 @@ fn text(content: String) -> gpui::Div {
 mod tests {
     use sh1ft_hc::{CoreEvent, Status, TerminalInfo};
 
-    use super::{drawn, folds, sections, shown};
+    use super::{drawn, empty_shown, folds, listed, sections, shown};
     use crate::sections::task_sections;
     use crate::sidebar::{ATTENTION, SETTLED, SHELLS, WORKING, opens_by_default};
     use crate::workspace::{SidebarPrefs, Workspace};
@@ -296,15 +331,26 @@ mod tests {
             terminal("working", Some("working")),
             terminal("blocked", Some("blocked")),
         ]));
+        // The settled agent has run a turn: idle before one, it would still need you.
+        for state in ["working", "idle"] {
+            ws.apply(&CoreEvent::Status {
+                terminal: "settled".into(),
+                status: Some(Status {
+                    state: state.into(),
+                    app: "claude-code".into(),
+                    ..Status::default()
+                }),
+            });
+        }
         ws
     }
 
-    /// The rows `tasks` pushes, walked as it walks them: a section with no task draws nothing, a
+    /// The rows `tasks` pushes, walked as it walks them: a section left out draws nothing, a
     /// folded one only its header.
     fn rendered_rows(ws: &Workspace, open: &SidebarPrefs) -> Vec<u64> {
         let mut rows = Vec::new();
         for (key, _, ids) in sections(&task_sections(ws)) {
-            if ids.is_empty() || !shown(open, key) {
+            if !listed(key, ids) || !shown(open, key) {
                 continue;
             }
             rows.extend(ids.iter().filter(|id| ws.tabs.iter().any(|t| t.id == **id)));
@@ -327,5 +373,51 @@ mod tests {
         let expected = vec![id(3), id(1), id(2), id(0)];
         assert_eq!(drawn(&ws, &open), expected, "settled last once opened");
         assert_eq!(rendered_rows(&ws, &open), expected);
+    }
+
+    /// The sections `tasks` draws and the line each empty one shows, walked as it walks them.
+    fn drawn_sections(
+        ws: &Workspace,
+        open: &SidebarPrefs,
+    ) -> Vec<(&'static str, Option<&'static str>)> {
+        sections(&task_sections(ws))
+            .into_iter()
+            .filter(|(key, _, ids)| listed(key, ids))
+            .map(|(key, _, ids)| (key, empty_shown(key, ids, shown(open, key))))
+            .collect()
+    }
+
+    #[test]
+    fn needs_you_and_working_stay_when_empty() {
+        let open = SidebarPrefs::default();
+        assert_eq!(
+            drawn_sections(&Workspace::default(), &open),
+            [
+                (ATTENTION, Some("Nothing needs you")),
+                (WORKING, Some("No agent working")),
+            ],
+            "shells and settled go when empty"
+        );
+        let mut folded = SidebarPrefs::default();
+        folded.toggle(WORKING, opens_by_default(WORKING));
+        assert_eq!(
+            drawn_sections(&Workspace::default(), &folded),
+            [(ATTENTION, Some("Nothing needs you")), (WORKING, None)],
+            "a folded section keeps its header only"
+        );
+    }
+
+    #[test]
+    fn a_section_with_tasks_shows_no_empty_line() {
+        let ws = four_tasks();
+        assert_eq!(
+            drawn_sections(&ws, &SidebarPrefs::default()),
+            [
+                (ATTENTION, None),
+                (SHELLS, None),
+                (WORKING, None),
+                (SETTLED, None),
+            ]
+        );
     }
 }

@@ -7,6 +7,11 @@ parsed from the terminal stream (`repos/herdr-core/crates/herdr-core/src/status.
 counts a `turn` each time the root record leaves `working`. No status API exists: only the
 program's output counts.
 
+An agent reports `idle` as soon as it starts. sh1ft keeps it in "Needs you" ("Waiting for a
+prompt") until it has reported `working`, `done` or `error` once since its pane appeared or the
+terminal's last status went away (the core drops it when the program ends or clears it); only
+then does `idle` settle (`sections::section`, `Pane::worked`, kept in `ui.json`).
+
 ## Agents
 
 All three report status natively from a known release; sh1ft only checks the installed version

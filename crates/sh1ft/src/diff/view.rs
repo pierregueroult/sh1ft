@@ -651,6 +651,8 @@ impl Render for DiffView {
             .size_full()
             .flex()
             .flex_col()
+            // Under the pane bar: only the card's bottom corners, as a terminal's.
+            .rounded_b(px(theme::PANE_RADIUS))
             .bg(c.card)
             .text_color(c.text)
             .text_size(px(theme::TEXT_BODY))

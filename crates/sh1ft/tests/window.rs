@@ -1769,3 +1769,34 @@ fn quit_waits_for_merge_requests_without_a_server() {
     );
     worker.join().unwrap();
 }
+
+/// With no task, the sidebar still shows "Needs you" and "Working", each with its empty line,
+/// and the app's name sits right of the traffic lights, centered on them, inside the band.
+#[gpui::test]
+fn an_empty_sidebar_keeps_its_sections_and_names_the_app(cx: &mut TestAppContext) {
+    use gpui::px;
+    use sh1ft::theme;
+
+    let (_iso, _window, cx) = open(cx);
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("empty-section:attention").is_some(),
+        "Nothing needs you"
+    );
+    assert!(
+        cx.debug_bounds("empty-section:working").is_some(),
+        "No agent working"
+    );
+    let name = cx.debug_bounds("brand-name").expect("the app's name");
+    assert_eq!(
+        name.left(),
+        px(theme::TRAFFIC_LIGHTS_RIGHT + theme::BRAND_GAP),
+        "{name:?}"
+    );
+    let middle = (name.top() + name.bottom()) / 2.;
+    assert!(
+        (middle - px(theme::TRAFFIC_LIGHTS_MIDDLE)).abs() < px(0.5),
+        "{name:?}"
+    );
+    assert!(name.bottom() <= px(theme::TRAFFIC_BAND), "{name:?}");
+}

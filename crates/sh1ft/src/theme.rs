@@ -45,6 +45,20 @@ pub const TOP_BAR: f32 = 32.;
 pub const TRAFFIC_BAND: f32 = 40.;
 /// Where macOS draws the traffic lights, in the sidebar's top left corner.
 pub const TRAFFIC_LIGHTS: (f32, f32) = (16., 17.);
+/// A traffic light's frame as Accessibility reports it on macOS 26 at `TRAFFIC_LIGHTS`: 16 × 16,
+/// one every 23 points, starting 1 point up and left of the position asked for. Older macOS
+/// draws them smaller and closer: what sits right of them only gets more room.
+const TRAFFIC_LIGHT: f32 = 16.;
+const TRAFFIC_LIGHT_STEP: f32 = 23.;
+/// The right edge of the last traffic light, from the window's left.
+pub const TRAFFIC_LIGHTS_RIGHT: f32 =
+    TRAFFIC_LIGHTS.0 - 1. + 2. * TRAFFIC_LIGHT_STEP + TRAFFIC_LIGHT;
+/// The traffic lights' vertical center, from the window's top.
+pub const TRAFFIC_LIGHTS_MIDDLE: f32 = TRAFFIC_LIGHTS.1 - 1. + TRAFFIC_LIGHT / 2.;
+/// The app's name in the traffic band: this far right of the last traffic light.
+pub const BRAND_GAP: f32 = 12.;
+/// The brand's row height: room for a 16 px logo mark before the name.
+pub const BRAND_ROW: f32 = 16.;
 
 /// Overlays come and go in this long, eased by [`ease`].
 pub const OVERLAY_MS: Duration = Duration::from_millis(120);

@@ -8,7 +8,7 @@ use gpui::{
 };
 
 use crate::panebar::bar_text;
-use crate::sections::{Section, TaskRow, section, task_row};
+use crate::sections::{Section, TaskRow, pane_section, task_row};
 use crate::theme::{self, Chrome};
 use crate::window::WorkspaceWindow;
 use crate::workspace::{Workspace, now_ms};
@@ -46,9 +46,9 @@ pub(crate) fn chips(ws: &Workspace, now_ms: u64) -> Vec<Chip> {
             Chip {
                 title: text.title.clone(),
                 place: Some(text.sub.clone()).filter(|sub| twin && !sub.is_empty()),
-                waits: ws.pane(leaf).is_some_and(|p| {
-                    section(p.status.as_ref(), p.unseen) == Some(Section::Attention)
-                }),
+                waits: ws
+                    .pane(leaf)
+                    .is_some_and(|p| pane_section(p) == Some(Section::Attention)),
             }
         })
         .collect()

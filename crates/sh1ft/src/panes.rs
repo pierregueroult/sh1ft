@@ -32,8 +32,8 @@ impl DividerDrag {
     }
 }
 
-/// Width of the focused card's ring.
-const FOCUS_RING: f32 = 1.5;
+/// Width of the focused card's ring: whole pixels, so it draws the same on every side at 1x.
+const FOCUS_RING: f32 = 2.;
 /// A bar icon's size, and its button's.
 const BAR_ICON: f32 = 13.;
 const BAR_BUTTON: f32 = 24.;
@@ -175,25 +175,7 @@ pub(crate) fn body(
             cx,
         );
         let content = div().flex_1().min_h_0().children(w.leaf_view(&address));
-        let ring = focused.then(|| {
-            div()
-                .absolute()
-                .inset_0()
-                .rounded(px(theme::PANE_RADIUS))
-                .map(|mut ring| {
-                    let edges = &mut ring.style().border_widths;
-                    for side in [
-                        &mut edges.top,
-                        &mut edges.right,
-                        &mut edges.bottom,
-                        &mut edges.left,
-                    ] {
-                        *side = Some(px(FOCUS_RING).into());
-                    }
-                    ring
-                })
-                .border_color(c.accent)
-        });
+        let ring = focused.then(|| focus_ring(c));
         div()
             // Named by its pane: its buttons' ids stay its own when the layout changes.
             .id(ElementId::Name(address.clone().into()))
@@ -342,6 +324,20 @@ fn bar(
                 .on_click(cx.listener(move |w, _, window, cx| w.close_from_bar(&leaf, window, cx))),
         }
     });
+    bar_frame(c)
+        .when(fit.grip, |bar| {
+            bar.child(icon("icons/dots-six-vertical.svg", BAR_ICON, c.muted))
+        })
+        .child(title_block(text.title, text.sub, c))
+        .children(counts)
+        .children(arrows.into_iter().flatten())
+        .children(controls)
+}
+
+/// The bar's own box: 28 px high, the card's color, its top corners rounded as the card's. GPUI
+/// clips a card's children to its rectangle, not to its rounded corners: a square bar would
+/// paint past the card's arc, and past the focus ring drawn on it.
+fn bar_frame(c: &Chrome) -> Div {
     div()
         .flex_none()
         .flex()
@@ -353,17 +349,33 @@ fn bar(
         .gap(px(BAR_GAP))
         .pl(px(BAR_PAD_LEFT))
         .pr(px(BAR_PAD_RIGHT))
+        .rounded_t(px(theme::PANE_RADIUS))
         .bg(c.card)
         .border_b_1()
         .border_color(c.divider)
         .text_size(px(theme::TEXT_SM))
-        .when(fit.grip, |bar| {
-            bar.child(icon("icons/dots-six-vertical.svg", BAR_ICON, c.muted))
+}
+
+/// The focused card's accent ring: over the whole card, rounded as the card, so the bar's
+/// rounded top and the terminal's rounded bottom sit under its arcs.
+fn focus_ring(c: &Chrome) -> Div {
+    div()
+        .absolute()
+        .inset_0()
+        .rounded(px(theme::PANE_RADIUS))
+        .map(|mut ring| {
+            let edges = &mut ring.style().border_widths;
+            for side in [
+                &mut edges.top,
+                &mut edges.right,
+                &mut edges.bottom,
+                &mut edges.left,
+            ] {
+                *side = Some(px(FOCUS_RING).into());
+            }
+            ring
         })
-        .child(title_block(text.title, text.sub, c))
-        .children(counts)
-        .children(arrows.into_iter().flatten())
-        .children(controls)
+        .border_color(c.accent)
 }
 
 /// The bar's buttons, in drawn order.
@@ -501,6 +513,20 @@ mod tests {
         // ...and the subtitle starts one gap after it.
         assert_eq!(sub.left() - title.right(), px(BAR_GAP), "{title:?} {sub:?}");
         assert!(sub.size.width > px(0.), "the subtitle shows");
+    }
+
+    /// The corners a box asks for: top left, top right, bottom right, bottom left.
+    fn corners(mut d: Div) -> [Option<gpui::AbsoluteLength>; 4] {
+        let r = &d.style().corner_radii;
+        [r.top_left, r.top_right, r.bottom_right, r.bottom_left]
+    }
+
+    #[test]
+    fn the_bar_rounds_its_top_as_the_card_and_the_ring() {
+        let c = theme::chrome(&sh1ft_term::Appearance::default(), &Default::default());
+        let radius = Some(gpui::AbsoluteLength::Pixels(px(theme::PANE_RADIUS)));
+        assert_eq!(corners(bar_frame(&c)), [radius, radius, None, None]);
+        assert_eq!(corners(focus_ring(&c)), [radius; 4]);
     }
 
     #[test]

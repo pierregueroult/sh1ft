@@ -36,6 +36,10 @@ pub struct Pane {
     pub status: Option<Status>,
     /// Done or failed while on another pane, and not focused since.
     pub unseen: bool,
+    /// The agent has run a turn since the pane appeared or its last agent ended (it reported
+    /// `working`, `done` or `error`): idle before that, it still waits for its first prompt.
+    /// Kept in `ui.json`.
+    pub worked: bool,
     /// When the state last changed, ms since the epoch: the core's word for it, else when this
     /// window saw it change.
     pub since: Option<u64>,
@@ -73,6 +77,7 @@ impl Pane {
             project: None,
             status: None,
             unseen: false,
+            worked: false,
             since: None,
             live: false,
             program: None,
@@ -126,6 +131,13 @@ impl Pane {
             let ended = matches!(state(&status).as_deref(), Some("done" | "error"));
             self.unseen = ended && !on_screen;
             self.since = status.as_ref().map(|_| now_ms());
+        }
+        // A run turn marks the agent as started; a status gone (the agent ended or cleared it)
+        // makes the next agent in this terminal a new one.
+        match state(&status).as_deref() {
+            Some("working" | "done" | "error") => self.worked = true,
+            None => self.worked = false,
+            Some(_) => {}
         }
         self.status = status;
     }
@@ -225,6 +237,10 @@ pub struct Saved {
     /// Absent in a file from before the palette's appearance: `System`.
     #[serde(default)]
     appearance: AppearanceMode,
+    /// The terminals whose agent has run a turn ([`Pane::worked`]): back after a relaunch, an
+    /// idle one settles instead of waiting for a first prompt again. Absent in older files.
+    #[serde(default)]
+    worked: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -267,6 +283,7 @@ impl SavedV1 {
             sidebar: SidebarPrefs::default(),
             awake: crate::awake::Mode::default(),
             appearance: AppearanceMode::default(),
+            worked: Vec::new(),
         }
     }
 }
@@ -292,6 +309,7 @@ impl SavedV2 {
             sidebar: self.sidebar,
             awake: self.awake,
             appearance: AppearanceMode::default(),
+            worked: Vec::new(),
         }
     }
 }
@@ -342,6 +360,7 @@ impl Workspace {
             appearance: saved.appearance,
             ..Workspace::default()
         };
+        let worked: HashSet<String> = saved.worked.into_iter().collect();
         let selected = saved.selected;
         let mut seen = HashSet::new();
         for (i, saved_tab) in saved.tabs.into_iter().enumerate() {
@@ -374,7 +393,11 @@ impl Workspace {
             if !tab.layout.contains(&tab.focused) {
                 tab.focused = tab.visible()[0].to_owned();
             }
-            ws.panes.extend(tab.leaves().into_iter().map(Pane::new));
+            ws.panes
+                .extend(tab.leaves().into_iter().map(|address| Pane {
+                    worked: worked.contains(address),
+                    ..Pane::new(address)
+                }));
             tab.id = ws.new_id();
             if selected == Some(i) {
                 ws.selected = Some(tab.id);
@@ -429,6 +452,12 @@ impl Workspace {
             sidebar: self.sidebar.clone(),
             awake: self.awake,
             appearance: self.appearance,
+            worked: self
+                .panes
+                .iter()
+                .filter(|p| p.worked)
+                .map(|p| p.address.clone())
+                .collect(),
         }
     }
 
@@ -470,10 +499,8 @@ impl Workspace {
                 let Some(pane) = self.pane_mut(terminal) else {
                     return Vec::new();
                 };
-                let waits = |p: &Pane| {
-                    sections::section(p.status.as_ref(), p.unseen)
-                        == Some(sections::Section::Attention)
-                };
+                let waits =
+                    |p: &Pane| sections::pane_section(p) == Some(sections::Section::Attention);
                 let before = waits(pane);
                 pane.set_status(status.clone(), on_screen);
                 if away && !before && waits(pane) {
@@ -1619,6 +1646,44 @@ mod tests {
         assert_eq!(order(&back), ["t2", "t1"]);
         assert_eq!(sel(&back), Some("t1"));
         assert!(!back.panes[0].live, "unconfirmed until the core says so");
+    }
+
+    /// An agent that has run a turn comes back settled after a relaunch; one that never did
+    /// still waits for its first prompt.
+    #[test]
+    fn a_relaunch_remembers_which_agents_have_worked() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ui.json");
+        let mut ws = Workspace::default();
+        ws.apply(&live(&["t1", "t2"]));
+        let status = |state: &str| {
+            Some(Status {
+                state: state.into(),
+                ..Status::default()
+            })
+        };
+        for state in ["working", "idle"] {
+            ws.apply(&CoreEvent::Status {
+                terminal: "t1".into(),
+                status: status(state),
+            });
+        }
+        ws.apply(&CoreEvent::Status {
+            terminal: "t2".into(),
+            status: status("idle"),
+        });
+        ws.save(&path).unwrap();
+        let mut back = Workspace::load(&path);
+        assert!(back.pane("t1").unwrap().worked);
+        assert!(!back.pane("t2").unwrap().worked);
+        let idle = |address: &str| TerminalInfo {
+            status: status("idle"),
+            ..info(address, "live")
+        };
+        back.apply(&CoreEvent::Snapshot(vec![idle("t1"), idle("t2")]));
+        let section = |ws: &Workspace, a: &str| sections::pane_section(ws.pane(a).unwrap());
+        assert_eq!(section(&back, "t1"), Some(sections::Section::Settled));
+        assert_eq!(section(&back, "t2"), Some(sections::Section::Attention));
     }
 
     #[test]

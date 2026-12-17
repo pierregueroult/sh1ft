@@ -112,8 +112,15 @@ pub(crate) fn sidebar(input: SidebarInput, cx: &mut Context<WorkspaceWindow>) ->
         .flex()
         .flex_col()
         .text_size(px(theme::TEXT_BODY))
-        // The traffic lights sit in this band; the window drags from it.
-        .child(div().flex_none().h(px(theme::TRAFFIC_BAND)))
+        // The traffic lights sit in this band, the app's name right of them; the window drags
+        // from it.
+        .child(
+            div()
+                .relative()
+                .flex_none()
+                .h(px(theme::TRAFFIC_BAND))
+                .child(brand(&c)),
+        )
         .child(
             div()
                 .flex_1()
@@ -139,6 +146,30 @@ pub(crate) fn sidebar(input: SidebarInput, cx: &mut Context<WorkspaceWindow>) ->
                         .children(notice)
                         .child(footer(awake, keymap, &c, cx)),
                 ),
+        )
+}
+
+/// "sh1ft" right of the traffic lights, centered on them. A row, so a logo mark can go before
+/// the name.
+fn brand(c: &Chrome) -> impl IntoElement {
+    div()
+        .absolute()
+        .left(px(theme::TRAFFIC_LIGHTS_RIGHT + theme::BRAND_GAP))
+        .top(px(theme::TRAFFIC_LIGHTS_MIDDLE - theme::BRAND_ROW / 2.))
+        .h(px(theme::BRAND_ROW))
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(6.))
+        .child(
+            div()
+                .debug_selector(|| "brand-name".into())
+                .whitespace_nowrap()
+                .text_size(px(theme::TEXT_BODY))
+                .line_height(px(theme::BRAND_ROW))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(c.text)
+                .child("sh1ft"),
         )
 }
 

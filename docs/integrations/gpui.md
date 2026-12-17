@@ -99,13 +99,16 @@ Not covered yet: IME, grapheme clusters under mode 2027.
 
 - One row per task (`sidebar/tasks.rs`), sorted by what it needs (`sections::task_sections`):
   "Needs you" and "Shells" on top, "Working" and "Settled" docked at the bottom, each folding
-  (Settled folded by default; folding is saved in `ui.json`). A task goes where its most urgent
+  (Settled folded by default; folding is saved in `ui.json`). "Needs you" and "Working" stay
+  with no task: header and count 0, then a muted line ("Nothing needs you", "No agent working")
+  while open; "Shells" and "Settled" go when empty. A task goes where its most urgent
   agent goes, a shelved pane included; a task with no agent is a shell. On a row's left, a
   24 × 24 `raised` tile holds the agent's icon (`sections::agent_icon`,
   [agents](agents.md#icons)). Then three lines: at 12 px, the project's 7 px dot, the
-  repository, the state ("Waiting 4m" in `attention`, "Done" in `success`, "Failed" in
-  `danger`, else the age) and the key caps of the task's binding (`⌘` `1`, or `⌃` `A` `1` in the
-  prefix mode, as `KeymapView::caps` reads the keymap in force); at 13 px semibold, the title; at
+  repository, the state ("Waiting 4m" or "Waiting for a prompt" in `attention`, "Done" in
+  `success`, "Failed" in `danger`, else the age) and the key caps of the task's binding (`⌘`
+  `1`, or `⌃` `A` `1` in the prefix mode, as `KeymapView::caps` reads the keymap in force); at
+  13 px semibold, the title; at
   11 px, the branch or folder in the terminal's font, one fact (`N panes`, `MR !N`) and the
   "diff" control of a finished agent. Padding 8 10, radius 8, 10 between the tile and the lines,
   3 between lines; the selected row is `card` with `shadow`. The dot's color is
@@ -115,6 +118,14 @@ Not covered yet: IME, grapheme clusters under mode 2027.
   and `+ Add` show their bindings' caps too (`theme::kbd`). A task keeps its number while it moves between sections.
   `sidebar::drawn` lists the rows the sidebar draws, for tests: it and the render walk the
   sections apart, and a unit test holds them together.
+- The traffic band (40 px) shows "sh1ft" at 13 px semibold in `text`, 12 px right of the last
+  traffic light and centered on them (`theme::TRAFFIC_LIGHTS_RIGHT`, `TRAFFIC_LIGHTS_MIDDLE`,
+  from the buttons' Accessibility frames on macOS 26: 16 × 16, one every 23 points). The name
+  sits in a 16 px row so a logo mark can go before it.
+- A new agent stays in attention, "Waiting for a prompt", while it is idle and has never run a
+  turn since its pane appeared (`Pane::worked`, set by a `working`, `done` or `error` status,
+  cleared when the status goes away, saved in `ui.json` as `worked`); once it has, idle
+  settles.
 - An agent done or failed while on another pane stays in attention until its pane is focused
   with the window in front (`Workspace::mark_seen`). While the window is away, macOS gets a
   notification, and the Dock badge counts the agents waiting.
@@ -135,6 +146,9 @@ Not covered yet: IME, grapheme clusters under mode 2027.
   clips what is left.
 - The focused card wears the accent ring only while the task shows more than one card: a lone
   pane, or one filling the task, has the shadow the other cards wear.
+- GPUI clips a card's children to its rectangle, not to its rounded corners: the bar rounds its
+  own top corners (`rounded_t(PANE_RADIUS)`, `panes::bar_frame`), the terminal and the diff view
+  their bottom ones, so nothing paints past the card's arcs or the focus ring drawn over them.
 - The top bar holds the task's title chip, the shelf's chips (with the other panes while one
   fills the task) and `+ Add`.
 

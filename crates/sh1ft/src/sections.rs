@@ -15,21 +15,33 @@ use crate::workspace::{Pane, Workspace, display_title};
 /// Where an agent goes in the agents view.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum Section {
-    /// Blocked on you, or done or failed since you last looked.
+    /// Blocked on you, done or failed since you last looked, or idle before its first turn.
     Attention,
     Working,
-    /// Done and seen, or idle.
+    /// Done and seen, or idle once it has worked.
     Settled,
 }
 
-/// None: no status, not an agent; the agents view hides it.
-pub(crate) fn section(status: Option<&Status>, unseen: bool) -> Option<Section> {
+/// None: no status, not an agent; the agents view hides it. `worked`: the agent has run a turn
+/// since its pane appeared ([`Pane::worked`]); idle before that, it waits for its first prompt.
+pub(crate) fn section(status: Option<&Status>, unseen: bool, worked: bool) -> Option<Section> {
     Some(match status?.state.as_str() {
         "blocked" => Section::Attention,
         "done" | "error" if unseen => Section::Attention,
         "working" => Section::Working,
+        "idle" if !worked => Section::Attention,
         _ => Section::Settled,
     })
+}
+
+/// Where a pane's agent goes, from its status and what the pane remembers.
+pub(crate) fn pane_section(pane: &Pane) -> Option<Section> {
+    section(pane.status.as_ref(), pane.unseen, pane.worked)
+}
+
+/// An agent idle since its pane appeared: started, never given anything to do.
+pub(crate) fn awaits_first_prompt(pane: &Pane) -> bool {
+    !pane.worked && pane.status.as_ref().is_some_and(|s| s.state == "idle")
 }
 
 /// The next pane that waits for the user after the focused one, in tab order, round again
@@ -42,7 +54,7 @@ pub(crate) fn next_waiting(ws: &Workspace) -> Option<String> {
         .map_or(0, |at| at + 1);
     let waits = |address: &&&str| {
         ws.pane(address)
-            .is_some_and(|p| section(p.status.as_ref(), p.unseen) == Some(Section::Attention))
+            .is_some_and(|p| pane_section(p) == Some(Section::Attention))
     };
     order[start..]
         .iter()
@@ -56,7 +68,7 @@ pub(crate) fn next_waiting(ws: &Workspace) -> Option<String> {
 pub(crate) fn waiting_in(ws: &Workspace, id: u64) -> Option<String> {
     let tab = ws.tabs.iter().find(|t| t.id == id)?;
     agent_pane(ws, tab)
-        .filter(|p| section(p.status.as_ref(), p.unseen) == Some(Section::Attention))
+        .filter(|p| pane_section(p) == Some(Section::Attention))
         .map(|p| p.address.clone())
 }
 
@@ -70,7 +82,7 @@ pub(crate) fn agent_sections(ws: &Workspace) -> Vec<(Section, Vec<&Pane>)> {
         .flat_map(|t| t.leaves())
         .filter_map(|a| ws.pane(a));
     for pane in panes {
-        if let Some(found) = section(pane.status.as_ref(), pane.unseen) {
+        if let Some(found) = pane_section(pane) {
             sections
                 .iter_mut()
                 .find(|(s, _)| *s == found)
@@ -106,7 +118,7 @@ impl TaskSections {
 pub(crate) fn task_sections(ws: &Workspace) -> TaskSections {
     let mut out = TaskSections::default();
     for tab in &ws.tabs {
-        let list = match agent_pane(ws, tab).and_then(|p| section(p.status.as_ref(), p.unseen)) {
+        let list = match agent_pane(ws, tab).and_then(pane_section) {
             Some(Section::Attention) => &mut out.attention,
             Some(Section::Working) => &mut out.working,
             Some(Section::Settled) => &mut out.settled,
@@ -125,7 +137,7 @@ pub(crate) fn agent_pane<'a>(ws: &'a Workspace, tab: &Tab) -> Option<&'a Pane> {
         .into_iter()
         .filter_map(|a| ws.pane(a))
         .filter_map(|pane| {
-            let found = section(pane.status.as_ref(), pane.unseen)?;
+            let found = pane_section(pane)?;
             let section_rank = SECTIONS.iter().position(|s| *s == found)?;
             let state = pane.status.as_ref().map(|s| s.state.as_str());
             let state_rank = URGENCY
@@ -152,7 +164,8 @@ pub(crate) enum RowState {
 pub(crate) struct TaskRow {
     /// The repository folder's name, `No project` without one.
     pub repo: String,
-    /// `Waiting <age>`, `Done`, `Failed`, else the agent's age; empty for a shell.
+    /// `Waiting <age>`, `Waiting for a prompt`, `Done`, `Failed`, else the agent's age; empty for
+    /// a shell.
     pub state: String,
     pub state_kind: RowState,
     /// The caps of the key that goes to a task numbered 1 to 9: `⌘` `1`, or `⌃` `A` `1` in the
@@ -259,7 +272,8 @@ pub(crate) fn repo_name(repo: &Path, home: Option<&Path>) -> String {
     )
 }
 
-/// A pane's state as its row says it: blocked waits, an unseen ending shows, else its age.
+/// A pane's state as its row says it: blocked waits, an agent before its first prompt waits for
+/// one, an unseen ending shows, else its age.
 fn row_state(pane: &Pane, now_ms: u64) -> (String, RowState) {
     let ago = pane
         .since
@@ -269,6 +283,9 @@ fn row_state(pane: &Pane, now_ms: u64) -> (String, RowState) {
             ago.map_or_else(|| "Waiting".into(), |ago| format!("Waiting {ago}")),
             RowState::Waiting,
         ),
+        Some("idle") if awaits_first_prompt(pane) => {
+            ("Waiting for a prompt".into(), RowState::Waiting)
+        }
         Some("done") if pane.unseen => ("Done".into(), RowState::Done),
         Some("error") if pane.unseen => ("Failed".into(), RowState::Failed),
         _ => (ago.unwrap_or_default(), RowState::Quiet),
@@ -490,15 +507,15 @@ mod tests {
     #[test]
     fn agents_needing_you_go_to_attention() {
         assert_eq!(
-            section(Some(&status("blocked")), false),
+            section(Some(&status("blocked")), false, true),
             Some(Section::Attention)
         );
         assert_eq!(
-            section(Some(&status("done")), true),
+            section(Some(&status("done")), true, true),
             Some(Section::Attention)
         );
         assert_eq!(
-            section(Some(&status("error")), true),
+            section(Some(&status("error")), true, true),
             Some(Section::Attention)
         );
     }
@@ -506,19 +523,19 @@ mod tests {
     #[test]
     fn seen_or_idle_agents_settle() {
         assert_eq!(
-            section(Some(&status("done")), false),
+            section(Some(&status("done")), false, true),
             Some(Section::Settled)
         );
         assert_eq!(
-            section(Some(&status("error")), false),
+            section(Some(&status("error")), false, true),
             Some(Section::Settled)
         );
         assert_eq!(
-            section(Some(&status("idle")), false),
+            section(Some(&status("idle")), false, true),
             Some(Section::Settled)
         );
         assert_eq!(
-            section(Some(&status("whatever")), false),
+            section(Some(&status("whatever")), false, true),
             Some(Section::Settled)
         );
     }
@@ -526,10 +543,10 @@ mod tests {
     #[test]
     fn working_agents_work_and_plain_shells_hide() {
         assert_eq!(
-            section(Some(&status("working")), true),
+            section(Some(&status("working")), true, true),
             Some(Section::Working)
         );
-        assert_eq!(section(None, false), None);
+        assert_eq!(section(None, false, true), None);
     }
 
     /// A repository at `main` with a worktree at `tree`, as `git worktree add` lays them out.
@@ -628,6 +645,98 @@ mod tests {
         }
     }
 
+    /// `address`'s agent runs a turn, then goes idle: it has worked.
+    fn work_then_idle(ws: &mut Workspace, address: &str) {
+        for state in ["working", "idle"] {
+            ws.apply(&CoreEvent::Status {
+                terminal: address.into(),
+                status: Some(status(state)),
+            });
+        }
+    }
+
+    #[test]
+    fn a_new_agent_needs_you_until_its_first_turn() {
+        assert_eq!(
+            section(Some(&status("idle")), false, false),
+            Some(Section::Attention)
+        );
+        assert_eq!(
+            section(Some(&status("working")), false, false),
+            Some(Section::Working)
+        );
+        assert_eq!(
+            section(Some(&status("blocked")), false, false),
+            Some(Section::Attention)
+        );
+
+        let mut ws = Workspace::default();
+        ws.apply(&CoreEvent::Snapshot(vec![terminal(
+            "a",
+            None,
+            Some("idle"),
+        )]));
+        let pane = ws.pane("a").unwrap();
+        assert!(!pane.worked);
+        assert_eq!(pane_section(pane), Some(Section::Attention));
+        let row = task_row(&ws, &ws.tabs[0], 0, None, &keys());
+        assert_eq!(row.state, "Waiting for a prompt");
+        assert_eq!(row.state_kind, RowState::Waiting);
+        assert_eq!(next_waiting(&ws).as_deref(), Some("a"));
+        assert_eq!(waiting_in(&ws, ws.tabs[0].id).as_deref(), Some("a"));
+
+        work_then_idle(&mut ws, "a");
+        let pane = ws.pane("a").unwrap();
+        assert!(pane.worked);
+        assert_eq!(pane_section(pane), Some(Section::Settled));
+        let row = task_row(&ws, &ws.tabs[0], 0, None, &keys());
+        assert_eq!(row.state_kind, RowState::Quiet);
+        assert_ne!(row.state, "Waiting for a prompt");
+        assert_eq!(next_waiting(&ws), None);
+        assert_eq!(waiting_in(&ws, ws.tabs[0].id), None);
+
+        // The agent ends: the next one in this terminal is new again.
+        ws.apply(&CoreEvent::Status {
+            terminal: "a".into(),
+            status: None,
+        });
+        ws.apply(&CoreEvent::Status {
+            terminal: "a".into(),
+            status: Some(status("idle")),
+        });
+        assert_eq!(
+            pane_section(ws.pane("a").unwrap()),
+            Some(Section::Attention)
+        );
+    }
+
+    #[test]
+    fn an_unseen_ending_needs_you_whether_or_not_it_worked() {
+        for worked in [false, true] {
+            assert_eq!(
+                section(Some(&status("done")), true, worked),
+                Some(Section::Attention)
+            );
+            assert_eq!(
+                section(Some(&status("error")), true, worked),
+                Some(Section::Attention)
+            );
+        }
+        let mut ws = Workspace::default();
+        ws.apply(&CoreEvent::Snapshot(vec![
+            terminal("a", None, None),
+            terminal("b", None, None),
+        ]));
+        ws.focus("a");
+        ws.apply(&CoreEvent::Status {
+            terminal: "b".into(),
+            status: Some(status("done")),
+        });
+        let b = ws.pane("b").unwrap();
+        assert!(b.unseen && b.worked, "{b:?}");
+        assert_eq!(pane_section(b), Some(Section::Attention));
+    }
+
     #[test]
     fn the_next_agent_waiting_comes_round() {
         let mut ws = Workspace::default();
@@ -663,7 +772,17 @@ mod tests {
         ws.apply(&CoreEvent::Created(terminal("c", None, Some("blocked"))));
         let (one, two) = (ws.tabs[0].id, ws.tabs[1].id);
         assert_eq!(waiting_in(&ws, one).as_deref(), Some("c"));
-        assert_eq!(waiting_in(&ws, two), None, "idle waits for nobody");
+        assert_eq!(
+            waiting_in(&ws, two).as_deref(),
+            Some("b"),
+            "a new agent waits for its first prompt"
+        );
+        work_then_idle(&mut ws, "b");
+        assert_eq!(
+            waiting_in(&ws, two),
+            None,
+            "idle once worked waits for nobody"
+        );
         assert_eq!(waiting_in(&ws, 999), None);
     }
 
@@ -677,6 +796,7 @@ mod tests {
             terminal("c", None, Some("idle")),
             terminal("d", None, Some("working")),
         ]));
+        work_then_idle(&mut ws, "c");
         let names =
             |panes: &Vec<&Pane>| panes.iter().map(|p| p.address.clone()).collect::<Vec<_>>();
         let sections: Vec<(Section, Vec<String>)> = agent_sections(&ws)
@@ -749,6 +869,7 @@ mod tests {
             terminal("a", None, None),
             terminal("b", None, Some("idle")),
         ]));
+        work_then_idle(&mut ws, "b");
         let (first, second) = (ws.tabs[0].id, ws.tabs[1].id);
         assert_eq!(sorted(&ws), [vec![], vec![first], vec![], vec![second]]);
         let row = task_row(&ws, &ws.tabs[0], 0, None, &keys());
