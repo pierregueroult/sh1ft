@@ -152,6 +152,10 @@ Not covered yet: IME, grapheme clusters under mode 2027.
   typing: the palette window tests guard it.
 - The paste dialog takes keys through the same capture listener, but bound keys still run behind
   it (deferred).
+- The launcher's loads (branches, merge requests) are `gpui::Task`s the window keeps while the
+  palette is open: dropping a `Task` cancels it, so closing the palette stops them at their next
+  await. Git and HTTP never run on the UI thread: `cx.background_spawn` for the branches,
+  `smol::unblock` raced against a `smol::Timer` for each merge request lookup.
 
 ## Window look
 

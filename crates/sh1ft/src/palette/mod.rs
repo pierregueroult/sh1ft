@@ -3,12 +3,13 @@
 //! offers to start a task from the query. `Tab` on a task scopes the list to that task's actions.
 //! In its `Add` mode, what `+ Add` puts in the task. How it draws lives in [`view`].
 
+pub mod sources;
 mod view;
 
-use std::ffi::OsStr;
+use std::cell::Cell;
 use std::io;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 use sh1ft_config::{BindAction, Problem, ThemeChoice};
 
@@ -88,18 +89,22 @@ pub enum Entry {
     MergeRequest {
         url: String,
         title: String,
+        /// `host/path`, as the forge names it.
         project: String,
+        /// The forge's host: the only one its URL may open on.
+        host: String,
     },
     /// One of a task's actions, listed once the palette is scoped to it.
     TaskAction {
         task: u64,
         action: TaskAction,
     },
-    /// The last row: a new task in `cwd` from the query.
+    /// The last row: a new task in `cwd` from the query, run by `agent` (a shell without one).
     StartTask {
         query: String,
         cwd: PathBuf,
         project: String,
+        agent: Option<Agent>,
     },
 }
 
@@ -209,44 +214,6 @@ pub const AGENTS: [Agent; 3] = [
     },
 ];
 
-/// The [`AGENTS`] with an executable on `path` (a `PATH` value), in their order. Absolute
-/// entries only: a relative one would resolve against the app's working folder.
-pub fn agents_on(path: &OsStr) -> Vec<Agent> {
-    let dirs: Vec<PathBuf> = std::env::split_paths(path)
-        .filter(|dir| dir.is_absolute())
-        .collect();
-    AGENTS
-        .into_iter()
-        .filter(|agent| {
-            dirs.iter().any(|dir| {
-                dir.join(agent.command)
-                    .metadata()
-                    .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-            })
-        })
-        .collect()
-}
-
-/// The agents on the login shell's `PATH`, looked up once per session: kept once that `PATH` is
-/// known ([`crate::settings::AgentPath`]); until then, read from the app's own on each opening.
-struct SessionAgents(Vec<Agent>);
-
-impl gpui::Global for SessionAgents {}
-
-pub(crate) fn session_agents(cx: &mut gpui::App) -> Vec<Agent> {
-    if let Some(SessionAgents(agents)) = cx.try_global::<SessionAgents>() {
-        return agents.clone();
-    }
-    match cx.try_global::<crate::settings::AgentPath>() {
-        Some(path) => {
-            let agents = agents_on(&path.0);
-            cx.set_global(SessionAgents(agents.clone()));
-            agents
-        }
-        None => agents_on(&std::env::var_os("PATH").unwrap_or_default()),
-    }
-}
-
 /// Where the start row creates its task, and the project name it shows: the focused task's
 /// focused terminal (else its agent pane) folder, named after its git root, else after itself;
 /// `home` without one.
@@ -305,7 +272,7 @@ pub(crate) const ACTIONS: [(&str, &str); 29] = [
 ];
 
 /// Everything the palette lists from the workspace and the config: the open tasks in sidebar
-/// order with their actions, then the commands: actions, the appearance modes (only for a
+/// order with their actions, every pane of every task, then the commands: actions, the appearance modes (only for a
 /// light/dark pair, the only theme they pick a side of), the shelf's chips to restore, then the
 /// config.
 pub fn entries(
@@ -338,10 +305,17 @@ pub fn entries(
             }
         })
         .collect::<Vec<_>>();
-    let tasks = task_sections(workspace)
+    let ordered: Vec<&Tab> = task_sections(workspace)
         .ordered()
         .filter_map(|id| workspace.tabs.iter().find(|t| t.id == id))
+        .collect();
+    let tasks = ordered
+        .iter()
         .flat_map(|tab| task_entries(workspace, tab))
+        .collect::<Vec<_>>();
+    let panes = ordered
+        .iter()
+        .flat_map(|tab| pane_entries(workspace, tab, now))
         .collect::<Vec<_>>();
     let appearance = match theme {
         ThemeChoice::LightDark { .. } => AppearanceMode::ALL
@@ -356,6 +330,7 @@ pub fn entries(
     let problems = (problems > 0).then_some(Entry::Problems(problems));
     tasks
         .into_iter()
+        .chain(panes)
         .chain(actions)
         .chain(appearance)
         .chain(restores)
@@ -365,18 +340,25 @@ pub fn entries(
 }
 
 /// A task's row, then its actions: Open the merge request only when one is recorded for the
-/// terminal its row speaks for, so the scoped list never changes under the user.
+/// terminal its row speaks for, so the scoped list never changes under the user; Shelve only
+/// with more than one pane in view. The row's folder is its project's, else the folder of the
+/// task's focused terminal.
 fn task_entries(ws: &Workspace, tab: &Tab) -> Vec<Entry> {
-    let project = agent_pane(ws, tab)
-        .or_else(|| focused_terminal(ws, tab))
-        .and_then(|p| p.project.as_ref());
+    let pane = agent_pane(ws, tab).or_else(|| focused_terminal(ws, tab));
+    let project = pane.and_then(|p| p.project.as_ref());
+    let folder = project
+        .map(|p| p.checkout.as_path())
+        .or_else(|| focused_terminal(ws, tab).and_then(|p| p.cwd.as_deref()))
+        .map(folder_name);
     let row = Entry::Tab {
         id: tab.id,
         title: task_title(ws, tab),
-        folder: project.map(|p| folder_name(&p.checkout)),
+        folder,
         branch: project.and_then(|p| p.branch.clone()),
     };
     let has_mr = recorded_mr(ws, tab).is_some();
+    // Shelving minimizes the focused pane, which the last pane in view never is.
+    let can_shelve = tab.visible().len() > 1;
     let actions = [
         TaskAction::ReviewDiff,
         TaskAction::OpenMr,
@@ -386,11 +368,26 @@ fn task_entries(ws: &Workspace, tab: &Tab) -> Vec<Entry> {
     ]
     .into_iter()
     .filter(|a| has_mr || *a != TaskAction::OpenMr)
+    .filter(|a| can_shelve || *a != TaskAction::Shelve)
     .map(|action| Entry::TaskAction {
         task: tab.id,
         action,
     });
     std::iter::once(row).chain(actions).collect()
+}
+
+/// Each pane of a task, terminals and diff panes, in the tree then on the shelf, by its bar
+/// title.
+fn pane_entries(ws: &Workspace, tab: &Tab, now_ms: u64) -> Vec<Entry> {
+    let task = task_title(ws, tab);
+    tab.leaves()
+        .into_iter()
+        .map(|leaf| Entry::Pane {
+            leaf: leaf.to_owned(),
+            title: bar_text(ws, leaf, now_ms).title,
+            task: task.clone(),
+        })
+        .collect()
 }
 
 /// What `+ Add` offers, in order: the diff of the selected task's agent (none without a
@@ -504,7 +501,9 @@ pub struct Palette {
     commands: Vec<Item>,
     actions: Vec<Item>,
     agents: Vec<Agent>,
-    /// Always a [`Entry::StartTask`] holding the query.
+    /// The session's choice of agent, by command, kept across openings once given.
+    choice: Option<Rc<Cell<Option<&'static str>>>>,
+    /// Always a [`Entry::StartTask`] holding the query and the chosen agent.
     start: Entry,
 }
 
@@ -525,10 +524,12 @@ impl Palette {
             commands: Vec::new(),
             actions: Vec::new(),
             agents: Vec::new(),
+            choice: None,
             start: Entry::StartTask {
                 query: String::new(),
                 cwd: PathBuf::new(),
                 project: String::new(),
+                agent: None,
             },
         };
         for entry in entries {
@@ -559,7 +560,30 @@ impl Palette {
     pub fn with_agents(mut self, agents: Vec<Agent>) -> Palette {
         self.agents = agents;
         self.agent = 0;
+        self.sync_agent();
         self
+    }
+
+    /// Starts on the agent `choice` names, when it is on `PATH`, and keeps each `Tab` on the
+    /// start row in it: the choice lasts the session.
+    pub fn remembering(mut self, choice: Rc<Cell<Option<&'static str>>>) -> Palette {
+        if let Some(i) = choice
+            .get()
+            .and_then(|command| self.agents.iter().position(|a| a.command == command))
+        {
+            self.agent = i;
+        }
+        self.choice = Some(choice);
+        self.sync_agent();
+        self
+    }
+
+    /// The start row carries the chosen agent.
+    fn sync_agent(&mut self) {
+        let chosen = self.chosen_agent().copied();
+        if let Entry::StartTask { agent, .. } = &mut self.start {
+            *agent = chosen;
+        }
     }
 
     /// Where the start row creates its task, and the project it names ([`start_place`]).
@@ -681,6 +705,10 @@ impl Palette {
             }
             Some(Entry::StartTask { .. }) if !self.agents.is_empty() => {
                 self.agent = (self.agent + 1) % self.agents.len();
+                self.sync_agent();
+                if let Some(choice) = &self.choice {
+                    choice.set(self.chosen_agent().map(|a| a.command));
+                }
             }
             _ => {}
         }
@@ -697,22 +725,36 @@ impl Palette {
 
     /// The local branches of the open tasks' repositories, at most [`MAX_BRANCHES`]:
     /// [`Palette::groups`] runs on every render and must never scan an unbounded list.
+    /// The highlighted row stays the same entry.
     pub fn set_branches(&mut self, branches: Vec<Entry>) {
-        self.branches = branches
-            .into_iter()
-            .take(MAX_BRANCHES)
-            .map(Item::new)
-            .collect();
+        self.keeping_selection(|p| {
+            p.branches = branches
+                .into_iter()
+                .take(MAX_BRANCHES)
+                .map(Item::new)
+                .collect();
+        });
     }
 
     /// A merge request found for a task's branch, as it arrives; one already listed is not
-    /// listed twice.
+    /// listed twice. The highlighted row stays the same entry.
     pub fn add_merge_request(&mut self, entry: Entry) {
         if self.merge_requests.len() < MAX_BRANCHES
             && !self.merge_requests.iter().any(|i| i.entry == entry)
         {
-            self.merge_requests.push(Item::new(entry));
+            self.keeping_selection(|p| p.merge_requests.push(Item::new(entry)));
         }
+    }
+
+    /// Runs `change` on the lists, then finds the highlighted entry again; gone, the selection
+    /// stays at its place, within the rows.
+    fn keeping_selection(&mut self, change: impl FnOnce(&mut Palette)) {
+        let before = self.chosen().cloned();
+        change(self);
+        let shown = self.shown();
+        let found = before.and_then(|entry| shown.iter().position(|e| **e == entry));
+        let last = shown.len().saturating_sub(1);
+        self.selected = found.unwrap_or(self.selected.min(last));
     }
 
     pub fn type_text(&mut self, text: &str) {
@@ -1341,6 +1383,7 @@ mod tests {
                 url: format!("https://gitlab.example.invalid/hotel/spa/-/merge_requests/{i}"),
                 title: format!("Spa offers {i}"),
                 project: "vaulnaire-booking".into(),
+                host: "gitlab.example.invalid".into(),
             });
         }
         p.type_text("spa");
@@ -1381,9 +1424,10 @@ mod tests {
 
     #[test]
     fn tab_scopes_to_a_task_and_back_leaves() {
-        let ws = three_tasks();
-        let mut p = launcher(&ws);
+        let mut ws = three_tasks();
         let id = task_of(&ws, "b");
+        ws.move_leaf("c", id);
+        let mut p = launcher(&ws);
         select_task(&mut p, id);
         p.tab();
         assert_eq!(p.scope(), Some(id));
@@ -1415,6 +1459,35 @@ mod tests {
     }
 
     #[test]
+    fn shelve_needs_another_pane_in_view() {
+        let mut ws = three_tasks();
+        let a = task_of(&ws, "a");
+        let actions_of = |ws: &Workspace| {
+            let mut p = launcher(ws);
+            select_task(&mut p, a);
+            p.tab();
+            p.shown()
+                .into_iter()
+                .filter_map(|e| match e {
+                    Entry::TaskAction { action, .. } => Some(*action),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        assert!(
+            !actions_of(&ws).contains(&TaskAction::Shelve),
+            "one pane: shelving it would do nothing"
+        );
+        ws.move_leaf("b", a);
+        assert!(actions_of(&ws).contains(&TaskAction::Shelve));
+        ws.minimize_focused();
+        assert!(
+            !actions_of(&ws).contains(&TaskAction::Shelve),
+            "the other pane is on the shelf: one left in view"
+        );
+    }
+
+    #[test]
     fn open_mr_needs_a_recorded_mr() {
         let mut ws = three_tasks();
         set_project(&mut ws, "a", "/w/vaulnaire-booking", "fix/date-picker");
@@ -1440,7 +1513,6 @@ mod tests {
                 TaskAction::ReviewDiff,
                 TaskAction::OpenMr,
                 TaskAction::ReplyToAgent,
-                TaskAction::Shelve,
                 TaskAction::Close,
             ]
         );
@@ -1475,21 +1547,6 @@ mod tests {
     }
 
     #[test]
-    fn agents_are_the_executables_on_the_path_in_order() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::tempdir().unwrap();
-        for (name, mode) in [("vibe", 0o755), ("claude", 0o755), ("codex", 0o644)] {
-            let path = dir.path().join(name);
-            std::fs::write(&path, "#!/bin/sh\n").unwrap();
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
-        }
-        let path = std::env::join_paths(["relative/bin".as_ref(), dir.path()]).unwrap();
-        let names: Vec<&str> = agents_on(&path).iter().map(|a| a.command).collect();
-        assert_eq!(names, ["claude", "vibe"], "codex is not executable");
-        assert!(agents_on(std::ffi::OsStr::new("")).is_empty());
-    }
-
-    #[test]
     fn the_start_row_starts_in_the_current_task_folder() {
         let mut ws = named_tasks();
         let b = task_of(&ws, "b");
@@ -1510,6 +1567,128 @@ mod tests {
             p.groups().last().unwrap().1[..],
             [Entry::StartTask { cwd, project, .. }] if cwd == Path::new("/tmp") && project == "vaulnaire-rooms"
         ));
+    }
+
+    #[test]
+    fn every_pane_of_every_task_is_searchable() {
+        let mut ws = named_tasks();
+        let a = task_of(&ws, "a");
+        ws.move_leaf("b", a);
+        let title = task_title(&ws, ws.tabs.iter().find(|t| t.id == a).unwrap());
+        let mut p = launcher(&ws);
+        p.type_text(&title);
+        let panes: Vec<(String, String)> = p
+            .groups()
+            .into_iter()
+            .filter(|(g, _)| *g == Group::Panes)
+            .flat_map(|(_, list)| list)
+            .map(|e| match e {
+                Entry::Pane { leaf, task, .. } => (leaf.clone(), task.clone()),
+                other => panic!("not a pane: {other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            panes,
+            [("a".to_owned(), title.clone()), ("b".to_owned(), title)],
+            "both panes of the task, by its title"
+        );
+    }
+
+    #[test]
+    fn a_task_without_a_project_matches_its_folder() {
+        use sh1ft_hc::{CoreEvent, Status, TerminalInfo};
+        let mut ws = Workspace::default();
+        ws.apply(&CoreEvent::Snapshot(vec![
+            TerminalInfo {
+                address: "a".into(),
+                state: "live".into(),
+                status: Some(Status {
+                    state: "working".into(),
+                    app: "claude-code".into(),
+                    title: "Spa menu".into(),
+                    ..Status::default()
+                }),
+                ..TerminalInfo::default()
+            },
+            TerminalInfo {
+                address: "b".into(),
+                state: "live".into(),
+                cwd: Some("/w/auberge-marnegrise".into()),
+                ..TerminalInfo::default()
+            },
+        ]));
+        let here = ws.tabs[0].id;
+        ws.move_leaf("b", here);
+        ws.focus("b");
+        assert!(
+            ws.pane("a").unwrap().project.is_none(),
+            "the agent has no folder"
+        );
+        let mut p = launcher(&ws);
+        p.type_text("marnegrise");
+        assert_eq!(found(&p, Group::Tasks).len(), 1, "{:?}", p.groups());
+    }
+
+    #[test]
+    fn arrivals_keep_the_highlighted_entry() {
+        let ws = named_tasks();
+        let mut p = launcher(&ws);
+        p.type_text("feat");
+        p.set_branches(vec![branch("feat/rooms", None)]);
+        let before = p.chosen().cloned();
+        p.move_by(1);
+        let picked = p.chosen().cloned();
+        assert_ne!(picked, before);
+        p.set_branches(vec![branch("feat/aaa", None), branch("feat/rooms", None)]);
+        assert_eq!(
+            p.chosen().cloned(),
+            picked,
+            "the same entry, at its new place"
+        );
+        p.add_merge_request(Entry::MergeRequest {
+            url: "https://gitlab.example.invalid/hotel/rooms/-/merge_requests/3".into(),
+            title: "!3 feat/rooms".into(),
+            project: "gitlab.example.invalid/hotel/rooms".into(),
+            host: "gitlab.example.invalid".into(),
+        });
+        assert_eq!(p.chosen().cloned(), picked);
+        let at = p.selected;
+        p.set_branches(Vec::new());
+        assert!(
+            p.selected <= at && p.selected < p.shown().len(),
+            "gone: clamped"
+        );
+    }
+
+    #[test]
+    fn the_agent_choice_lasts_the_session() {
+        let choice = Rc::new(Cell::new(None));
+        let open = || {
+            let mut p = launcher(&three_tasks())
+                .with_agents(vec![AGENTS[0], AGENTS[1]])
+                .remembering(choice.clone());
+            p.type_text("fix the login");
+            p.move_by(-1);
+            p
+        };
+        let mut p = open();
+        assert!(
+            matches!(p.chosen(), Some(Entry::StartTask { agent: Some(a), .. }) if a.command == "claude")
+        );
+        p.tab();
+        assert!(
+            matches!(p.chosen(), Some(Entry::StartTask { agent: Some(a), .. }) if a.command == "codex")
+        );
+        let p = open();
+        assert_eq!(p.chosen_agent().map(|a| a.command), Some("codex"), "kept");
+        let p = launcher(&three_tasks())
+            .with_agents(vec![AGENTS[0]])
+            .remembering(choice.clone());
+        assert_eq!(
+            p.chosen_agent().map(|a| a.command),
+            Some("claude"),
+            "a choice no longer on PATH falls back to the first"
+        );
     }
 
     #[test]

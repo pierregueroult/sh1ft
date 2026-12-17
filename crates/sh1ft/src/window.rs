@@ -1,6 +1,7 @@
 //! The main window: the native tab list on the left, the selected terminal in the center.
 
 mod forge;
+mod launcher;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
@@ -33,7 +34,7 @@ use crate::keymap::{Command, KeymapView, Prefix, PrefixOutcome};
 use crate::layout::{Dir, Direction, Rect};
 use crate::palette::{self, Entry, Palette as PaletteState, Shown};
 use crate::panes::{self, DividerDrag};
-use crate::recipe::{Recipe, launch_argv};
+use crate::recipe::{Launch, Recipe, launch_argv};
 use crate::sidebar;
 use crate::theme;
 use crate::workspace::{self, Effect, LABEL, Saved, ViewState, Workspace};
@@ -177,6 +178,8 @@ pub struct WorkspaceWindow {
     confirm: Option<(Entity<TerminalView>, String)>,
     /// The command palette or the config problems, while open.
     palette: Option<Shown>,
+    /// The launcher's branches and merge requests being loaded: dropped when it closes.
+    palette_loads: Vec<gpui::Task<()>>,
     /// A quit held for the user's answer: the agents still working and the unsent review
     /// comments when it was asked.
     quit_confirm: Option<(usize, usize)>,
@@ -331,6 +334,7 @@ impl WorkspaceWindow {
             dragging: None,
             confirm: None,
             palette: None,
+            palette_loads: Vec::new(),
             quit_confirm: None,
             quitting: false,
             diffs: HashMap::new(),
@@ -1063,10 +1067,13 @@ impl WorkspaceWindow {
         let keymap = KeymapView::from_config(config);
         let entries = palette::entries(&self.workspace, &keymap, problems, &config.theme);
         let (cwd, project) = palette::start_place(&self.workspace, &self.settings.home);
+        let choice = palette::sources::agent_choice(cx).0;
         let launcher = PaletteState::new(entries)
-            .with_agents(palette::session_agents(cx))
+            .with_agents(palette::sources::session_agents(cx))
+            .remembering(choice)
             .starting_in(cwd, project);
         self.palette = Some(Shown::Commands(Box::new(launcher)));
+        self.load_palette_sources(cx);
         cx.notify();
     }
 
@@ -1078,6 +1085,7 @@ impl WorkspaceWindow {
     }
 
     pub(crate) fn close_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.palette_loads.clear();
         if self.palette.take().is_some() {
             self.refocus(window, cx);
             cx.notify();
@@ -1161,7 +1169,9 @@ impl WorkspaceWindow {
         cx.notify();
     }
 
+    /// Runs the palette's chosen entry, the palette already closed: its loads stop.
     fn run_entry(&mut self, entry: Entry, window: &mut Window, cx: &mut Context<Self>) {
+        self.palette_loads.clear();
         match entry {
             Entry::Action {
                 run: Command::Action(action),
@@ -1187,16 +1197,17 @@ impl WorkspaceWindow {
             Entry::MovePane { leaf, to, .. } => self.select_with(window, cx, |ws| {
                 ws.move_leaf(&leaf, to);
             }),
-            // Task 9 focuses the pane; nothing until then.
-            Entry::Pane { .. } => {}
-            // Task 9 opens a shell task on the branch, or goes to the task on it.
-            Entry::Branch { .. } => {}
-            // Task 9 opens the merge request's web page.
-            Entry::MergeRequest { .. } => {}
-            // Task 9 runs the scoped task's action.
-            Entry::TaskAction { .. } => {}
-            // Task 9 starts the task with the chosen agent.
-            Entry::StartTask { .. } => {}
+            Entry::Pane { leaf, .. } => self.select_address(&leaf, window, cx),
+            Entry::Branch { root, name, .. } => self.run_branch(name, root, window, cx),
+            Entry::MergeRequest { url, host, .. } => {
+                if palette::sources::mr_url_opens(&url, &host) {
+                    cx.open_url(&url);
+                }
+            }
+            Entry::TaskAction { task, action } => self.run_task_action(task, action, window, cx),
+            Entry::StartTask {
+                query, cwd, agent, ..
+            } => self.run_start_task(agent.as_ref(), &query, cwd, window, cx),
         }
     }
 
@@ -1569,14 +1580,32 @@ impl WorkspaceWindow {
         cx: &mut Context<Self>,
     ) {
         let cwd = self.focused_cwd();
-        self.start(split, Recipe { argv: vec![], cwd }, window, cx);
+        self.start(
+            split,
+            Recipe {
+                argv: vec![],
+                cwd,
+                launch: Launch::Script,
+            },
+            window,
+            cx,
+        );
     }
 
     /// `+ Add`'s programs: `argv` through the login shell, in the focused pane's folder, right
     /// of it.
     fn run_beside(&mut self, argv: Vec<String>, window: &mut Window, cx: &mut Context<Self>) {
         let cwd = self.focused_cwd();
-        self.start(Some(Dir::Row), Recipe { argv, cwd }, window, cx);
+        self.start(
+            Some(Dir::Row),
+            Recipe {
+                argv,
+                cwd,
+                launch: Launch::Script,
+            },
+            window,
+            cx,
+        );
     }
 
     /// The focused terminal's folder (the one a focused diff pane follows, else the task's

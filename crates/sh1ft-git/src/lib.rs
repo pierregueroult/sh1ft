@@ -17,7 +17,7 @@ pub use diff::{
 pub use push::{PROTECTED_BRANCHES, push};
 pub use repo::{
     Task, branch_subjects, commit_subjects, common_dir, default_branch, is_dirty, is_pushed,
-    origin_push_urls, origin_url, resolve, same_repository,
+    local_branches, origin_push_urls, origin_url, resolve, same_repository, switch_branch,
 };
 
 /// Why a git operation was refused or failed.

@@ -100,6 +100,30 @@ applies nothing; the other files still apply.
 `["goto_tab", N]` (the task numbered N, 1 to 9), `["restore_pane", N]` (the Nth chip of the
 shelf, 1 to 9) and `["send_text", "..."]` (JSON escapes).
 
+- `palette` opens the launcher (`crates/sh1ft/src/palette/`). A blank query lists the open
+  tasks, then the commands. A typed query (every term must match) lists, in groups of at most 5
+  and 7 rows in all: tasks (title, project folder, else the focused terminal's folder, branch),
+  every pane of every task (bar title and task title), the local branches of the open tasks'
+  repositories (listed off the UI thread at opening, once per repository), the merge requests
+  GitLab finds for their branches ([forge](forge.md#in-the-launcher)), the commands; then "Start
+  a task: <query>". That row runs `claude`, `codex` or `vibe` (those on the login shell's
+  `PATH`, looked up once per session; the choice is kept for the session) as `<agent> --
+  <query>` in the current task's folder (else home). The agent is resolved to an absolute path
+  on the login shell's `PATH` and run as `Launch::Args` (`crates/sh1ft/src/recipe.rs`): sh,
+  bash, zsh, dash and ksh get the constant script `$SHELL -l -c 'exec "$@"' <name> <agent> --
+  <query>`, fish `$SHELL -l -c 'exec $argv' <agent> -- <query>` (its `-c` takes the extra
+  arguments as `$argv`, https://fishshell.com/docs/current/cmds/fish.html), any other shell the
+  argv itself. The login profile applies, and the query is a positional parameter no shell ever
+  parses. A query starting with `-` is refused, since no agent's `--help` documents `--`, and so
+  is a one-word query naming one of the agent's subcommands (`claude update`, `codex exec`:
+  their parsers dispatch on it even after `--`; the list is `palette::sources::subcommands`,
+  taken from each `--help`). Without an agent it opens a shell. Scoped to a task, Shelve shows
+  only with more than one pane in view and minimizes the focused one. Choosing a branch goes to
+  the open task already on it, else opens a shell task in the repository's main checkout,
+  switched first (`git switch --no-guess`, never forced, stashed or discarded; a refusal shows
+  git's message) unless an open task uses that checkout or may use it (a task of that repository
+  with a terminal whose folder is not known yet, or a task showing no repository at all), which
+  the notice then says.
 - `add_pane` opens the palette in its Add mode (the top bar's `+ Add` does the same): the diff
   of a terminal in view that has a folder (the task's agent, else the focused terminal, else the
   first terminal in view, each only if it has a folder; absent without one), `nvim` and a
