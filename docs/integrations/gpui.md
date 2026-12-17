@@ -143,6 +143,11 @@ Not covered yet: IME, grapheme clusters under mode 2027.
   window leaves for the panes (`clamp_width`). The width is saved in `ui.json` as
   `sidebar.width`, absent at the default, next to `sidebar.collapsed`; a saved width out of the
   bounds loads clamped, and collapsing keeps it.
+- Narrow windows (`sidebar::fit_width`): the width drawn gives way so the terminals keep
+  `theme::CENTER_FLOOR` (360 px), never under 220. The saved width is untouched, so widening
+  the window brings it back. Found with AeroSpace, whose half of a laptop screen is 623 px wide:
+  a 420 px sidebar left the terminal 190 px. Under the default width the rows drop their key
+  caps, which squeezed the project name to a stub; the palette still shows them.
 - Width handle (`sidebar::handle`): 6 px wide, inside the sidebar's right inset (12 px, so it
   covers no content), 2 px short of the edge so it leaves the focus ring a left pane draws there
   (`theme::FOCUS_RING`) uncovered, from the band down. It never lies over a card.
@@ -151,7 +156,7 @@ Not covered yet: IME, grapheme clusters under mode 2027.
   (`WorkspaceWindow::sidebar_drag`), remembering how far from the edge it landed so a press
   alone moves nothing; the root's `on_mouse_move` turns the pointer into `sidebar::drag_to`,
   capped at the viewport minus `MAIN_PAD` minus `min_pane`'s width times the selected tab's
-  `Layout::columns` (1 when zoomed), and `sidebar_width` returns the live width, so the panes
+  `Layout::columns` (1 when zoomed), and never past `CENTER_FLOOR` so letting go does not jump, and `sidebar_width` returns the live width, so the panes
   are laid out on every move as the divider drag does. Under 160 px the sidebar draws at 220
   and the chip by the pointer (`sidebar::width_chip`, 12 px right and below) reads "Hide"
   instead of "<n> px". Letting go (`on_mouse_up` on the root, or a move with no button) stores

@@ -12,6 +12,7 @@ use super::{
     CommentInput, Entry, Group, Mode, Palette, Shown, TaskAction, TokenInput, token_prompt,
     token_shown,
 };
+use crate::appearance::AppearanceMode;
 use crate::diff::diff_target;
 use crate::keymap::KeymapView;
 use crate::sections::{AgentIcon, agent_icon, agent_pane, task_row, task_title};
@@ -85,6 +86,8 @@ fn group_name(group: Group) -> &'static str {
         Group::Commands => "Commands",
         Group::Actions => "Actions",
         Group::StartNew => "Start something new",
+        Group::NewPane => "New pane",
+        Group::OtherTasks => "From another task",
     }
 }
 
@@ -159,6 +162,8 @@ struct Look {
     accent: bool,
     subtitle: Option<String>,
     caps: Option<Vec<String>>,
+    /// A check on the right: the choice in force.
+    check: bool,
 }
 
 impl Look {
@@ -173,7 +178,17 @@ impl Look {
             accent: false,
             subtitle: None,
             caps: None,
+            check: false,
         }
+    }
+}
+
+/// Each appearance mode's icon: the sun, the moon, or half of each for the system's.
+fn appearance_icon(mode: AppearanceMode) -> &'static str {
+    match mode {
+        AppearanceMode::System => "icons/circle-half.svg",
+        AppearanceMode::Light => "icons/sun.svg",
+        AppearanceMode::Dark => "icons/moon.svg",
     }
 }
 
@@ -262,10 +277,13 @@ fn look(p: &Palette, entry: &Entry, around: &Around, c: &Chrome) -> Look {
                 c,
             )
         },
-        Entry::Appearance { active, .. } => Look {
-            // The mode in force in the accent, as the sidebar's cup is when Keep Awake is on.
+        Entry::Appearance { mode, active } => Look {
+            // The mode in force in the accent with a check, as the sidebar's cup is when Keep
+            // Awake is on: color alone does not tell it apart.
             accent: *active,
-            ..Look::new(TERMINAL, entry.text(), c)
+            check: *active,
+            icon_color: if *active { c.accent } else { c.muted },
+            ..Look::new(appearance_icon(*mode), entry.text(), c)
         },
         Entry::TaskAction { task, action } => task_action_look(*task, *action, around, c),
         Entry::StartTask { project, .. } => Look {
@@ -277,10 +295,22 @@ fn look(p: &Palette, entry: &Entry, around: &Around, c: &Chrome) -> Look {
             ..Look::new("icons/plus.svg", p.start_label(), c)
         },
         Entry::AddDiff { .. } => Look::new(DIFF, entry.text(), c),
-        Entry::MovePane { title, task, .. } => Look {
-            subtitle: Some(task.clone()),
-            ..Look::new(TERMINAL, title.clone(), c)
-        },
+        Entry::AddNvim => Look::new("icons/code.svg", entry.text(), c),
+        Entry::MovePane {
+            leaf, title, task, ..
+        } => {
+            let agent = agent_icon(
+                ws.pane(leaf)
+                    .and_then(|p| p.status.as_ref())
+                    .map(|s| s.app.as_str()),
+            );
+            Look {
+                icon_color: agent.color(c),
+                dot: pane_key(ws, leaf).map(|key| c.tint(&key)),
+                subtitle: Some(task.clone()),
+                ..Look::new(agent.path(), title.clone(), c)
+            }
+        }
         _ => Look::new(TERMINAL, entry.text(), c),
     }
 }
@@ -404,6 +434,9 @@ fn entry_row(p: &Palette, entry: &Entry, selected: bool, around: &Around, c: &Ch
                 })),
         )
         .when(start, |d| d.child(agent_chips(p, c)))
+        .when(look.check, |d| {
+            d.child(icon("icons/check.svg", TILE_ICON, c.accent))
+        })
         .children(look.caps.map(|k| theme::kbd(&k, KbdSize::Large, c)))
 }
 
@@ -494,8 +527,7 @@ fn commands(p: &Palette, around: &Around, c: &Chrome) -> Div {
         .iter()
         .flat_map(|(_, list)| list.iter().copied())
         .collect();
-    // `+ Add` is one list, without a header.
-    let drawn = lines(&sizes, p.selected, ROWS, p.mode == Mode::Commands);
+    let drawn = lines(&sizes, p.selected, ROWS, true);
     let mut list = div().flex().flex_col().p(px(8.));
     let mut group: Option<Div> = None;
     for line in drawn {

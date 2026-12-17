@@ -27,9 +27,9 @@ impl Mode {
 
     pub fn label(self) -> &'static str {
         match self {
-            Mode::Off => "Keep Awake: Off",
-            Mode::Auto => "Keep Awake: While Agents Work",
-            Mode::On => "Keep Awake: On",
+            Mode::Off => "Keep awake: off",
+            Mode::Auto => "Keep awake: while agents work",
+            Mode::On => "Keep awake: on",
         }
     }
 }

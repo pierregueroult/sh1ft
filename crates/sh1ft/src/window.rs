@@ -173,6 +173,8 @@ pub struct WorkspaceWindow {
     dragging: Option<DividerDrag>,
     /// The sidebar's edge while held.
     sidebar_drag: Option<SidebarDrag>,
+    /// The window's width at the last layout, which the sidebar's drawn width depends on.
+    viewport: f32,
     /// The prefix machine; None in the default keyboard mode.
     prefix: Option<Prefix>,
     /// The keys the chrome shows, in the keyboard mode in force.
@@ -248,6 +250,9 @@ struct SidebarDrag {
     pointer: Point<Pixels>,
     /// How far right of the edge the press landed, so a press alone moves nothing.
     grab: f32,
+    /// The width drawn when the press landed: letting go there keeps the saved width, which a
+    /// narrow window draws smaller.
+    from: f32,
 }
 
 impl SidebarDrag {
@@ -260,13 +265,18 @@ impl SidebarDrag {
     }
 }
 
-/// The sidebar's width on screen: its saved width, 0 when collapsed.
-fn shown_width(sidebar: &SidebarPrefs) -> f32 {
+/// The sidebar's width on screen in a window `viewport` wide: its saved width, narrowed to
+/// leave the terminals room, 0 when collapsed.
+fn shown_width(sidebar: &SidebarPrefs, viewport: f32) -> f32 {
     if sidebar.collapsed {
         0.
     } else {
-        sidebar.width()
+        sidebar::fit_width(sidebar.width(), viewport)
     }
+}
+
+fn viewport_width(window: &Window) -> f32 {
+    f32::from(window.viewport_size().width)
 }
 
 /// Where the terminals' area starts in the window: right of the sidebar (the main area's padding
@@ -346,7 +356,8 @@ impl WorkspaceWindow {
         crate::macos::ask_to_notify();
         let focus = cx.focus_handle();
         focus.focus(window);
-        let center = center_of(window, shown_width(&workspace.sidebar));
+        let viewport = viewport_width(window);
+        let center = center_of(window, shown_width(&workspace.sidebar, viewport));
         WorkspaceWindow {
             client,
             workspace,
@@ -368,6 +379,7 @@ impl WorkspaceWindow {
             sleep: crate::macos::SleepHold::default(),
             clock: None,
             center,
+            viewport,
             dragging: None,
             sidebar_drag: None,
             confirm: None,
@@ -1389,7 +1401,7 @@ impl WorkspaceWindow {
     pub fn sidebar_width(&self) -> f32 {
         match self.sidebar_drag {
             Some(drag) if !self.workspace.sidebar.collapsed => drag.width(),
-            _ => shown_width(&self.workspace.sidebar),
+            _ => shown_width(&self.workspace.sidebar, self.viewport),
         }
     }
 
@@ -1571,6 +1583,7 @@ impl WorkspaceWindow {
         self.workspace.set_view(address, ViewState::Attached);
         let client = self.client.clone();
         // The size the view will get, so the program is not squeezed to a default and back.
+        self.viewport = viewport_width(window);
         self.center = center_of(window, self.sidebar_width());
         let area = panes::terminal_rect(
             self.pane_area(address)
@@ -1849,19 +1862,21 @@ impl WorkspaceWindow {
             to: sidebar::Drag::Width(width),
             pointer: position,
             grab: f32::from(position.x) - width,
+            from: width,
         });
         cx.notify();
     }
 
-    /// The widest the sidebar may go: what leaves the selected tab's panes their narrowest.
+    /// The widest the sidebar may go: what leaves the selected tab's panes their narrowest, and
+    /// the terminals at least [`theme::CENTER_FLOOR`].
     fn sidebar_cap(&self, window: &Window, cx: &App) -> f32 {
         let columns = self
             .workspace
             .selected_tab()
             .map_or(1, |tab| if tab.zoomed { 1 } else { tab.layout.columns() });
-        f32::from(window.viewport_size().width)
-            - theme::MAIN_PAD
-            - min_pane(window, cx).0 * columns as f32
+        let panes = min_pane(window, cx).0 * columns as f32;
+        // Never wider than a narrow window draws it, so letting go does not jump back.
+        viewport_width(window) - theme::MAIN_PAD - panes.max(theme::CENTER_FLOOR)
     }
 
     /// Follows the pointer while the sidebar's edge is held: the panes are laid out at the live
@@ -1901,6 +1916,7 @@ impl WorkspaceWindow {
                 prefs.collapsed = true;
                 true
             }
+            sidebar::Drag::Width(width) if width == drag.from => false,
             sidebar::Drag::Width(width) => {
                 let before = prefs.width();
                 prefs.set_width(width);
@@ -2105,6 +2121,7 @@ impl Focusable for WorkspaceWindow {
 impl Render for WorkspaceWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let c = theme::current(cx);
+        self.viewport = viewport_width(window);
         let sidebar_width = self.sidebar_width();
         self.center = center_of(window, sidebar_width);
         // A held paste belongs to the terminal in front: another tab or a closed pane drops it.

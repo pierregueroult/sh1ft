@@ -296,8 +296,16 @@ fn bar(
             .flex()
             .gap(px(BAR_GAP))
             .text_size(px(theme::TEXT_XS))
-            .child(div().text_color(c.added()).child(format!("+{added}")))
-            .child(div().text_color(c.removed()).child(format!("-{removed}")))
+            .child(
+                div()
+                    .text_color(c.count(added, c.added()))
+                    .child(format!("+{added}")),
+            )
+            .child(
+                div()
+                    .text_color(c.count(removed, c.removed()))
+                    .child(format!("-{removed}")),
+            )
     });
     let arrows = (diff.is_some() && fit.arrows).then(|| {
         [("‹", false), ("›", true)].map(|(glyph, forward)| {

@@ -27,6 +27,8 @@ pub const TEXT_BODY: f32 = 13.;
 pub const SIDEBAR_WIDTH: f32 = 272.;
 pub const SIDEBAR_MIN: f32 = 220.;
 pub const SIDEBAR_MAX: f32 = 420.;
+/// What the terminals keep in a narrow window: a saved sidebar width gives way below it.
+pub const CENTER_FLOOR: f32 = 360.;
 /// Dragging the sidebar's edge below this width hides it.
 pub const SIDEBAR_HIDE_BELOW: f32 = 160.;
 /// Inset of the sidebar's content from its sides and its bottom.
@@ -190,6 +192,11 @@ impl Chrome {
     /// A removed line in a diff.
     pub fn removed(&self) -> Hsla {
         self.danger
+    }
+
+    /// A diff count in `color`, faint when it is zero: `-0` is no news.
+    pub fn count(&self, n: u32, color: Hsla) -> Hsla {
+        if n == 0 { self.faint } else { color }
     }
 
     /// A project's own color, the same for the same key on every launch.

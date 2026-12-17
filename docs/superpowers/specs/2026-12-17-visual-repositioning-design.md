@@ -269,8 +269,10 @@ name to an icon, in one function next to `agent_name`.
   `Chrome::tint` already hashes a folder key with FNV-1a, so the same project keeps its color on
   every launch.
 - `ui.projects` gives the list to pick from:
-  - built-in dark: `#8CC3CC #B8A2E0 #F0B46E #8FC79A #E8A98C #9DB4E8`;
-  - built-in light: `#286983 #7A62A3 #A8650F #3D7A4F #B5614A #3F63A8`.
+  - built-in dark: `#8CC3CC #B8A2E0 #F0B46E #8FC79A #DC9BD2 #9DB4E8`;
+  - built-in light: `#286983 #7A62A3 #A8650F #3D7A4F #94457F #3F63A8`.
+  - Changed after the lot (2026-12-17 polish): orchid replaced peach, which sat too close to
+    gold and to the Claude Code logo (`warm`) to tell two projects apart.
 - Without the block, the list is palette slots 2-6, as today. Red is never in the list.
 - The dot is 7 px. The same dot appears before the task title in the top bar's task pill.
 

@@ -146,6 +146,10 @@ pub enum Group {
     Actions,
     /// The "Start a task" row.
     StartNew,
+    /// `+ Add`: a new pane (diff, nvim, shell).
+    NewPane,
+    /// `+ Add`: a pane moved in from another task.
+    OtherTasks,
 }
 
 impl Entry {
@@ -165,10 +169,10 @@ impl Entry {
                 .map(String::as_str)
                 .collect::<Vec<_>>()
                 .join(" "),
-            Entry::OpenConfig => "Open Config File".into(),
-            Entry::AddGitLabToken => "Add GitLab Token".into(),
+            Entry::OpenConfig => "Open config file".into(),
+            Entry::AddGitLabToken => "Add GitLab token".into(),
             Entry::Appearance { mode, .. } => mode.label().into(),
-            Entry::Problems(n) => format!("Show Config Problems ({n})"),
+            Entry::Problems(n) => format!("Show config problems ({n})"),
             Entry::AddDiff { .. } => "Diff".into(),
             Entry::AddNvim => "nvim".into(),
             Entry::AddShell => "Shell".into(),
@@ -244,36 +248,36 @@ fn folder_name(path: &Path) -> String {
 
 /// The actions the palette offers, by binding name, with their label.
 pub(crate) const ACTIONS: [(&str, &str); 30] = [
-    ("new_tab", "New Tab"),
+    ("new_tab", "New task"),
     ("show_diff", "Show diff"),
-    ("split_right", "Split Right"),
-    ("split_down", "Split Down"),
-    ("close_pane", "Close Pane"),
-    ("close_tab", "Close Tab"),
-    ("zoom", "Fill Pane"),
-    ("add_pane", "Add Pane"),
-    ("minimize_pane", "Minimize Pane"),
-    ("focus_left", "Focus Pane Left"),
-    ("focus_right", "Focus Pane Right"),
-    ("focus_up", "Focus Pane Up"),
-    ("focus_down", "Focus Pane Down"),
-    ("resize_left", "Resize Pane Left"),
-    ("resize_right", "Resize Pane Right"),
-    ("resize_up", "Resize Pane Up"),
-    ("resize_down", "Resize Pane Down"),
-    ("next_tab", "Next Tab"),
-    ("prev_tab", "Previous Tab"),
+    ("split_right", "Split right"),
+    ("split_down", "Split down"),
+    ("close_pane", "Close pane"),
+    ("close_tab", "Close task"),
+    ("zoom", "Fill pane"),
+    ("add_pane", "Add pane"),
+    ("minimize_pane", "Minimize pane"),
+    ("focus_left", "Focus pane left"),
+    ("focus_right", "Focus pane right"),
+    ("focus_up", "Focus pane up"),
+    ("focus_down", "Focus pane down"),
+    ("resize_left", "Resize pane left"),
+    ("resize_right", "Resize pane right"),
+    ("resize_up", "Resize pane up"),
+    ("resize_down", "Resize pane down"),
+    ("next_tab", "Next task"),
+    ("prev_tab", "Previous task"),
     ("search", "Find"),
-    ("copy_mode", "Copy Mode"),
+    ("copy_mode", "Copy mode"),
     ("copy", "Copy"),
     ("paste", "Paste"),
-    ("reload_config", "Reload Config"),
-    ("open_keymap", "Open Keymap File"),
+    ("reload_config", "Reload config"),
+    ("open_keymap", "Open keymap file"),
     ("settings", "Settings"),
     ("quit", "Quit sh1ft"),
-    ("next_waiting", "Go to Next Agent Waiting"),
-    ("keep_awake", "Keep Awake: Cycle Mode"),
-    ("toggle_sidebar", "Toggle Sidebar"),
+    ("next_waiting", "Go to next waiting agent"),
+    ("keep_awake", "Keep awake: cycle mode"),
+    ("toggle_sidebar", "Toggle sidebar"),
 ];
 
 /// Everything the palette lists from the workspace and the config: the open tasks in sidebar
@@ -298,7 +302,7 @@ pub fn entries(workspace: &Workspace, problems: usize, theme: &ThemeChoice) -> V
             let run = Command::Action(Box::new(RestorePane(i)));
             Entry::Action {
                 name: "restore_pane",
-                label: format!("Restore Pane: {}", bar_text(workspace, &leaf, now).title),
+                label: format!("Restore pane: {}", bar_text(workspace, &leaf, now).title),
                 run,
             }
         })
@@ -540,7 +544,8 @@ impl Palette {
                 Group::Panes => &mut p.panes,
                 Group::Branches => &mut p.branches,
                 Group::MergeRequests => &mut p.merge_requests,
-                Group::Commands => &mut p.commands,
+                // `+ Add` keeps all its entries in one list, split again in `groups`.
+                Group::Commands | Group::NewPane | Group::OtherTasks => &mut p.commands,
                 Group::Actions => &mut p.actions,
                 Group::StartNew => continue,
             };
@@ -611,7 +616,10 @@ impl Palette {
     pub fn groups(&self) -> Vec<(Group, Vec<&Entry>)> {
         if self.mode == Mode::Add {
             let found = fuzzy_in(&self.commands, &self.query, usize::MAX);
-            return non_empty(vec![(Group::Commands, found)]);
+            let (moved, new): (Vec<&Entry>, Vec<&Entry>) = found
+                .into_iter()
+                .partition(|e| matches!(e, Entry::MovePane { .. }));
+            return non_empty(vec![(Group::NewPane, new), (Group::OtherTasks, moved)]);
         }
         let query = self.query.to_lowercase();
         let terms: Vec<&str> = query.split_whitespace().collect();
@@ -998,9 +1006,9 @@ mod tests {
         assert_eq!(
             shown,
             [
-                ("Appearance: System".to_owned(), false),
-                ("Appearance: Light".to_owned(), false),
-                ("Appearance: Dark".to_owned(), true),
+                ("Appearance: system".to_owned(), false),
+                ("Appearance: light".to_owned(), false),
+                ("Appearance: dark".to_owned(), true),
             ]
         );
         let single = ThemeChoice::Single("catppuccin-mocha".into());
@@ -1118,6 +1126,19 @@ mod tests {
         let p = Palette::add(list);
         assert_eq!(p.mode, Mode::Add);
         assert!(matches!(p.chosen(), Some(Entry::AddDiff { .. })));
+        assert_eq!(group_names(&p), [Group::NewPane, Group::OtherTasks]);
+    }
+
+    #[test]
+    fn a_query_keeps_new_panes_above_moved_ones() {
+        let mut ws = three_tasks();
+        ws.select(ws.tabs[1].id);
+        let mut p = Palette::add(add_entries(&ws, 0));
+        p.type_text("shell");
+        let groups = p.groups();
+        assert_eq!(groups[0].0, Group::NewPane);
+        assert!(matches!(groups[0].1[..], [Entry::AddShell]));
+        assert!(groups.iter().skip(1).all(|(g, _)| *g == Group::OtherTasks));
     }
 
     #[test]
@@ -1230,11 +1251,11 @@ mod tests {
             _ => None,
         });
         let (label, run) = restore.expect("a restore entry");
-        assert!(label.starts_with("Restore Pane: "), "{label}");
+        assert!(label.starts_with("Restore pane: "), "{label}");
         assert_eq!(keymap.caps(&run), strings(&["⌥", "⌘", "1"]));
         assert!(matches!(run, Command::Action(a) if a.partial_eq(&crate::window::RestorePane(0))));
         let labels: Vec<String> = list.iter().map(Entry::text).collect();
-        for wanted in ["Fill Pane", "Add Pane", "Minimize Pane"] {
+        for wanted in ["Fill pane", "Add pane", "Minimize pane"] {
             assert!(labels.iter().any(|l| l == wanted), "{wanted}");
         }
     }

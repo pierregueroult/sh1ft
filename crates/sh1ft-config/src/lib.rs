@@ -15,7 +15,7 @@ use std::time::SystemTime;
 pub use keys::{ACTIONS, BindAction, KEY_NAMES, NUMBERED, Trigger};
 pub use theme::{BUILT_IN, default_theme, parse_color, parse_color_alpha};
 
-/// What "Open Config File" creates.
+/// What "Open config file" creates.
 pub const STARTER_SETTINGS: &str = r#"{
   "$schema": "./schemas/settings.json"
   // Every key is optional: your editor lists them from the schema.
@@ -23,7 +23,7 @@ pub const STARTER_SETTINGS: &str = r#"{
 }
 "#;
 
-/// What "Open Keymap File" creates.
+/// What "Open keymap file" creates.
 pub const STARTER_KEYMAP: &str = r#"{
   "$schema": "./schemas/keymap.json",
   // Keys are modifiers and a key joined by "-": cmd-shift-p, ctrl-a, alt-enter.
