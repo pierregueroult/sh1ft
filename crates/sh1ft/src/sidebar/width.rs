@@ -1,6 +1,8 @@
 //! The sidebar's width rules: its bounds, and what a drag on its edge turns into.
 
-use crate::theme::{SIDEBAR_HIDE_BELOW, SIDEBAR_MAX, SIDEBAR_MIN, SIDEBAR_WIDTH};
+use crate::theme::{
+    CENTER_FLOOR, MAIN_PAD, SIDEBAR_HIDE_BELOW, SIDEBAR_MAX, SIDEBAR_MIN, SIDEBAR_WIDTH,
+};
 
 /// `width` held between the bounds and under `cap` (what the window leaves for the sidebar);
 /// the minimum wins when `cap` is below it. Not a number gives the default width.
@@ -9,6 +11,15 @@ pub fn clamp_width(width: f32, cap: f32) -> f32 {
         return SIDEBAR_WIDTH;
     }
     width.min(SIDEBAR_MAX).min(cap).max(SIDEBAR_MIN)
+}
+
+/// The width drawn for a saved `width` in a window `viewport` wide: it gives way so the
+/// terminals keep [`CENTER_FLOOR`], never under the minimum. The saved width is not changed, so
+/// widening the window brings it back.
+pub fn fit_width(width: f32, viewport: f32) -> f32 {
+    width
+        .min(viewport - MAIN_PAD - CENTER_FLOOR)
+        .max(SIDEBAR_MIN)
 }
 
 /// What a drag on the sidebar's edge asks for.
@@ -30,6 +41,15 @@ pub fn drag_to(pointer_x: f32, cap: f32) -> Drag {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_narrow_window_takes_room_from_the_sidebar_first() {
+        // AeroSpace's half of a laptop screen: 623 wide.
+        assert_eq!(fit_width(420., 623.), 623. - MAIN_PAD - CENTER_FLOOR);
+        assert_eq!(fit_width(420., 1440.), 420.);
+        assert_eq!(fit_width(272., 400.), SIDEBAR_MIN);
+        assert_eq!(fit_width(300., f32::INFINITY), 300.);
+    }
 
     #[test]
     fn clamp_keeps_the_width_between_the_bounds() {

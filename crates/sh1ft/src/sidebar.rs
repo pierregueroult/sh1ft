@@ -15,7 +15,7 @@ use crate::workspace::{SidebarPrefs, Workspace};
 mod tasks;
 mod width;
 
-pub(crate) use width::{Drag, clamp_width, drag_to};
+pub(crate) use width::{Drag, clamp_width, drag_to, fit_width};
 
 pub(crate) use tasks::drawn;
 
@@ -83,7 +83,10 @@ pub(crate) fn sidebar(input: SidebarInput, cx: &mut Context<WorkspaceWindow>) ->
         keymap,
         width,
     } = input;
-    let (top, bottom) = tasks::tasks(workspace, open, keymap, &c, cx);
+    // Under the default width the caps would squeeze the project name to a stub: the number
+    // keys still work, and the palette shows them.
+    let caps = width >= theme::SIDEBAR_WIDTH;
+    let (top, bottom) = tasks::tasks(workspace, open, keymap, caps, &c, cx);
     let docked = !bottom.is_empty();
     // What needs you and the shells scroll at the top; what works and has settled is docked at
     // the bottom, under a hairline above "New task", and scrolls on its own when it grows.

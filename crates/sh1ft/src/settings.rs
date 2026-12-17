@@ -143,7 +143,7 @@ impl SettingsWindow {
             )
             .child(div().px_4().pb_2().text_sm().text_color(c.muted).child(
                 "Merge requests use a personal access token with the api scope, kept in the \
-                 Keychain per host. Add one from the command palette: Add GitLab Token.",
+                 Keychain per host. Add one from the command palette: Add GitLab token.",
             ))
             .children(rows)
             .children(empty.map(|text| {

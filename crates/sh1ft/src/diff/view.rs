@@ -13,11 +13,18 @@ use sh1ft_hc::Status;
 
 use super::review::{self, Comment, format_comments};
 use super::{DiffState, NextFile, NextHunk, NextLine, PrevFile, PrevHunk, PrevLine, Refresh};
-use crate::theme::{self, Chrome};
+use crate::theme::{self, Chrome, KbdSize};
 
-/// The keys the footer lists.
-const HINTS: &str =
-    "j/k file · n/p hunk · ↑/↓ line · c comment · r send to agent · m open MR · g refresh";
+/// The keys the footer lists, most used first: a narrow pane drops whole hints from the end.
+const HINTS: [(&[&str], &str); 7] = [
+    (&["c"], "comment"),
+    (&["r"], "send to agent"),
+    (&["n", "p"], "hunk"),
+    (&["j", "k"], "file"),
+    (&["↑", "↓"], "line"),
+    (&["m"], "open MR"),
+    (&["g"], "refresh"),
+];
 
 /// The notice while the merge request is being opened.
 pub const OPENING_MR: &str = "Opening the merge request…";
@@ -486,13 +493,13 @@ impl DiffView {
                 .child(
                     div()
                         .flex_none()
-                        .text_color(c.added())
+                        .text_color(c.count(file.added, c.added()))
                         .child(format!("+{}", file.added)),
                 )
                 .child(
                     div()
                         .flex_none()
-                        .text_color(c.removed())
+                        .text_color(c.count(file.removed, c.removed()))
                         .child(format!("-{}", file.removed)),
                 )
         });
@@ -692,21 +699,44 @@ impl Render for DiffView {
                 })
                 .track_scroll(self.scroll.clone()),
             )
-            .child(
-                div()
-                    .flex_none()
-                    .px(px(12.))
-                    .py(px(6.))
-                    .border_t_1()
-                    .border_color(c.hairline)
-                    .text_size(px(theme::TEXT_XS))
-                    .text_color(c.muted)
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .text_ellipsis()
-                    .child(HINTS),
-            )
+            .child(footer(&c))
     }
+}
+
+/// The footer's padding above and below its line of hints.
+const FOOTER_PAD_Y: f32 = 6.;
+
+/// The keys of the pane, as caps like everywhere else a shortcut shows.
+fn footer(c: &Chrome) -> impl IntoElement {
+    // One line high: hints that do not fit wrap under it, out of sight, whole.
+    div()
+        .flex_none()
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap_x(px(12.))
+        .gap_y(px(FOOTER_PAD_Y))
+        .h(px(KbdSize::Small.px() + 2. * FOOTER_PAD_Y))
+        .px(px(12.))
+        .py(px(FOOTER_PAD_Y))
+        .overflow_hidden()
+        .border_t_1()
+        .border_color(c.hairline)
+        .text_size(px(theme::TEXT_XS))
+        .text_color(c.muted)
+        .children(HINTS.iter().map(|&(keys, label)| {
+            let parts: Vec<String> = keys.iter().map(|k| (*k).to_owned()).collect();
+            div()
+                .flex_none()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(4.))
+                .whitespace_nowrap()
+                .child(theme::kbd(&parts, KbdSize::Small, c))
+                .child(label)
+        }))
 }
 
 #[cfg(test)]

@@ -19,7 +19,7 @@ Built-in themes: `sh1ft-dark`, `sh1ft-light`, `catppuccin-latte`, `catppuccin-fr
 The `config` file sh1ft read before, in Ghostty's syntax, is no longer read: while it exists it is
 a problem that says so. Ghostty's own files are not read at all.
 
-"Open Config File" and "Open Keymap File" in the palette create the file when missing (pointing
+"Open config file" and "Open keymap file" in the palette create the file when missing (pointing
 to its schema), write the schemas, then open the file in the default editor. At startup the
 schemas are written again when the folder exists, each one only when its text changed.
 
@@ -140,7 +140,7 @@ shelf, 1 to 9) and `["send_text", "..."]` (JSON escapes).
   running. The last pane in view stays. Closing the last pane in view brings the first shelved
   pane back in its place (`Tab::forget`).
 - `restore_pane` brings a shelf chip's pane back where it was, focused. While a pane fills the
-  task (`zoom`, `Fill Pane` in the palette), the other panes show as chips after the shelf's:
+  task (`zoom`, `Fill pane` in the palette), the other panes show as chips after the shelf's:
   restoring one ends the fill and focuses it. The palette lists each chip as `Restore Pane:
   <title>`.
 - Restoring is exact only when the pane's neighbour was a single pane. When it was a split, the
@@ -196,13 +196,13 @@ six colors.
 terminal background is `card`, the foreground `text`, the cursor `accent`, and each of palette
 slots 1-7 and 9-15 reads at 4.5:1 or more on `card`.
 
-The palette's `Appearance: System`, `Appearance: Light` and `Appearance: Dark` pick a side of the
+The palette's `Appearance: system`, `Appearance: light` and `Appearance: dark` pick a side of the
 light/dark pair, so they are listed only while `theme` is a pair whose `mode` is `system` (the
 default); the mode in force is in the accent. The choice is kept in `ui.json` (`appearance`:
 `system`, `light` or `dark`; absent in an older file, read as `system`), never in
 `settings.json`: sh1ft does not rewrite a file edited by hand, whose comments and layout would be
 lost. `theme.mode` stays the default; once picked from the palette, the saved side wins over
-macOS, and `Appearance: System` follows macOS again. One function resolves the side
+macOS, and `Appearance: system` follows macOS again. One function resolves the side
 (`appearance::resolved_dark`): with a pair, the palette's mode over macOS; with a single theme
 (a name, or a pair whose `mode` is `light` or `dark`), macOS as before, the saved choice
 ignored but kept. The saved side is read before the first frame.
@@ -215,7 +215,7 @@ ignored but kept. The saved side is read before the first frame.
 | `cmd-d` / `cmd-shift-d` | split right / split down |
 | `cmd-alt-<arrow>` | focus |
 | `cmd-ctrl-<arrow>` | resize |
-| `cmd-shift-enter` | fill: the focused pane takes the task, again to undo (`Fill Pane`) |
+| `cmd-shift-enter` | fill: the focused pane takes the task, again to undo (`Fill pane`) |
 | `cmd-shift-]`, `cmd-shift-[`, `ctrl-tab`, `ctrl-shift-tab` | next / previous tab |
 | `cmd-1` .. `cmd-9` | go to the task holding that number |
 | `cmd-f` / `cmd-shift-c` / `cmd-shift-p` | search / copy mode / palette |
@@ -225,7 +225,7 @@ ignored but kept. The saved side is read before the first frame.
 | `cmd-alt-s` | `+ Add`: a pane for this task |
 | `cmd-shift-m` | minimize the focused pane to the shelf |
 | `cmd-alt-1` .. `cmd-alt-9` | bring back the shelf's 1st .. 9th chip |
-| `cmd-b` | hide or show the sidebar (`Toggle Sidebar` in the palette) |
+| `cmd-b` | hide or show the sidebar (`Toggle sidebar` in the palette) |
 
 `keep_awake` has no default key: the top bar's cup and the palette cycle it. `show_diff` has
 none either: the palette ("Show diff"), `sh1ft diff` in a pane and the "diff" control on a

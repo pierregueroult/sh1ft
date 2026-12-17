@@ -119,7 +119,7 @@ The palette's "Merge requests" group (`crates/sh1ft/src/palette/sources.rs`, `wi
   `read_api` cannot create a merge request):
   https://docs.gitlab.com/security/tokens/access_token_scopes/.
 - Settings, GitLab lists the hosts (`TokenStore::hosts`, an attributes-only Keychain query, so no
-  access prompt) with Remove. Adding goes through the command palette, "Add GitLab Token": the
+  access prompt) with Remove. Adding goes through the command palette, "Add GitLab token": the
   host, then the token, typed or pasted, shown as dots, cleared once handed to the store.
 - `glab` reuse reads its config file only (`~/Library/Application Support/glab-cli/config.yml`,
   then `~/.config/glab-cli/config.yml`), never runs `glab`. When `glab` keeps its token in the

@@ -77,11 +77,13 @@ pub(crate) fn drawn(ws: &Workspace, open: &SidebarPrefs) -> Vec<u64> {
         .collect()
 }
 
-/// The top list and the bottom list, each one element per section: its header and rows.
+/// The top list and the bottom list, each one element per section: its header and rows; the
+/// rows show their key caps when `caps`.
 pub(super) fn tasks(
     ws: &Workspace,
     open: &SidebarPrefs,
     keymap: &KeymapView,
+    caps: bool,
     c: &Chrome,
     cx: &mut Context<WorkspaceWindow>,
 ) -> (Vec<AnyElement>, Vec<AnyElement>) {
@@ -108,7 +110,10 @@ pub(super) fn tasks(
             let Some(tab) = ws.tabs.iter().find(|t| t.id == id) else {
                 continue;
             };
-            let row = sections::task_row(ws, tab, now, home.as_deref(), keymap);
+            let mut row = sections::task_row(ws, tab, now, home.as_deref(), keymap);
+            if !caps {
+                row.key = None;
+            }
             // The finished agent whose diff the row opens.
             let done = sections::agent_pane(ws, tab)
                 .filter(|p| p.status.as_ref().is_some_and(|s| s.state == "done"))

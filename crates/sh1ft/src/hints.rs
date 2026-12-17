@@ -70,7 +70,7 @@ fn tab_rows(binds: &[(&str, &Command)]) -> Vec<Hint> {
                 } else {
                     format!("{first}…{last}")
                 },
-                label: "Go to Tab".into(),
+                label: "Go to task".into(),
             })
         })
         .collect()
@@ -164,21 +164,24 @@ mod tests {
     #[test]
     fn the_default_keys_read_in_the_palette_order() {
         let list = defaults();
-        assert_eq!(list[0], hint("c", "New Tab"));
-        assert!(list.contains(&hint("-", "Split Right")));
-        assert!(list.contains(&hint("a", "Go to Next Agent Waiting")));
-        assert!(list.contains(&hint("H", "Resize Pane Left")));
-        assert!(list.contains(&hint("r", "Reload Config")));
-        assert!(list.contains(&hint("+", "Add Pane")));
-        assert!(list.contains(&hint("m", "Minimize Pane")));
-        assert!(list.contains(&hint("z", "Fill Pane")));
+        assert_eq!(list[0], hint("c", "New task"));
+        assert!(list.contains(&hint("-", "Split right")));
+        assert!(list.contains(&hint("a", "Go to next waiting agent")));
+        assert!(list.contains(&hint("H", "Resize pane left")));
+        assert!(list.contains(&hint("r", "Reload config")));
+        assert!(list.contains(&hint("+", "Add pane")));
+        assert!(list.contains(&hint("m", "Minimize pane")));
+        assert!(list.contains(&hint("z", "Fill pane")));
     }
 
     #[test]
     fn the_tab_keys_fold_into_one_line_per_row() {
         let list = defaults();
-        let tabs: Vec<&Hint> = list.iter().filter(|h| h.label == "Go to Tab").collect();
-        assert_eq!(tabs, [&hint("1…9", "Go to Tab"), &hint("&…ç", "Go to Tab")]);
+        let tabs: Vec<&Hint> = list.iter().filter(|h| h.label == "Go to task").collect();
+        assert_eq!(
+            tabs,
+            [&hint("1…9", "Go to task"), &hint("&…ç", "Go to task")]
+        );
     }
 
     #[test]

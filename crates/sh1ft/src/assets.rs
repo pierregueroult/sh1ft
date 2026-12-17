@@ -16,7 +16,7 @@ macro_rules! icons {
     };
 }
 
-const ICONS: [(&str, &str); 20] = icons![
+const ICONS: [(&str, &str); 25] = icons![
     "caret-down",
     "caret-right",
     "coffee",
@@ -35,6 +35,11 @@ const ICONS: [(&str, &str); 20] = icons![
     "archive",
     "brackets-curly",
     "sidebar-simple",
+    "check",
+    "sun",
+    "moon",
+    "circle-half",
+    "code",
     "agents/claude",
     "agents/mistralai",
 ];

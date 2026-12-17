@@ -32,9 +32,9 @@ impl AppearanceMode {
 
     pub fn label(self) -> &'static str {
         match self {
-            AppearanceMode::System => "Appearance: System",
-            AppearanceMode::Light => "Appearance: Light",
-            AppearanceMode::Dark => "Appearance: Dark",
+            AppearanceMode::System => "Appearance: system",
+            AppearanceMode::Light => "Appearance: light",
+            AppearanceMode::Dark => "Appearance: dark",
         }
     }
 }
