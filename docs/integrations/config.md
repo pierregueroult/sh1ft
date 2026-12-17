@@ -42,7 +42,7 @@ applies nothing; the other files still apply.
 {
   "$schema": "./schemas/settings.json",
   "font": { "family": "JetBrains Mono", "size": 14, "line_height": 2 },
-  "theme": { "mode": "system", "light": "catppuccin-latte", "dark": "catppuccin-macchiato" },
+  "theme": { "mode": "system", "light": "sh1ft-light", "dark": "sh1ft-dark" },
   "colors": { "background": "#1e1e2e", "palette": { "1": "#ff5555" } },
   "window": { "padding": [10, 8] },
   "cursor": { "style": "bar", "blink": true, "opacity": 0.8 },

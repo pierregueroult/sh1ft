@@ -45,6 +45,19 @@ through `sections::agent_name`):
 | Any other agent | Phosphor `robot` | `muted` |
 | A shell (no status) | Phosphor `terminal-window` | `muted` |
 
+A task's row also carries its project's color (the `projects` list of the theme's `ui` block,
+keyed on the repository), shared by the sidebar and the top bar
+([config](config.md#themes)).
+
+### Starting a task from the palette
+
+The launcher's last row, "Start a task: <query>", opens a new task running `claude`, `codex` or
+`vibe` (those found on the login shell's `PATH`) with the query as its prompt, or a plain shell
+when none is installed. `tab` on that row switches agent, `cmd-enter` runs it from anywhere in
+the list. The agent then reports its status through OSC 7501 like any other, and the row takes
+its icon from the table above. How it is launched and which queries are refused is in
+[config](config.md#actions).
+
 ## Agents can call sh1ft
 
 Every pane sh1ft opens carries `SH1FT_SOCKET`, `SH1FT_TOKEN` and the `sh1ft` command on `PATH`
