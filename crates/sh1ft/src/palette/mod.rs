@@ -1,0 +1,1525 @@
+//! The palette as a launcher: it searches the open tasks, their panes, the local branches of
+//! their repositories, the merge requests found for them and the commands, grouped, and always
+//! offers to start a task from the query. `Tab` on a task scopes the list to that task's actions.
+//! In its `Add` mode, what `+ Add` puts in the task. How it draws lives in [`view`].
+
+mod view;
+
+use std::ffi::OsStr;
+use std::io;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+
+use sh1ft_config::{BindAction, Problem, ThemeChoice};
+
+pub(crate) use view::overlay;
+
+use crate::appearance::AppearanceMode;
+use crate::diff::diff_target;
+use crate::fuzzy;
+use crate::keymap::{Command, KeymapView, command};
+use crate::panebar::bar_text;
+use crate::sections::{agent_pane, focused_terminal, recorded_mr, task_sections, task_title};
+use crate::tab::Tab;
+use crate::window::RestorePane;
+use crate::workspace::{Pane, Workspace, now_ms};
+
+/// One line of the palette.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Entry {
+    Action {
+        name: &'static str,
+        label: String,
+        binding: Option<String>,
+        run: Command,
+    },
+    /// An open task.
+    Tab {
+        id: u64,
+        title: String,
+        /// Its project's folder name.
+        folder: Option<String>,
+        /// The branch its checkout is on.
+        branch: Option<String>,
+    },
+    OpenConfig,
+    /// The config's problems, when there are some.
+    Problems(usize),
+    /// Asks for a GitLab host and its token, kept in the Keychain.
+    AddGitLabToken,
+    /// Picks a side of the theme pair; `active` is the mode in force.
+    Appearance {
+        mode: AppearanceMode,
+        active: bool,
+    },
+    /// `+ Add`: the diff of the task's agent (else its terminal), beside it.
+    AddDiff {
+        terminal: String,
+    },
+    /// `+ Add`: nvim in the focused pane's folder, right of it.
+    AddNvim,
+    /// `+ Add`: a shell right of the focused pane.
+    AddShell,
+    /// `+ Add`: another task's pane, moved into task `to`.
+    MovePane {
+        leaf: String,
+        to: u64,
+        /// The pane's bar title.
+        title: String,
+        /// Its task's title.
+        task: String,
+    },
+    /// A pane of an open task, by its bar title.
+    Pane {
+        leaf: String,
+        title: String,
+        /// Its task's title.
+        task: String,
+    },
+    /// A local branch of the git root `root` of an open task; `task` is the open task already
+    /// on it, if any.
+    Branch {
+        root: PathBuf,
+        name: String,
+        project: String,
+        task: Option<u64>,
+    },
+    /// The merge request the forge found for an open task's branch.
+    MergeRequest {
+        url: String,
+        title: String,
+        project: String,
+    },
+    /// One of a task's actions, listed once the palette is scoped to it.
+    TaskAction {
+        task: u64,
+        action: TaskAction,
+    },
+    /// The last row: a new task in `cwd` from the query.
+    StartTask {
+        query: String,
+        cwd: PathBuf,
+        project: String,
+    },
+}
+
+/// What a scoped palette offers for its task, in this order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TaskAction {
+    ReviewDiff,
+    /// Only when a merge request is recorded for the task's terminal.
+    OpenMr,
+    ReplyToAgent,
+    Shelve,
+    Close,
+}
+
+impl TaskAction {
+    pub fn label(self) -> &'static str {
+        match self {
+            TaskAction::ReviewDiff => "Review the diff",
+            TaskAction::OpenMr => "Open the merge request",
+            TaskAction::ReplyToAgent => "Reply to the agent",
+            TaskAction::Shelve => "Shelve the task",
+            TaskAction::Close => "Close the task",
+        }
+    }
+}
+
+/// The groups of the launcher, in the order they are drawn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Group {
+    Tasks,
+    Panes,
+    Branches,
+    MergeRequests,
+    Commands,
+    /// A scoped task's actions.
+    Actions,
+    /// The "Start a task" row.
+    StartNew,
+}
+
+impl Entry {
+    /// What the query is matched against.
+    pub fn text(&self) -> String {
+        match self {
+            Entry::Action { label, .. } => label.clone(),
+            Entry::Tab {
+                title,
+                folder,
+                branch,
+                ..
+            } => [Some(title), folder.as_ref(), branch.as_ref()]
+                .into_iter()
+                .flatten()
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .join(" "),
+            Entry::OpenConfig => "Open Config File".into(),
+            Entry::AddGitLabToken => "Add GitLab Token".into(),
+            Entry::Appearance { mode, .. } => mode.label().into(),
+            Entry::Problems(n) => format!("Show Config Problems ({n})"),
+            Entry::AddDiff { .. } => "Diff".into(),
+            Entry::AddNvim => "nvim".into(),
+            Entry::AddShell => "Shell".into(),
+            Entry::MovePane { title, task, .. } => format!("{title}  {task}"),
+            Entry::Pane { title, task, .. } => format!("{title} {task}"),
+            Entry::Branch { name, project, .. } => format!("{name} {project}"),
+            Entry::MergeRequest { title, project, .. } => format!("{title} {project}"),
+            Entry::TaskAction { action, .. } => action.label().into(),
+            Entry::StartTask { query, .. } => query.clone(),
+        }
+    }
+
+    /// The group the entry is listed in; everything not named is a command.
+    pub fn group(&self) -> Group {
+        match self {
+            Entry::Tab { .. } => Group::Tasks,
+            Entry::Pane { .. } => Group::Panes,
+            Entry::Branch { .. } => Group::Branches,
+            Entry::MergeRequest { .. } => Group::MergeRequests,
+            Entry::TaskAction { .. } => Group::Actions,
+            Entry::StartTask { .. } => Group::StartNew,
+            _ => Group::Commands,
+        }
+    }
+}
+
+/// An agent the launcher can start a task with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Agent {
+    pub command: &'static str,
+    pub name: &'static str,
+}
+
+/// The agents the launcher knows, in the order their chips show. Fixed in this lot.
+pub const AGENTS: [Agent; 3] = [
+    Agent {
+        command: "claude",
+        name: "Claude Code",
+    },
+    Agent {
+        command: "codex",
+        name: "Codex",
+    },
+    Agent {
+        command: "vibe",
+        name: "Vibe",
+    },
+];
+
+/// The [`AGENTS`] with an executable on `path` (a `PATH` value), in their order. Absolute
+/// entries only: a relative one would resolve against the app's working folder.
+pub fn agents_on(path: &OsStr) -> Vec<Agent> {
+    let dirs: Vec<PathBuf> = std::env::split_paths(path)
+        .filter(|dir| dir.is_absolute())
+        .collect();
+    AGENTS
+        .into_iter()
+        .filter(|agent| {
+            dirs.iter().any(|dir| {
+                dir.join(agent.command)
+                    .metadata()
+                    .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+            })
+        })
+        .collect()
+}
+
+/// The agents on the login shell's `PATH`, looked up once per session: kept once that `PATH` is
+/// known ([`crate::settings::AgentPath`]); until then, read from the app's own on each opening.
+struct SessionAgents(Vec<Agent>);
+
+impl gpui::Global for SessionAgents {}
+
+pub(crate) fn session_agents(cx: &mut gpui::App) -> Vec<Agent> {
+    if let Some(SessionAgents(agents)) = cx.try_global::<SessionAgents>() {
+        return agents.clone();
+    }
+    match cx.try_global::<crate::settings::AgentPath>() {
+        Some(path) => {
+            let agents = agents_on(&path.0);
+            cx.set_global(SessionAgents(agents.clone()));
+            agents
+        }
+        None => agents_on(&std::env::var_os("PATH").unwrap_or_default()),
+    }
+}
+
+/// Where the start row creates its task, and the project name it shows: the focused task's
+/// focused terminal (else its agent pane) folder, named after its git root, else after itself;
+/// `home` without one.
+pub fn start_place(ws: &Workspace, home: &Path) -> (PathBuf, String) {
+    let pane = ws
+        .selected_tab()
+        .and_then(|tab| focused_terminal(ws, tab).or_else(|| agent_pane(ws, tab)));
+    let Some(cwd) = pane.and_then(|p| p.cwd.clone()) else {
+        return (home.to_path_buf(), folder_name(home));
+    };
+    let root = pane
+        .and_then(|p| p.project.as_ref())
+        .map_or(cwd.as_path(), |p| p.checkout.as_path());
+    let project = folder_name(root);
+    (cwd, project)
+}
+
+fn folder_name(path: &Path) -> String {
+    path.file_name().map_or_else(
+        || path.display().to_string(),
+        |name| name.to_string_lossy().into_owned(),
+    )
+}
+
+/// The actions the palette offers, by binding name, with their label.
+pub(crate) const ACTIONS: [(&str, &str); 29] = [
+    ("new_tab", "New Tab"),
+    ("show_diff", "Show diff"),
+    ("split_right", "Split Right"),
+    ("split_down", "Split Down"),
+    ("close_pane", "Close Pane"),
+    ("close_tab", "Close Tab"),
+    ("zoom", "Fill Pane"),
+    ("add_pane", "Add Pane"),
+    ("minimize_pane", "Minimize Pane"),
+    ("focus_left", "Focus Pane Left"),
+    ("focus_right", "Focus Pane Right"),
+    ("focus_up", "Focus Pane Up"),
+    ("focus_down", "Focus Pane Down"),
+    ("resize_left", "Resize Pane Left"),
+    ("resize_right", "Resize Pane Right"),
+    ("resize_up", "Resize Pane Up"),
+    ("resize_down", "Resize Pane Down"),
+    ("next_tab", "Next Tab"),
+    ("prev_tab", "Previous Tab"),
+    ("search", "Find"),
+    ("copy_mode", "Copy Mode"),
+    ("copy", "Copy"),
+    ("paste", "Paste"),
+    ("reload_config", "Reload Config"),
+    ("open_keymap", "Open Keymap File"),
+    ("settings", "Settings"),
+    ("quit", "Quit sh1ft"),
+    ("next_waiting", "Go to Next Agent Waiting"),
+    ("keep_awake", "Keep Awake: Cycle Mode"),
+];
+
+/// Everything the palette lists from the workspace and the config: the open tasks in sidebar
+/// order with their actions, then the commands: actions, the appearance modes (only for a
+/// light/dark pair, the only theme they pick a side of), the shelf's chips to restore, then the
+/// config.
+pub fn entries(
+    workspace: &Workspace,
+    keymap: &KeymapView,
+    problems: usize,
+    theme: &ThemeChoice,
+) -> Vec<Entry> {
+    let actions = ACTIONS.iter().filter_map(|&(name, label)| {
+        let run = command(&BindAction::Action(name.into(), None))?;
+        Some(Entry::Action {
+            name,
+            label: label.into(),
+            binding: keymap.binding(&run),
+            run,
+        })
+    });
+    let now = now_ms();
+    let restores = workspace
+        .shelf_chips()
+        .into_iter()
+        .enumerate()
+        .map(|(i, leaf)| {
+            let run = Command::Action(Box::new(RestorePane(i)));
+            Entry::Action {
+                name: "restore_pane",
+                label: format!("Restore Pane: {}", bar_text(workspace, &leaf, now).title),
+                binding: keymap.binding(&run),
+                run,
+            }
+        })
+        .collect::<Vec<_>>();
+    let tasks = task_sections(workspace)
+        .ordered()
+        .filter_map(|id| workspace.tabs.iter().find(|t| t.id == id))
+        .flat_map(|tab| task_entries(workspace, tab))
+        .collect::<Vec<_>>();
+    let appearance = match theme {
+        ThemeChoice::LightDark { .. } => AppearanceMode::ALL
+            .iter()
+            .map(|&mode| Entry::Appearance {
+                mode,
+                active: mode == workspace.appearance,
+            })
+            .collect(),
+        ThemeChoice::Single(_) => Vec::new(),
+    };
+    let problems = (problems > 0).then_some(Entry::Problems(problems));
+    tasks
+        .into_iter()
+        .chain(actions)
+        .chain(appearance)
+        .chain(restores)
+        .chain([Entry::OpenConfig, Entry::AddGitLabToken])
+        .chain(problems)
+        .collect()
+}
+
+/// A task's row, then its actions: Open the merge request only when one is recorded for the
+/// terminal its row speaks for, so the scoped list never changes under the user.
+fn task_entries(ws: &Workspace, tab: &Tab) -> Vec<Entry> {
+    let project = agent_pane(ws, tab)
+        .or_else(|| focused_terminal(ws, tab))
+        .and_then(|p| p.project.as_ref());
+    let row = Entry::Tab {
+        id: tab.id,
+        title: task_title(ws, tab),
+        folder: project.map(|p| folder_name(&p.checkout)),
+        branch: project.and_then(|p| p.branch.clone()),
+    };
+    let has_mr = recorded_mr(ws, tab).is_some();
+    let actions = [
+        TaskAction::ReviewDiff,
+        TaskAction::OpenMr,
+        TaskAction::ReplyToAgent,
+        TaskAction::Shelve,
+        TaskAction::Close,
+    ]
+    .into_iter()
+    .filter(|a| has_mr || *a != TaskAction::OpenMr)
+    .map(|action| Entry::TaskAction {
+        task: tab.id,
+        action,
+    });
+    std::iter::once(row).chain(actions).collect()
+}
+
+/// What `+ Add` offers, in order: the diff of the selected task's agent (none without a
+/// terminal), nvim, a shell, then each pane of every other task. Read from the workspace alone.
+pub fn add_entries(ws: &Workspace, now_ms: u64) -> Vec<Entry> {
+    let tab = ws.selected_tab();
+    let diff = tab
+        .and_then(|t| visible_terminal(ws, t))
+        .map(|p| Entry::AddDiff {
+            terminal: p.address.clone(),
+        });
+    let moves = tab.map_or_else(Vec::new, |here| {
+        ws.tabs
+            .iter()
+            .filter(|other| other.id != here.id)
+            .flat_map(|other| {
+                let task = task_title(ws, other);
+                // A diff pane moves with its terminal, never alone.
+                let terminals = other
+                    .leaves()
+                    .into_iter()
+                    .filter(|l| diff_target(l).is_none());
+                terminals.map(move |leaf| Entry::MovePane {
+                    leaf: leaf.to_owned(),
+                    to: here.id,
+                    title: bar_text(ws, leaf, now_ms).title,
+                    task: task.clone(),
+                })
+            })
+            .collect()
+    });
+    diff.into_iter()
+        .chain([Entry::AddNvim, Entry::AddShell])
+        .chain(moves)
+        .collect()
+}
+
+/// The terminal whose diff `+ Add` offers, among those in view with a folder (a diff needs
+/// one): the task's agent, else the focused terminal ([`Workspace::tab_pane`]'s order), else the
+/// first one in view.
+fn visible_terminal<'a>(ws: &'a Workspace, tab: &Tab) -> Option<&'a Pane> {
+    let visible = tab.visible();
+    let usable = |p: &&Pane| visible.contains(&p.address.as_str()) && p.cwd.is_some();
+    agent_pane(ws, tab)
+        .filter(usable)
+        .or_else(|| ws.tab_pane(tab).filter(usable))
+        .or_else(|| {
+            visible
+                .iter()
+                .filter_map(|leaf| ws.pane(leaf))
+                .find(|p| p.cwd.is_some())
+        })
+}
+
+/// What the command list is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    /// The launcher: tasks, panes, branches, merge requests, commands, and the start row.
+    Commands,
+    /// `+ Add`: a pane to put in the selected task.
+    Add,
+}
+
+/// Each group shows at most this many results for a typed query...
+const PER_GROUP: usize = 5;
+/// ...and this many in all, before the start row.
+const TOTAL: usize = 7;
+/// The most branches kept: [`Palette::groups`] runs on every render and scans them all.
+pub const MAX_BRANCHES: usize = 500;
+
+/// An entry with what the query is matched against, worked out once when it comes in: the
+/// list is filtered on every render.
+struct Item {
+    entry: Entry,
+    /// [`Entry::text`], for the fuzzy commands.
+    text: String,
+    /// The text lowercased, for the terms.
+    search: String,
+}
+
+impl Item {
+    fn new(entry: Entry) -> Item {
+        let text = entry.text();
+        let search = text.to_lowercase();
+        Item {
+            entry,
+            text,
+            search,
+        }
+    }
+
+    fn matches(&self, terms: &[&str]) -> bool {
+        terms.iter().all(|t| self.search.contains(t))
+    }
+}
+
+pub struct Palette {
+    /// Changed through [`Palette::type_text`] and [`Palette::backspace`] only: the start row
+    /// carries it.
+    pub query: String,
+    pub selected: usize,
+    pub mode: Mode,
+    /// The agent the start row runs, among [`Palette::agents`].
+    pub agent: usize,
+    /// The task whose actions are listed, after `Tab` on its row.
+    scope: Option<u64>,
+    tasks: Vec<Item>,
+    panes: Vec<Item>,
+    branches: Vec<Item>,
+    merge_requests: Vec<Item>,
+    commands: Vec<Item>,
+    actions: Vec<Item>,
+    agents: Vec<Agent>,
+    /// Always a [`Entry::StartTask`] holding the query.
+    start: Entry,
+}
+
+impl Palette {
+    /// The launcher over `entries`, each listed in its [`Entry::group`]; no agent, starting in
+    /// no folder until [`Palette::with_agents`] and [`Palette::starting_in`] say otherwise.
+    pub fn new(entries: Vec<Entry>) -> Palette {
+        let mut p = Palette {
+            query: String::new(),
+            selected: 0,
+            mode: Mode::Commands,
+            agent: 0,
+            scope: None,
+            tasks: Vec::new(),
+            panes: Vec::new(),
+            branches: Vec::new(),
+            merge_requests: Vec::new(),
+            commands: Vec::new(),
+            actions: Vec::new(),
+            agents: Vec::new(),
+            start: Entry::StartTask {
+                query: String::new(),
+                cwd: PathBuf::new(),
+                project: String::new(),
+            },
+        };
+        for entry in entries {
+            let list = match entry.group() {
+                Group::Tasks => &mut p.tasks,
+                Group::Panes => &mut p.panes,
+                Group::Branches => &mut p.branches,
+                Group::MergeRequests => &mut p.merge_requests,
+                Group::Commands => &mut p.commands,
+                Group::Actions => &mut p.actions,
+                Group::StartNew => continue,
+            };
+            list.push(Item::new(entry));
+        }
+        p.branches.truncate(MAX_BRANCHES);
+        p
+    }
+
+    /// The palette in its `Add` mode, over [`add_entries`].
+    pub fn add(entries: Vec<Entry>) -> Palette {
+        Palette {
+            mode: Mode::Add,
+            ..Palette::new(entries)
+        }
+    }
+
+    /// The agents the start row offers: those found on `PATH`, in [`AGENTS`] order.
+    pub fn with_agents(mut self, agents: Vec<Agent>) -> Palette {
+        self.agents = agents;
+        self.agent = 0;
+        self
+    }
+
+    /// Where the start row creates its task, and the project it names ([`start_place`]).
+    pub fn starting_in(mut self, cwd: PathBuf, project: String) -> Palette {
+        if let Entry::StartTask {
+            cwd: c, project: p, ..
+        } = &mut self.start
+        {
+            *c = cwd;
+            *p = project;
+        }
+        self
+    }
+
+    /// What the view draws, in order, each group with at least one entry.
+    ///
+    /// - Scoped: the task's actions the query's terms match.
+    /// - Blank query: every task, in sidebar order, then every command.
+    /// - Typed query: the tasks, panes, branches and merge requests holding every term, then
+    ///   the commands fuzzy-matched; at most [`PER_GROUP`] per group, [`TOTAL`] in all; then
+    ///   the start row.
+    /// - `Add` mode: its entries fuzzy-matched, as one group.
+    pub fn groups(&self) -> Vec<(Group, Vec<&Entry>)> {
+        if self.mode == Mode::Add {
+            let found = fuzzy_in(&self.commands, &self.query, usize::MAX);
+            return non_empty(vec![(Group::Commands, found)]);
+        }
+        let query = self.query.to_lowercase();
+        let terms: Vec<&str> = query.split_whitespace().collect();
+        if let Some(task) = self.scope {
+            let actions = self
+                .actions
+                .iter()
+                .filter(|i| matches!(i.entry, Entry::TaskAction { task: t, .. } if t == task))
+                .filter(|i| i.matches(&terms))
+                .map(|i| &i.entry)
+                .collect();
+            return non_empty(vec![(Group::Actions, actions)]);
+        }
+        if terms.is_empty() {
+            return non_empty(vec![
+                (Group::Tasks, self.tasks.iter().map(|i| &i.entry).collect()),
+                (
+                    Group::Commands,
+                    self.commands.iter().map(|i| &i.entry).collect(),
+                ),
+            ]);
+        }
+        let mut left = TOTAL;
+        let mut out = Vec::new();
+        for (group, list) in [
+            (Group::Tasks, &self.tasks),
+            (Group::Panes, &self.panes),
+            (Group::Branches, &self.branches),
+            (Group::MergeRequests, &self.merge_requests),
+        ] {
+            if left == 0 {
+                break;
+            }
+            let found: Vec<&Entry> = list
+                .iter()
+                .filter(|i| i.matches(&terms))
+                .take(PER_GROUP.min(left))
+                .map(|i| &i.entry)
+                .collect();
+            left -= found.len();
+            out.push((group, found));
+        }
+        if left > 0 {
+            let found = fuzzy_in(&self.commands, self.query.trim(), PER_GROUP.min(left));
+            out.push((Group::Commands, found));
+        }
+        out.push((Group::StartNew, vec![&self.start]));
+        non_empty(out)
+    }
+
+    /// The rows of [`Palette::groups`], in order: what the selection moves over.
+    pub fn shown(&self) -> Vec<&Entry> {
+        self.groups()
+            .into_iter()
+            .flat_map(|(_, list)| list)
+            .collect()
+    }
+
+    pub fn chosen(&self) -> Option<&Entry> {
+        self.shown().get(self.selected).copied()
+    }
+
+    /// The task the list is scoped to.
+    pub fn scope(&self) -> Option<u64> {
+        self.scope
+    }
+
+    /// The agents found on `PATH`, in [`AGENTS`] order.
+    pub fn agents(&self) -> &[Agent] {
+        &self.agents
+    }
+
+    /// The agent the start row runs; none means a shell.
+    pub fn chosen_agent(&self) -> Option<&Agent> {
+        self.agents.get(self.agent)
+    }
+
+    /// What the start row says.
+    pub fn start_label(&self) -> String {
+        match self.chosen_agent() {
+            Some(_) => format!("Start a task: {}", self.query.trim()),
+            None => "Start a shell task".to_owned(),
+        }
+    }
+
+    /// `Tab`: on a task row, scopes the list to that task's actions; on the start row, the
+    /// next agent. Elsewhere, nothing.
+    pub fn tab(&mut self) {
+        match self.chosen() {
+            Some(&Entry::Tab { id, .. }) => {
+                self.scope = Some(id);
+                self.set_query(String::new());
+            }
+            Some(Entry::StartTask { .. }) if !self.agents.is_empty() => {
+                self.agent = (self.agent + 1) % self.agents.len();
+            }
+            _ => {}
+        }
+    }
+
+    /// Leaves the scope, clearing the query; false when there was none.
+    pub fn back(&mut self) -> bool {
+        let scoped = self.scope.take().is_some();
+        if scoped {
+            self.set_query(String::new());
+        }
+        scoped
+    }
+
+    /// The local branches of the open tasks' repositories, at most [`MAX_BRANCHES`]:
+    /// [`Palette::groups`] runs on every render and must never scan an unbounded list.
+    pub fn set_branches(&mut self, branches: Vec<Entry>) {
+        self.branches = branches
+            .into_iter()
+            .take(MAX_BRANCHES)
+            .map(Item::new)
+            .collect();
+    }
+
+    /// A merge request found for a task's branch, as it arrives; one already listed is not
+    /// listed twice.
+    pub fn add_merge_request(&mut self, entry: Entry) {
+        if self.merge_requests.len() < MAX_BRANCHES
+            && !self.merge_requests.iter().any(|i| i.entry == entry)
+        {
+            self.merge_requests.push(Item::new(entry));
+        }
+    }
+
+    pub fn type_text(&mut self, text: &str) {
+        let query = format!("{}{text}", self.query);
+        self.set_query(query);
+    }
+
+    pub fn backspace(&mut self) {
+        let mut query = std::mem::take(&mut self.query);
+        query.pop();
+        self.set_query(query);
+    }
+
+    /// A new query starts at the top, and the start row carries it.
+    fn set_query(&mut self, query: String) {
+        if let Entry::StartTask { query: q, .. } = &mut self.start {
+            q.clone_from(&query);
+        }
+        self.query = query;
+        self.selected = 0;
+    }
+
+    /// Moves the selection, wrapping at both ends.
+    pub fn move_by(&mut self, delta: isize) {
+        let n = self.shown().len();
+        if n == 0 {
+            return;
+        }
+        let n = n as isize;
+        self.selected = (self.selected as isize + delta).rem_euclid(n) as usize;
+    }
+}
+
+/// The entries of `list` `query` fuzzy-matches, best first, at most `cap`.
+fn fuzzy_in<'a>(list: &'a [Item], query: &str, cap: usize) -> Vec<&'a Entry> {
+    fuzzy::rank(query, list, |i| i.text.as_str())
+        .into_iter()
+        .take(cap)
+        .map(|i| &i.entry)
+        .collect()
+}
+
+/// The groups with at least one entry.
+fn non_empty(groups: Vec<(Group, Vec<&Entry>)>) -> Vec<(Group, Vec<&Entry>)> {
+    groups
+        .into_iter()
+        .filter(|(_, list)| !list.is_empty())
+        .collect()
+}
+
+/// What the palette overlay shows.
+pub enum Shown {
+    /// Boxed: the launcher is far larger than the other inputs.
+    Commands(Box<Palette>),
+    Problems(Vec<Problem>),
+    /// A comment typed for a diff pane's line.
+    Comment(CommentInput),
+    /// A GitLab host, then its token.
+    Token(TokenInput),
+}
+
+/// A GitLab token being added: the host first, then the token, never shown.
+#[derive(Default)]
+pub struct TokenInput {
+    /// Once given, the token is asked for.
+    pub host: Option<String>,
+    pub text: String,
+    /// Why the last host was not taken.
+    pub problem: Option<String>,
+}
+
+/// The token is never shown, in no form a log or a screenshot could keep.
+impl std::fmt::Debug for TokenInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TokenInput")
+            .field("host", &self.host)
+            .finish_non_exhaustive()
+    }
+}
+
+/// What the token input says above its text: the step, and that the token needs scope `api`.
+pub fn token_prompt(input: &TokenInput) -> String {
+    match &input.host {
+        None => "GitLab host, as in its URL (gitlab.com)  ·  ⏎ next  ·  ⎋ cancel".to_owned(),
+        Some(host) => format!(
+            "Personal access token for {}, with the api scope  ·  ⌘V paste  ·  ⏎ save  ·  ⎋ cancel",
+            crate::diff::review::sanitize(host)
+        ),
+    }
+}
+
+/// What the input shows of its text: the host as typed, the token as dots.
+pub fn token_shown(input: &TokenInput) -> String {
+    match input.host {
+        None => crate::diff::review::sanitize(&input.text),
+        Some(_) => "•".repeat(input.text.chars().count().min(64)),
+    }
+}
+
+/// The host typed, as `origin` URLs name it (a port allowed): no scheme, path, user or space.
+pub fn host_of(text: &str) -> Option<String> {
+    let host = text.trim().to_owned();
+    let remote = sh1ft_forge::parse_remote(&format!("https://{host}/group/project"))?;
+    (remote.host == host).then_some(host)
+}
+
+/// The comment being typed for the line under a diff pane's cursor.
+pub struct CommentInput {
+    /// The terminal whose diff pane gets the comment.
+    pub terminal: String,
+    /// Where it goes: `path:line`.
+    pub target: String,
+    pub text: String,
+}
+
+/// The text a key types into the palette's input, without control characters; none with
+/// control or command held.
+pub(crate) fn typed(key: &gpui::Keystroke) -> Option<String> {
+    let m = key.modifiers;
+    if m.control || m.platform {
+        return None;
+    }
+    key.key_char
+        .clone()
+        .filter(|c| !c.chars().any(char::is_control))
+        .or_else(|| {
+            (key.key.chars().count() == 1).then(|| {
+                if m.shift {
+                    key.key.to_uppercase()
+                } else {
+                    key.key.clone()
+                }
+            })
+        })
+}
+
+/// Creates a config file with `starter` in it when it does not exist; leaves one that does.
+pub fn ensure_config_file(path: &Path, starter: &str) -> io::Result<()> {
+    if path.exists() {
+        return Ok(());
+    }
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .and_then(|mut f| io::Write::write_all(&mut f, starter.as_bytes()))
+}
+
+/// A `file://` URL for a path, every byte but the unreserved ones and `/` escaped.
+pub fn file_url(path: &Path) -> String {
+    let mut url = String::from("file://");
+    for b in path.to_string_lossy().bytes() {
+        if b.is_ascii_alphanumeric() || b"/-_.~".contains(&b) {
+            url.push(char::from(b));
+        } else {
+            url.push_str(&format!("%{b:02X}"));
+        }
+    }
+    url
+}
+
+#[cfg(test)]
+mod tests {
+    use sh1ft_config::{Config, KeymapMode};
+
+    use super::*;
+
+    fn binding_of(entries: &[Entry], wanted: &str) -> Option<String> {
+        entries.iter().find_map(|e| match e {
+            Entry::Action { name, binding, .. } if *name == wanted => binding.clone(),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn entries_show_the_active_mode_binding() {
+        let mut config = Config {
+            keymap: KeymapMode::Prefix,
+            ..Config::default()
+        };
+        let list = entries(
+            &Workspace::default(),
+            &KeymapView::from_config(&config),
+            0,
+            &Config::default().theme,
+        );
+        let split = binding_of(&list, "split_right").unwrap();
+        assert!(split.contains("^A -"), "{split}");
+        assert!(split.contains("⌘D"), "{split}");
+        config.keymap = KeymapMode::Default;
+        let list = entries(
+            &Workspace::default(),
+            &KeymapView::from_config(&config),
+            0,
+            &Config::default().theme,
+        );
+        assert_eq!(binding_of(&list, "split_right").as_deref(), Some("⌘D"));
+        assert_eq!(binding_of(&list, "split_down").as_deref(), Some("⇧⌘D"));
+    }
+
+    #[test]
+    fn config_entries_and_problems_only_when_there_are_some() {
+        let keymap = KeymapView::from_config(&Config::default());
+        let list = entries(&Workspace::default(), &keymap, 0, &Config::default().theme);
+        assert!(list.contains(&Entry::OpenConfig));
+        assert!(!list.iter().any(|e| matches!(e, Entry::Problems(_))));
+        let list = entries(&Workspace::default(), &keymap, 2, &Config::default().theme);
+        assert!(list.contains(&Entry::Problems(2)));
+    }
+
+    #[test]
+    fn appearance_commands_need_a_pair() {
+        let keymap = KeymapView::from_config(&Config::default());
+        let mut ws = Workspace::default();
+        ws.appearance = AppearanceMode::Dark;
+        let pair = ThemeChoice::LightDark {
+            light: "sh1ft-light".into(),
+            dark: "sh1ft-dark".into(),
+        };
+        let shown: Vec<(String, bool)> = entries(&ws, &keymap, 0, &pair)
+            .into_iter()
+            .filter_map(|e| match e {
+                Entry::Appearance { mode, active } => Some((appearance_label(mode), active)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                ("Appearance: System".to_owned(), false),
+                ("Appearance: Light".to_owned(), false),
+                ("Appearance: Dark".to_owned(), true),
+            ]
+        );
+        let single = ThemeChoice::Single("catppuccin-mocha".into());
+        assert!(
+            !entries(&ws, &keymap, 0, &single)
+                .iter()
+                .any(|e| matches!(e, Entry::Appearance { .. }))
+        );
+    }
+
+    fn appearance_label(mode: AppearanceMode) -> String {
+        Entry::Appearance {
+            mode,
+            active: false,
+        }
+        .text()
+    }
+
+    #[test]
+    fn the_config_file_is_created_once_with_its_starter() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sh1ft/settings.json");
+        ensure_config_file(&path, "{}\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{}\n");
+        std::fs::write(&path, "{ \"font\": {} }\n").unwrap();
+        ensure_config_file(&path, "{}\n").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "{ \"font\": {} }\n"
+        );
+    }
+
+    #[test]
+    fn file_urls_escape_spaces() {
+        assert_eq!(
+            file_url(Path::new("/Users/a b/.config/sh1ft/config")),
+            "file:///Users/a%20b/.config/sh1ft/config"
+        );
+    }
+
+    #[test]
+    fn hosts_are_bare_names() {
+        assert_eq!(
+            host_of(" gitlab.example.invalid:8443 ").as_deref(),
+            Some("gitlab.example.invalid:8443")
+        );
+        for bad in [
+            "",
+            "https://gitlab.example.invalid",
+            "gitlab.example.invalid/x",
+            "user@gitlab.example.invalid",
+            "a b",
+        ] {
+            assert_eq!(host_of(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_token_is_never_shown() {
+        let input = TokenInput {
+            host: Some("gitlab.example.invalid".into()),
+            text: "glpat-SECRET".into(),
+            problem: None,
+        };
+        assert_eq!(token_shown(&input), "••••••••••••");
+        assert!(!format!("{input:?}").contains("SECRET"));
+        assert!(token_prompt(&input).contains("api scope"));
+    }
+
+    fn three_tasks() -> Workspace {
+        use sh1ft_hc::{CoreEvent, TerminalInfo};
+        let terminal = |address: &str| TerminalInfo {
+            address: address.into(),
+            state: "live".into(),
+            cwd: Some("/tmp".into()),
+            ..TerminalInfo::default()
+        };
+        let mut ws = Workspace::default();
+        ws.apply(&CoreEvent::Snapshot(vec![
+            terminal("a"),
+            terminal("b"),
+            terminal("c"),
+        ]));
+        ws
+    }
+
+    #[test]
+    fn add_lists_diff_nvim_shell_then_other_panes() {
+        let mut ws = three_tasks();
+        let here = ws.tabs[1].id;
+        ws.select(here);
+        let list = add_entries(&ws, 0);
+        assert_eq!(
+            list[..3],
+            [
+                Entry::AddDiff {
+                    terminal: "b".into()
+                },
+                Entry::AddNvim,
+                Entry::AddShell,
+            ]
+        );
+        let moves: Vec<(&str, u64)> = list[3..]
+            .iter()
+            .map(|e| match e {
+                Entry::MovePane { leaf, to, .. } => (leaf.as_str(), *to),
+                other => panic!("not a move: {other:?}"),
+            })
+            .collect();
+        assert_eq!(moves, [("a", here), ("c", here)]);
+        assert_eq!(
+            list.iter().map(Entry::text).take(3).collect::<Vec<_>>(),
+            ["Diff", "nvim", "Shell"]
+        );
+        let p = Palette::add(list);
+        assert_eq!(p.mode, Mode::Add);
+        assert!(matches!(p.chosen(), Some(Entry::AddDiff { .. })));
+    }
+
+    #[test]
+    fn add_moves_terminals_never_diff_panes() {
+        let mut ws = three_tasks();
+        ws.open_diff("a").unwrap();
+        let here = ws.tabs[1].id;
+        ws.select(here);
+        let moved: Vec<String> = add_entries(&ws, 0)
+            .into_iter()
+            .filter_map(|e| match e {
+                Entry::MovePane { leaf, .. } => Some(leaf),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(moved, ["a", "c"]);
+    }
+
+    #[test]
+    fn the_diff_entry_follows_a_visible_terminal() {
+        use sh1ft_hc::{CoreEvent, Status, TerminalInfo};
+        let mut ws = three_tasks();
+        ws.apply(&CoreEvent::Snapshot(vec![
+            TerminalInfo {
+                address: "a".into(),
+                state: "live".into(),
+                cwd: Some("/tmp".into()),
+                ..TerminalInfo::default()
+            },
+            TerminalInfo {
+                address: "b".into(),
+                state: "live".into(),
+                cwd: Some("/tmp".into()),
+                status: Some(Status {
+                    state: "working".into(),
+                    app: "claude-code".into(),
+                    ..Status::default()
+                }),
+                ..TerminalInfo::default()
+            },
+        ]));
+        let here = ws.tabs[0].id;
+        ws.move_leaf("b", here);
+        assert_eq!(
+            add_entries(&ws, 0)[0],
+            Entry::AddDiff {
+                terminal: "b".into()
+            },
+            "the agent first"
+        );
+        ws.minimize_focused();
+        assert_eq!(
+            add_entries(&ws, 0)[0],
+            Entry::AddDiff {
+                terminal: "a".into()
+            },
+            "a shelved agent gives way to a terminal in view"
+        );
+    }
+
+    #[test]
+    fn the_diff_entry_skips_a_terminal_without_a_folder() {
+        use sh1ft_hc::{CoreEvent, TerminalInfo};
+        let mut ws = Workspace::default();
+        ws.apply(&CoreEvent::Snapshot(vec![
+            TerminalInfo {
+                address: "a".into(),
+                state: "live".into(),
+                ..TerminalInfo::default()
+            },
+            TerminalInfo {
+                address: "b".into(),
+                state: "live".into(),
+                cwd: Some("/tmp".into()),
+                ..TerminalInfo::default()
+            },
+        ]));
+        let here = ws.tabs[0].id;
+        ws.move_leaf("b", here);
+        ws.focus("a");
+        assert_eq!(
+            add_entries(&ws, 0)[0],
+            Entry::AddDiff {
+                terminal: "b".into()
+            },
+            "the focused terminal has no folder: another one in view opens the diff"
+        );
+    }
+
+    #[test]
+    fn add_offers_no_diff_without_a_terminal() {
+        let list = add_entries(&Workspace::default(), 0);
+        assert_eq!(list, [Entry::AddNvim, Entry::AddShell]);
+    }
+
+    #[test]
+    fn the_palette_restores_each_shelved_pane_and_says_fill() {
+        let mut ws = three_tasks();
+        let here = ws.tabs[0].id;
+        ws.move_leaf("b", here);
+        ws.minimize_focused();
+        let keymap = KeymapView::from_config(&Config::default());
+        let list = entries(&ws, &keymap, 0, &Config::default().theme);
+        let restore = list.iter().find_map(|e| match e {
+            Entry::Action {
+                name: "restore_pane",
+                label,
+                binding,
+                run,
+            } => Some((label.clone(), binding.clone(), run.clone())),
+            _ => None,
+        });
+        let (label, binding, run) = restore.expect("a restore entry");
+        assert!(label.starts_with("Restore Pane: "), "{label}");
+        assert_eq!(binding.as_deref(), Some("⌥⌘1"));
+        assert!(matches!(run, Command::Action(a) if a.partial_eq(&crate::window::RestorePane(0))));
+        let labels: Vec<String> = list.iter().map(Entry::text).collect();
+        for wanted in ["Fill Pane", "Add Pane", "Minimize Pane"] {
+            assert!(labels.iter().any(|l| l == wanted), "{wanted}");
+        }
+    }
+
+    #[test]
+    fn typing_filters_and_moving_wraps() {
+        let keymap = KeymapView::from_config(&Config::default());
+        let mut p = Palette::new(entries(
+            &Workspace::default(),
+            &keymap,
+            0,
+            &Config::default().theme,
+        ));
+        p.type_text("split r");
+        assert!(matches!(
+            p.chosen(),
+            Some(Entry::Action {
+                name: "split_right",
+                ..
+            })
+        ));
+        p.move_by(-1);
+        assert_eq!(
+            p.selected,
+            p.shown().len() - 1,
+            "up from the first wraps to the last"
+        );
+        p.backspace();
+        assert_eq!(p.query, "split ");
+        assert_eq!(p.selected, 0, "a new query starts at the top");
+    }
+
+    fn launcher(ws: &Workspace) -> Palette {
+        let keymap = KeymapView::from_config(&Config::default());
+        Palette::new(entries(ws, &keymap, 0, &Config::default().theme))
+    }
+
+    fn group_names(p: &Palette) -> Vec<Group> {
+        p.groups().into_iter().map(|(g, _)| g).collect()
+    }
+
+    fn found(p: &Palette, wanted: Group) -> Vec<String> {
+        p.groups()
+            .into_iter()
+            .filter(|(g, _)| *g == wanted)
+            .flat_map(|(_, list)| list.into_iter().map(Entry::text))
+            .collect()
+    }
+
+    fn set_project(ws: &mut Workspace, address: &str, checkout: &str, branch: &str) {
+        let pane = ws.panes.iter_mut().find(|p| p.address == address).unwrap();
+        pane.project = Some(crate::sections::Project {
+            checkout: checkout.into(),
+            repo: format!("{checkout}/.git").into(),
+            branch: Some(branch.into()),
+        });
+    }
+
+    /// `three_tasks()` with titles and projects: a date picker fix, a rooms page, a spa menu.
+    fn named_tasks() -> Workspace {
+        let mut ws = three_tasks();
+        for (address, title, checkout, branch) in [
+            (
+                "a",
+                "Fix the date picker",
+                "/w/vaulnaire-booking",
+                "fix/date-picker",
+            ),
+            ("b", "Rooms page", "/w/vaulnaire-rooms", "feat/rooms"),
+            ("c", "Spa menu", "/w/marnegrise", "main"),
+        ] {
+            ws.panes
+                .iter_mut()
+                .find(|p| p.address == address)
+                .unwrap()
+                .title = title.into();
+            set_project(&mut ws, address, checkout, branch);
+        }
+        ws
+    }
+
+    fn task_of(ws: &Workspace, address: &str) -> u64 {
+        ws.tab_of(address).unwrap().id
+    }
+
+    fn branch(name: &str, task: Option<u64>) -> Entry {
+        Entry::Branch {
+            root: "/w/vaulnaire-booking".into(),
+            name: name.into(),
+            project: "vaulnaire-booking".into(),
+            task,
+        }
+    }
+
+    /// Selects the task row of `id`.
+    fn select_task(p: &mut Palette, id: u64) {
+        p.selected = p
+            .shown()
+            .iter()
+            .position(|e| matches!(e, Entry::Tab { id: t, .. } if *t == id))
+            .unwrap();
+    }
+
+    #[test]
+    fn an_empty_query_lists_tasks_then_commands() {
+        let ws = three_tasks();
+        let p = launcher(&ws);
+        assert_eq!(group_names(&p), [Group::Tasks, Group::Commands]);
+        let tasks: Vec<u64> = p.groups()[0]
+            .1
+            .iter()
+            .map(|e| match e {
+                Entry::Tab { id, .. } => *id,
+                other => panic!("not a task: {other:?}"),
+            })
+            .collect();
+        let order: Vec<u64> = crate::sections::task_sections(&ws).ordered().collect();
+        assert_eq!(tasks, order, "in sidebar order");
+        assert_eq!(tasks.len(), 3);
+    }
+
+    #[test]
+    fn every_term_must_match() {
+        let ws = named_tasks();
+        let mut p = launcher(&ws);
+        p.set_branches(vec![
+            branch("fix/date-picker", Some(task_of(&ws, "a"))),
+            branch("feat/rooms", Some(task_of(&ws, "b"))),
+        ]);
+        p.type_text("picker DATE");
+        assert_eq!(found(&p, Group::Tasks).len(), 1);
+        assert!(found(&p, Group::Tasks)[0].starts_with("Fix the date picker"));
+        assert_eq!(
+            found(&p, Group::Branches),
+            ["fix/date-picker vaulnaire-booking"]
+        );
+        let mut p = launcher(&ws);
+        p.type_text("date rooms");
+        assert!(
+            found(&p, Group::Tasks).is_empty(),
+            "rooms is not the date picker"
+        );
+    }
+
+    #[test]
+    fn groups_cap_at_five_and_seven_in_all() {
+        let ws = three_tasks();
+        let mut p = launcher(&ws);
+        p.set_branches(
+            (0..20)
+                .map(|i| branch(&format!("feat/spa-{i}"), None))
+                .collect(),
+        );
+        for i in 0..3 {
+            p.add_merge_request(Entry::MergeRequest {
+                url: format!("https://gitlab.example.invalid/hotel/spa/-/merge_requests/{i}"),
+                title: format!("Spa offers {i}"),
+                project: "vaulnaire-booking".into(),
+            });
+        }
+        p.type_text("spa");
+        let sizes: Vec<(Group, usize)> = p
+            .groups()
+            .into_iter()
+            .map(|(g, list)| (g, list.len()))
+            .collect();
+        assert_eq!(
+            sizes,
+            [
+                (Group::Branches, 5),
+                (Group::MergeRequests, 2),
+                (Group::StartNew, 1)
+            ]
+        );
+    }
+
+    #[test]
+    fn a_typed_query_always_ends_with_start_a_task() {
+        let mut p = launcher(&three_tasks());
+        p.type_text("fix the login");
+        let groups = p.groups();
+        let (group, list) = groups.last().unwrap();
+        assert_eq!(*group, Group::StartNew);
+        assert!(
+            matches!(list[..], [Entry::StartTask { query, .. }] if query == "fix the login"),
+            "{list:?}"
+        );
+    }
+
+    #[test]
+    fn a_blank_query_has_no_start_row() {
+        let mut p = launcher(&three_tasks());
+        p.type_text("   ");
+        assert_eq!(group_names(&p), [Group::Tasks, Group::Commands]);
+    }
+
+    #[test]
+    fn tab_scopes_to_a_task_and_back_leaves() {
+        let ws = three_tasks();
+        let mut p = launcher(&ws);
+        let id = task_of(&ws, "b");
+        select_task(&mut p, id);
+        p.tab();
+        assert_eq!(p.scope(), Some(id));
+        let actions: Vec<(u64, TaskAction)> = p
+            .shown()
+            .into_iter()
+            .map(|e| match e {
+                Entry::TaskAction { task, action } => (*task, *action),
+                other => panic!("not an action: {other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            actions,
+            [
+                (id, TaskAction::ReviewDiff),
+                (id, TaskAction::ReplyToAgent),
+                (id, TaskAction::Shelve),
+                (id, TaskAction::Close),
+            ]
+        );
+        p.type_text("shel");
+        assert_eq!(group_names(&p), [Group::Actions], "no start row in scope");
+        assert_eq!(found(&p, Group::Actions), ["Shelve the task"]);
+        assert!(p.back());
+        assert_eq!(p.scope(), None);
+        assert_eq!(p.query, "");
+        assert_eq!(group_names(&p), [Group::Tasks, Group::Commands]);
+        assert!(!p.back(), "no scope left to leave");
+    }
+
+    #[test]
+    fn open_mr_needs_a_recorded_mr() {
+        let mut ws = three_tasks();
+        set_project(&mut ws, "a", "/w/vaulnaire-booking", "fix/date-picker");
+        ws.mrs.insert(
+            ("/w/vaulnaire-booking".into(), "fix/date-picker".into()),
+            14,
+        );
+        let actions_of = |address: &str| {
+            let mut p = launcher(&ws);
+            select_task(&mut p, task_of(&ws, address));
+            p.tab();
+            p.shown()
+                .into_iter()
+                .filter_map(|e| match e {
+                    Entry::TaskAction { action, .. } => Some(*action),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            actions_of("a"),
+            [
+                TaskAction::ReviewDiff,
+                TaskAction::OpenMr,
+                TaskAction::ReplyToAgent,
+                TaskAction::Shelve,
+                TaskAction::Close,
+            ]
+        );
+        assert!(!actions_of("b").contains(&TaskAction::OpenMr));
+    }
+
+    #[test]
+    fn tab_on_the_start_row_switches_agent() {
+        let mut p = launcher(&three_tasks()).with_agents(vec![AGENTS[0], AGENTS[1]]);
+        p.type_text("fix the login");
+        p.move_by(-1);
+        assert!(matches!(p.chosen(), Some(Entry::StartTask { .. })));
+        assert_eq!(p.agent, 0);
+        p.tab();
+        assert_eq!(p.agent, 1);
+        assert_eq!(p.chosen_agent().map(|a| a.name), Some("Codex"));
+        p.tab();
+        assert_eq!(p.agent, 0);
+        assert_eq!(p.scope(), None, "the start row scopes nothing");
+        assert_eq!(p.start_label(), "Start a task: fix the login");
+    }
+
+    #[test]
+    fn no_agent_means_a_shell_task() {
+        let mut p = launcher(&three_tasks()).with_agents(Vec::new());
+        p.type_text("fix the login");
+        p.move_by(-1);
+        p.tab();
+        assert_eq!(p.agent, 0);
+        assert_eq!(p.chosen_agent(), None);
+        assert_eq!(p.start_label(), "Start a shell task");
+    }
+
+    #[test]
+    fn agents_are_the_executables_on_the_path_in_order() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        for (name, mode) in [("vibe", 0o755), ("claude", 0o755), ("codex", 0o644)] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, "#!/bin/sh\n").unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+        }
+        let path = std::env::join_paths(["relative/bin".as_ref(), dir.path()]).unwrap();
+        let names: Vec<&str> = agents_on(&path).iter().map(|a| a.command).collect();
+        assert_eq!(names, ["claude", "vibe"], "codex is not executable");
+        assert!(agents_on(std::ffi::OsStr::new("")).is_empty());
+    }
+
+    #[test]
+    fn the_start_row_starts_in_the_current_task_folder() {
+        let mut ws = named_tasks();
+        let b = task_of(&ws, "b");
+        ws.select(b);
+        let home = Path::new("/Users/someone");
+        assert_eq!(
+            start_place(&ws, home),
+            (PathBuf::from("/tmp"), "vaulnaire-rooms".to_owned())
+        );
+        assert_eq!(
+            start_place(&Workspace::default(), home),
+            (home.to_path_buf(), "someone".to_owned()),
+            "home without a task"
+        );
+        let mut p = launcher(&ws).starting_in("/tmp".into(), "vaulnaire-rooms".into());
+        p.type_text("x");
+        assert!(matches!(
+            p.groups().last().unwrap().1[..],
+            [Entry::StartTask { cwd, project, .. }] if cwd == Path::new("/tmp") && project == "vaulnaire-rooms"
+        ));
+    }
+
+    #[test]
+    fn branches_are_capped() {
+        let mut p = launcher(&three_tasks());
+        p.set_branches(
+            (0..MAX_BRANCHES + 50)
+                .map(|i| branch(&format!("b{i}"), None))
+                .collect(),
+        );
+        assert_eq!(p.branches.len(), MAX_BRANCHES);
+    }
+}

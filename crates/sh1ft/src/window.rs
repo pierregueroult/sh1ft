@@ -1062,14 +1062,18 @@ impl WorkspaceWindow {
         let problems = state.map_or(0, |s| s.problems.len());
         let keymap = KeymapView::from_config(config);
         let entries = palette::entries(&self.workspace, &keymap, problems, &config.theme);
-        self.palette = Some(Shown::Commands(PaletteState::new(entries)));
+        let (cwd, project) = palette::start_place(&self.workspace, &self.settings.home);
+        let launcher = PaletteState::new(entries)
+            .with_agents(palette::session_agents(cx))
+            .starting_in(cwd, project);
+        self.palette = Some(Shown::Commands(Box::new(launcher)));
         cx.notify();
     }
 
     /// `+ Add` and `cmd-alt-s`: the palette in its `Add` mode.
     pub(crate) fn open_add_palette(&mut self, cx: &mut Context<Self>) {
         let entries = palette::add_entries(&self.workspace, workspace::now_ms());
-        self.palette = Some(Shown::Commands(PaletteState::add(entries)));
+        self.palette = Some(Shown::Commands(Box::new(PaletteState::add(entries))));
         cx.notify();
     }
 
@@ -1183,6 +1187,16 @@ impl WorkspaceWindow {
             Entry::MovePane { leaf, to, .. } => self.select_with(window, cx, |ws| {
                 ws.move_leaf(&leaf, to);
             }),
+            // Task 9 focuses the pane; nothing until then.
+            Entry::Pane { .. } => {}
+            // Task 9 opens a shell task on the branch, or goes to the task on it.
+            Entry::Branch { .. } => {}
+            // Task 9 opens the merge request's web page.
+            Entry::MergeRequest { .. } => {}
+            // Task 9 runs the scoped task's action.
+            Entry::TaskAction { .. } => {}
+            // Task 9 starts the task with the chosen agent.
+            Entry::StartTask { .. } => {}
         }
     }
 

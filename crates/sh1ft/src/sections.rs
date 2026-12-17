@@ -92,6 +92,16 @@ pub(crate) struct TaskSections {
     pub settled: Vec<u64>,
 }
 
+impl TaskSections {
+    /// Every task, in the sidebar's order: needs you, shells, working, settled.
+    pub(crate) fn ordered(&self) -> impl Iterator<Item = u64> + '_ {
+        [&self.attention, &self.shells, &self.working, &self.settled]
+            .into_iter()
+            .flatten()
+            .copied()
+    }
+}
+
 /// Each task goes where its most urgent agent goes; a task without one is a shell.
 pub(crate) fn task_sections(ws: &Workspace) -> TaskSections {
     let mut out = TaskSections::default();
@@ -184,8 +194,7 @@ pub(crate) fn task_row(
         folder_label(folder, home)
     });
     let leaves = tab.leaves().len();
-    let fact = project
-        .and_then(|p| ws.mrs.get(&(p.checkout.clone(), p.branch.clone()?)))
+    let fact = recorded_mr(ws, tab)
         .map(|iid| format!("MR !{iid}"))
         .or_else(|| (leaves > 1).then(|| format!("{leaves} panes")));
     TaskRow {
@@ -208,6 +217,16 @@ pub(crate) fn task_row(
     }
 }
 
+/// The merge request recorded this session for the checkout and branch of the terminal a
+/// task's row speaks for, by its number.
+pub(crate) fn recorded_mr(ws: &Workspace, tab: &Tab) -> Option<u64> {
+    let pane = agent_pane(ws, tab).or_else(|| focused_terminal(ws, tab))?;
+    let project = pane.project.as_ref()?;
+    ws.mrs
+        .get(&(project.checkout.clone(), project.branch.clone()?))
+        .copied()
+}
+
 /// A task's title as its row shows it: what its agent works on, else its terminal's title.
 pub(crate) fn task_title(ws: &Workspace, tab: &Tab) -> String {
     let agent = agent_pane(ws, tab);
@@ -225,7 +244,7 @@ fn title_of(agent: Option<&Pane>, pane: Option<&Pane>) -> String {
 
 /// The terminal a task's row speaks for without an agent: the focused one; for a focused diff
 /// pane, the terminal it follows; else the task's first terminal.
-fn focused_terminal<'a>(ws: &'a Workspace, tab: &Tab) -> Option<&'a Pane> {
+pub(crate) fn focused_terminal<'a>(ws: &'a Workspace, tab: &Tab) -> Option<&'a Pane> {
     ws.pane(&tab.focused)
         .or_else(|| crate::diff::diff_target(&tab.focused).and_then(|t| ws.pane(t)))
         .or_else(|| tab.leaves().into_iter().find_map(|leaf| ws.pane(leaf)))
