@@ -6,7 +6,10 @@ use gpui::{
     ParentElement, Pixels, Point, SharedString, Styled, div, prelude::*, px,
 };
 
+use std::time::Instant;
+
 use crate::keymap::KeymapView;
+use crate::motion::{Arm, Tween};
 use crate::theme::{self, Chrome, KbdSize};
 use crate::topbar::{SIDEBAR_BUTTON, sidebar_button};
 use crate::window::WorkspaceWindow;
@@ -54,6 +57,9 @@ pub(crate) struct SidebarInput<'a> {
     pub keymap: &'a KeymapView,
     /// The width it draws at.
     pub width: f32,
+    /// The width drawn this frame, under `width` while it slides: the rows are clipped, never
+    /// laid out again.
+    pub drawn: f32,
 }
 
 /// Whether a section or folder is open: as last toggled, else `default`.
@@ -82,6 +88,7 @@ pub(crate) fn sidebar(input: SidebarInput, cx: &mut Context<WorkspaceWindow>) ->
         notice,
         keymap,
         width,
+        drawn,
     } = input;
     // Under the default width the caps would squeeze the project name to a stub: the number
     // keys still work, and the palette shows them.
@@ -109,7 +116,7 @@ pub(crate) fn sidebar(input: SidebarInput, cx: &mut Context<WorkspaceWindow>) ->
             .child(text)
     });
     // Flush on the window's fill, as shadcn's inset variant: no panel of its own.
-    div()
+    let sidebar = div()
         .id("sidebar")
         .debug_selector(|| "sidebar".into())
         .flex_none()
@@ -157,7 +164,45 @@ pub(crate) fn sidebar(input: SidebarInput, cx: &mut Context<WorkspaceWindow>) ->
                         .children(notice)
                         .child(new_tab(keymap.action_caps("new_tab"), &c, cx)),
                 ),
-        )
+        );
+    div()
+        .flex_none()
+        .w(px(drawn))
+        .h_full()
+        .overflow_hidden()
+        .child(sidebar)
+}
+
+/// The width the sidebar is drawn at: it slides when shown or hidden, and follows the pointer at
+/// once while its edge is held.
+#[derive(Debug)]
+pub(crate) struct Slide {
+    tween: Tween<f32>,
+    armed: bool,
+}
+
+impl Slide {
+    pub fn new(width: f32) -> Self {
+        Slide {
+            tween: Tween::settled(width, Instant::now()),
+            armed: false,
+        }
+    }
+
+    /// The next change of width slides.
+    pub fn arm(&mut self) {
+        self.armed = true;
+    }
+
+    /// The width drawn this frame, for a sidebar that settles at `target`.
+    pub fn draw(&mut self, target: f32, now: Instant) -> f32 {
+        let arm = std::mem::take(&mut self.armed).then_some(Arm::SIDEBAR);
+        self.tween.drive(target, now, arm)
+    }
+
+    pub fn running(&self, now: Instant) -> bool {
+        self.tween.running(now)
+    }
 }
 
 /// The drag handle's width: it sits inside the sidebar's right inset, clear of the focus ring a
@@ -387,7 +432,28 @@ fn new_tab(
 
 #[cfg(test)]
 mod tests {
-    use super::urgent;
+    use std::time::{Duration, Instant};
+
+    use super::{Slide, urgent};
+
+    #[test]
+    fn a_toggle_arms_the_sidebar_and_a_drag_does_not() {
+        let t0 = Instant::now();
+        let mut slide = Slide::new(240.);
+        assert_eq!(slide.draw(240., t0), 240.);
+        // A toggle: the width eases from where it was drawn to 0.
+        slide.arm();
+        assert_eq!(slide.draw(0., t0), 240.);
+        let half = slide.draw(0., t0 + Duration::from_millis(100));
+        assert!(half > 0. && half < 240., "still sliding: {half}");
+        assert!(slide.running(t0 + Duration::from_millis(100)));
+        assert_eq!(slide.draw(0., t0 + Duration::from_millis(300)), 0.);
+        // A drag: every move is drawn at once.
+        let t1 = t0 + Duration::from_secs(1);
+        assert_eq!(slide.draw(300., t1), 300.);
+        assert_eq!(slide.draw(310., t1), 310.);
+        assert!(!slide.running(t1));
+    }
 
     #[test]
     fn tab_status_is_the_most_urgent_pane() {

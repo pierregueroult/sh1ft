@@ -178,6 +178,8 @@ pub struct WorkspaceWindow {
     motion: panes::PaneMotion,
     /// When the frame being drawn started: what every motion of that frame is read at.
     frame_time: Instant,
+    /// The sidebar's drawn width, which slides to [`WorkspaceWindow::sidebar_width`].
+    slide: sidebar::Slide,
     /// The window's width at the last layout, which the sidebar's drawn width depends on.
     viewport: f32,
     /// The prefix machine; None in the default keyboard mode.
@@ -270,6 +272,13 @@ impl SidebarDrag {
     }
 }
 
+/// `sidebar` shown, for the width it slides shut from.
+fn opened(sidebar: &SidebarPrefs) -> SidebarPrefs {
+    let mut open = sidebar.clone();
+    open.collapsed = false;
+    open
+}
+
 /// The sidebar's width on screen in a window `viewport` wide: its saved width, narrowed to
 /// leave the terminals room, 0 when collapsed.
 fn shown_width(sidebar: &SidebarPrefs, viewport: f32) -> f32 {
@@ -287,11 +296,8 @@ fn viewport_width(window: &Window) -> f32 {
 /// Where the terminals' area starts in the window: right of the sidebar (the main area's padding
 /// when it is collapsed), under the main area's padding, the top bar and a gap.
 fn center_origin_for(sidebar_width: f32) -> (f32, f32) {
-    let x = if sidebar_width > 0. {
-        sidebar_width
-    } else {
-        theme::MAIN_PAD
-    };
+    // Never under the padding: a sidebar sliding shut hands over to it without a jump.
+    let x = sidebar_width.max(theme::MAIN_PAD);
     (x, theme::MAIN_PAD + theme::TOP_BAR + theme::GAP)
 }
 
@@ -362,7 +368,8 @@ impl WorkspaceWindow {
         let focus = cx.focus_handle();
         focus.focus(window);
         let viewport = viewport_width(window);
-        let center = center_of(window, shown_width(&workspace.sidebar, viewport));
+        let width = shown_width(&workspace.sidebar, viewport);
+        let center = center_of(window, width);
         WorkspaceWindow {
             client,
             workspace,
@@ -389,6 +396,7 @@ impl WorkspaceWindow {
             sidebar_drag: None,
             motion: panes::PaneMotion::default(),
             frame_time: Instant::now(),
+            slide: sidebar::Slide::new(width),
             confirm: None,
             palette: None,
             palette_loads: Vec::new(),
@@ -1526,11 +1534,19 @@ impl WorkspaceWindow {
     /// Hides the sidebar, or shows it again at its last width; `ui.json` keeps the state.
     pub(crate) fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
         self.sidebar_drag = None;
+        self.arm_slide();
         self.workspace.sidebar.toggle_collapsed();
         if let Some(path) = &self.settings.ui_path {
             let _ = self.workspace.save(path);
         }
         cx.notify();
+    }
+
+    /// The sidebar's next change of width slides, or fades the panes under Reduce motion.
+    fn arm_slide(&mut self) {
+        if !self.motion.fade_instead() {
+            self.slide.arm();
+        }
     }
 
     /// What `ui.json` keeps.
@@ -1925,6 +1941,9 @@ impl WorkspaceWindow {
         let Some(drag) = self.sidebar_drag.take() else {
             return;
         };
+        if drag.to == sidebar::Drag::Hide {
+            self.arm_slide();
+        }
         let prefs = &mut self.workspace.sidebar;
         let changed = match drag.to {
             sidebar::Drag::Hide => {
@@ -2151,13 +2170,22 @@ impl Render for WorkspaceWindow {
             self.confirm = None;
         }
         let area = self.center_area();
+        // Drawn at the sliding width; the terminals take the final one from the start.
+        let drawn_width = self.slide.draw(sidebar_width, now);
+        let drawn = {
+            let center = center_of(window, drawn_width);
+            Rect {
+                w: f32::from(center.width) + theme::GAP,
+                ..area
+            }
+        };
         let arm = self.motion.take_arm();
         // Out of `self` while the body borrows the window to draw.
         let mut motion = std::mem::take(&mut self.motion);
         let body = match self.workspace.selected_tab() {
             Some(tab) => {
                 let frame = panes::Frame {
-                    drawn: area,
+                    drawn,
                     last: area,
                     arm,
                     now,
@@ -2180,7 +2208,7 @@ impl Render for WorkspaceWindow {
         };
         self.motion = motion;
         // Frames are asked for only while something moves: an idle window draws none.
-        if self.motion.running(now) {
+        if self.motion.running(now) || self.slide.running(now) {
             window.request_animation_frame();
         }
         let center = div()
@@ -2310,14 +2338,19 @@ impl Render for WorkspaceWindow {
             .bg(theme::backdrop(&c))
             .text_color(c.text)
             // Collapsed, the sidebar is not drawn and the main area takes its left padding.
-            .when(sidebar_width > 0., |root| {
+            .when(drawn_width > 0., |root| {
                 root.child(sidebar::sidebar(
                     sidebar::SidebarInput {
                         workspace: &self.workspace,
                         open: &self.workspace.sidebar,
                         notice,
                         keymap: &self.keymap,
-                        width: sidebar_width,
+                        width: if sidebar_width > 0. {
+                            sidebar_width
+                        } else {
+                            shown_width(&opened(&self.workspace.sidebar), self.viewport)
+                        },
+                        drawn: drawn_width,
                     },
                     cx,
                 ))
@@ -2328,7 +2361,7 @@ impl Render for WorkspaceWindow {
                     .min_w_0()
                     .h_full()
                     .flex()
-                    .when(sidebar_width == 0., |main| main.pl(px(theme::MAIN_PAD)))
+                    .pl(px((theme::MAIN_PAD - drawn_width).max(0.)))
                     .pt(px(theme::MAIN_PAD))
                     .pr(px(theme::MAIN_PAD))
                     .pb(px(theme::MAIN_PAD))

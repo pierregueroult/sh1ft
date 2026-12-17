@@ -58,6 +58,15 @@ impl PaneMotion {
         Some(arm)
     }
 
+    /// Under Reduce motion, a change that would move fades the panes instead: true then.
+    pub fn fade_instead(&mut self) -> bool {
+        if reduce_motion() {
+            self.fade += 1;
+            return true;
+        }
+        false
+    }
+
     /// Starts a frame of `tab` with the motion armed for it: another tab than last frame's snaps
     /// in and fades instead, its cards having no places to come from.
     pub fn begin(&mut self, tab: u64, arm: Option<Arm>) -> Option<Arm> {
