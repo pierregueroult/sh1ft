@@ -2195,3 +2195,27 @@ fn a_row_drop_moves_the_tasks_focused_pane_beside_the_target(cx: &mut TestAppCon
     });
     assert_eq!(window.read_with(cx, |w, _| leaves(w)), panes);
 }
+
+#[gpui::test]
+fn a_title_change_moves_no_pane(cx: &mut TestAppContext) {
+    let (iso, window, cx) = open(cx);
+    let (first, _second) = tab_split_right(cx, &window);
+    cx.run_until_parked();
+    let fades = window.read_with(cx, |w, _| w.pane_fades());
+    assert!(
+        iso.hc(&["send", &first, "printf '\\033]0;renamed-pane\\007'"])
+            .status
+            .success()
+    );
+    wait_until(cx, &window, "the pane takes its new title", |w, _| {
+        w.workspace()
+            .pane(&first)
+            .is_some_and(|p| p.title.contains("renamed-pane"))
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        window.read_with(cx, |w, _| w.pane_fades()),
+        fades,
+        "an event that leaves the layout as it was neither moves nor fades the panes"
+    );
+}

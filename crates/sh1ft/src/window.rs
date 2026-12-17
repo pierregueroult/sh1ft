@@ -31,7 +31,7 @@ use crate::core::{
 use crate::diff::view::DiffView;
 use crate::diff::{self, diff_leaf, diff_target};
 use crate::keymap::{Command, KeymapView, Prefix, PrefixOutcome};
-use crate::layout::{Dir, Direction, Rect};
+use crate::layout::{Dir, Direction, Layout, Rect};
 use crate::motion::Arm;
 use crate::palette::{self, Entry, Palette as PaletteState, Shown};
 use crate::panes::{self, DividerDrag};
@@ -138,6 +138,13 @@ pub struct CoreLaunch {
     pub bin: PathBuf,
     pub paths: CorePaths,
     pub env: HashMap<String, String>,
+}
+
+/// The state a change starts from: [`WorkspaceWindow::after_change`] saves and animates what
+/// differs.
+struct Before {
+    saved: Saved,
+    shown: Option<(u64, Layout, bool)>,
 }
 
 pub struct WorkspaceWindow {
@@ -724,7 +731,7 @@ impl WorkspaceWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<bool> {
-        let before = self.saved_state();
+        let before = self.before_change();
         let opened = self.workspace.open_diff(terminal)?;
         if !self.diffs.contains_key(terminal) {
             let status = self.workspace.pane(terminal).and_then(|p| p.status.clone());
@@ -1483,7 +1490,7 @@ impl WorkspaceWindow {
         if *event == sh1ft_hc::CoreEvent::Closed {
             return self.core_lost(generation, window, cx);
         }
-        let before = self.saved_state();
+        let before = self.before_change();
         // Without the API there is no token to drop: no list to keep.
         let panes_before: Vec<String> = if cx.has_global::<ApiTokens>() {
             self.workspace
@@ -1538,6 +1545,12 @@ impl WorkspaceWindow {
         self.after_change(before, window, cx);
     }
 
+    /// How many times the panes faded in at their place (tests: each a change of layout under
+    /// Reduce motion).
+    pub fn pane_fades(&self) -> u64 {
+        self.motion.fades()
+    }
+
     /// The tasks the sidebar draws, by id, top to bottom.
     pub fn sidebar_rows(&self) -> Vec<u64> {
         sidebar::drawn(&self.workspace, &self.workspace.sidebar)
@@ -1584,12 +1597,31 @@ impl WorkspaceWindow {
         self.workspace.saved()
     }
 
+    /// What a change is measured against: what `ui.json` keeps, and the panes shown.
+    fn before_change(&self) -> Before {
+        Before {
+            saved: self.saved_state(),
+            shown: self.shown_layout(),
+        }
+    }
+
+    /// The selected task's panes as laid out: its id, its tree, whether one fills it.
+    fn shown_layout(&self) -> Option<(u64, Layout, bool)> {
+        self.workspace
+            .selected_tab()
+            .map(|t| (t.id, t.layout.clone(), t.zoomed))
+    }
+
     /// Gives the selected tab's panes their views, focuses the focused one, dims the others,
     /// saves what changed, redraws.
-    fn after_change(&mut self, before: Saved, window: &mut Window, cx: &mut Context<Self>) {
-        // A change of layout eases into place; a window resize or a divider drag never comes
-        // here, so they stay live.
-        self.motion.arm(Arm::PANES);
+    fn after_change(&mut self, before: Before, window: &mut Window, cx: &mut Context<Self>) {
+        // A change of layout eases into place. A core event that leaves it as it was (a title,
+        // a status, a size) arms nothing: during a divider drag or a window resize, which never
+        // come here, it would make the cards lag behind, and under Reduce motion fade them.
+        if self.shown_layout() != before.shown {
+            self.motion.arm(Arm::PANES);
+        }
+        let before = before.saved;
         let viewless: Vec<String> = self
             .workspace
             .selected_tab()
@@ -2191,7 +2223,7 @@ impl WorkspaceWindow {
         cx: &mut Context<Self>,
         select: impl FnOnce(&mut Workspace),
     ) {
-        let before = self.saved_state();
+        let before = self.before_change();
         select(&mut self.workspace);
         self.after_change(before, window, cx);
     }

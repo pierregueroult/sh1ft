@@ -38,6 +38,12 @@ pub(crate) struct PaneMotion {
 }
 
 impl PaneMotion {
+    /// How many times the panes faded in at their place: once per change under Reduce motion,
+    /// and on each switch of task.
+    pub fn fades(&self) -> u64 {
+        self.fade
+    }
+
     /// Asks the next frame to ease toward the new layout; the first arm of a frame wins.
     pub fn arm(&mut self, arm: Arm) {
         if self.armed.is_none() {
