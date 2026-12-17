@@ -1,10 +1,17 @@
 //! The selected task's panes in motion: where each card and the focus ring are drawn while the
 //! layout they head for has already changed.
 
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 use std::time::Instant;
 
-use crate::layout::Rect;
+use crate::layout::{Dir, Rect};
 use crate::motion::{Arm, Tracks};
+
+/// Each shelf chip's bounds at the last paint, by its pane, in window coordinates: where a
+/// minimized pane flies to, and where a restored one comes from.
+pub(crate) type ChipBounds = Rc<RefCell<HashMap<String, Rect>>>;
 
 #[derive(Default)]
 pub(crate) struct PaneMotion {
@@ -18,8 +25,18 @@ pub(crate) struct PaneMotion {
     pub tab: Option<u64>,
     /// The pane focused last frame: the ring moves only when the focus does.
     pub focused: Option<String>,
-    /// Bumped for every change drawn as a fade instead of a movement (Reduce motion).
+    /// Bumped for every change drawn as a fade instead of a movement: another task shown, or
+    /// any change under Reduce motion.
     pub fade: u64,
+    /// Cards that left the layout for the shelf, flying to their chip, by their pane.
+    pub flights: Tracks<Rect>,
+    /// Cards on their way in, which fade in as they come.
+    pub entered: HashSet<String>,
+    /// The shelf's panes last frame: a pane back from there comes from its chip.
+    pub chips_seen: Vec<String>,
+    pub chip_bounds: ChipBounds,
+    /// The panes area's top left corner in the window, at the last paint.
+    pub panes_origin: Rc<Cell<(f32, f32)>>,
 }
 
 impl PaneMotion {
@@ -41,9 +58,77 @@ impl PaneMotion {
         Some(arm)
     }
 
+    /// Starts a frame of `tab` with the motion armed for it: another tab than last frame's snaps
+    /// in and fades instead, its cards having no places to come from.
+    pub fn begin(&mut self, tab: u64, arm: Option<Arm>) -> Option<Arm> {
+        if self.tab == Some(tab) {
+            return arm;
+        }
+        let first = self.tab.is_none();
+        self.tab = Some(tab);
+        self.cards.clear();
+        self.ring.clear();
+        self.flights.clear();
+        self.entered.clear();
+        if !first {
+            self.fade += 1;
+        }
+        None
+    }
+
     /// Something still moves: the window asks for another frame only then.
     pub fn running(&self, now: Instant) -> bool {
-        self.cards.running(now) || self.ring.running(now)
+        self.cards.running(now) || self.ring.running(now) || self.flights.running(now)
+    }
+
+    /// How opaque a card is: one on its way in fades in, one flying to the shelf fades out.
+    pub fn opacity(&self, leaf: &str, now: Instant) -> f32 {
+        if let Some(flight) = self.flights.get(leaf) {
+            return 1. - flight.progress(now);
+        }
+        match self.cards.get(leaf) {
+            Some(card) if self.entered.contains(leaf) => card.progress(now),
+            _ => 1.,
+        }
+    }
+
+    /// How opaque the chip of a pane flying to the shelf is: it shows over the flight's last
+    /// third, as the card lands. `None` once nothing flies to it.
+    pub fn landing(&self, leaf: &str, now: Instant) -> Option<f32> {
+        let flight = self.flights.get(leaf).filter(|f| f.running(now))?;
+        Some(((flight.progress(now) - 2. / 3.) * 3.).clamp(0., 1.))
+    }
+
+    /// A chip's bounds, from the panes area's top left corner at `origin` in the window.
+    pub fn chip_rect(&self, leaf: &str, origin: (f32, f32)) -> Option<Rect> {
+        let bounds = self.chip_bounds.borrow();
+        let r = bounds.get(leaf)?;
+        Some(Rect {
+            x: r.x - origin.0,
+            y: r.y - origin.1,
+            ..*r
+        })
+    }
+}
+
+/// Where a new pane grows from: the edge it shares with the pane it split, at no width (or no
+/// height), on its leading side when it came second, its trailing side when first. `sibling` is
+/// [`crate::layout::Layout::sibling`]'s direction and side; a lone pane has none.
+pub(crate) fn grow_from(target: Rect, sibling: Option<(Dir, bool)>) -> Rect {
+    match sibling {
+        None => target,
+        Some((Dir::Row, true)) => Rect { w: 0., ..target },
+        Some((Dir::Row, false)) => Rect {
+            x: target.x + target.w,
+            w: 0.,
+            ..target
+        },
+        Some((Dir::Column, true)) => Rect { h: 0., ..target },
+        Some((Dir::Column, false)) => Rect {
+            y: target.y + target.h,
+            h: 0.,
+            ..target
+        },
     }
 }
 
@@ -60,6 +145,60 @@ fn reduce_motion() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const R: Rect = Rect {
+        x: 100.,
+        y: 0.,
+        w: 100.,
+        h: 100.,
+    };
+
+    #[test]
+    fn a_second_child_grows_from_its_left_edge() {
+        let from = grow_from(R, Some((Dir::Row, true)));
+        assert_eq!(from, Rect { w: 0., ..R });
+    }
+
+    #[test]
+    fn a_first_child_grows_from_its_right_edge() {
+        let from = grow_from(R, Some((Dir::Row, false)));
+        assert_eq!(
+            from,
+            Rect {
+                x: 200.,
+                w: 0.,
+                ..R
+            }
+        );
+    }
+
+    #[test]
+    fn a_column_child_grows_from_its_top_edge() {
+        let from = grow_from(R, Some((Dir::Column, true)));
+        assert_eq!(from, Rect { h: 0., ..R });
+    }
+
+    #[test]
+    fn a_lone_pane_grows_from_nowhere_but_its_place() {
+        assert_eq!(grow_from(R, None), R);
+    }
+
+    #[test]
+    fn a_new_tab_snaps_its_panes_in() {
+        let now = Instant::now();
+        let mut m = PaneMotion::default();
+        assert_eq!(
+            m.begin(1, Some(Arm::PANES)),
+            None,
+            "the first tab drawn snaps"
+        );
+        m.cards.drive("a", R, now, None);
+        assert_eq!(m.begin(1, Some(Arm::PANES)), Some(Arm::PANES));
+        let fade = m.fade;
+        assert_eq!(m.begin(2, Some(Arm::PANES)), None);
+        assert!(m.cards.is_empty(), "the last tab's cards are forgotten");
+        assert_eq!(m.fade, fade + 1, "the new tab fades in");
+    }
 
     #[test]
     fn the_first_arm_of_a_frame_wins() {

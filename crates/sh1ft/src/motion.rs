@@ -196,6 +196,16 @@ impl<T: Lerp> Tracks<T> {
         self.map.get(key)
     }
 
+    /// The keys tracked, in no order.
+    pub fn keys(&self) -> impl Iterator<Item = &str> {
+        self.map.keys().map(String::as_str)
+    }
+
+    /// Forgets the tracks whose tween is over.
+    pub fn retain_running(&mut self, now: Instant) {
+        self.map.retain(|_, tween| tween.running(now));
+    }
+
     pub fn len(&self) -> usize {
         self.map.len()
     }

@@ -176,6 +176,8 @@ pub struct WorkspaceWindow {
     sidebar_drag: Option<SidebarDrag>,
     /// Where the selected task's cards are drawn while they move to their layout.
     motion: panes::PaneMotion,
+    /// When the frame being drawn started: what every motion of that frame is read at.
+    frame_time: Instant,
     /// The window's width at the last layout, which the sidebar's drawn width depends on.
     viewport: f32,
     /// The prefix machine; None in the default keyboard mode.
@@ -386,6 +388,7 @@ impl WorkspaceWindow {
             dragging: None,
             sidebar_drag: None,
             motion: panes::PaneMotion::default(),
+            frame_time: Instant::now(),
             confirm: None,
             palette: None,
             palette_loads: Vec::new(),
@@ -1377,6 +1380,11 @@ impl WorkspaceWindow {
     /// The selected tab's layout area, from the center's top left corner. It reaches half a gap
     /// past each edge: every pane gives up half a gap on each side (`panes::card`), so the outer
     /// cards line up with the center's edges and two neighbors sit a whole gap apart.
+    /// The panes' motion and the time of the frame being drawn, for the shelf chips.
+    pub(crate) fn pane_motion(&self) -> (&panes::PaneMotion, Instant) {
+        (&self.motion, self.frame_time)
+    }
+
     pub(crate) fn center_area(&self) -> Rect {
         let half = theme::GAP / 2.;
         Rect {
@@ -2130,6 +2138,8 @@ impl Focusable for WorkspaceWindow {
 
 impl Render for WorkspaceWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let now = std::time::Instant::now();
+        self.frame_time = now;
         let c = theme::current(cx);
         self.viewport = viewport_width(window);
         let sidebar_width = self.sidebar_width();
@@ -2141,7 +2151,6 @@ impl Render for WorkspaceWindow {
             self.confirm = None;
         }
         let area = self.center_area();
-        let now = std::time::Instant::now();
         let arm = self.motion.take_arm();
         // Out of `self` while the body borrows the window to draw.
         let mut motion = std::mem::take(&mut self.motion);
@@ -2166,7 +2175,8 @@ impl Render for WorkspaceWindow {
                 .justify_center()
                 .text_size(px(theme::TEXT_BODY))
                 .text_color(c.muted)
-                .child("Press ⌘T to open a terminal"),
+                .child("Press ⌘T to open a terminal")
+                .into_any_element(),
         };
         self.motion = motion;
         // Frames are asked for only while something moves: an idle window draws none.
