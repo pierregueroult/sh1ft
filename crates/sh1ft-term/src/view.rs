@@ -845,7 +845,7 @@ impl Render for TerminalView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (cell_w, line_h) = metrics(window, cx);
         self.cell = (cell_w, line_h);
-        // The element paints the translucent default background; the div stays clear.
+        // The element paints the default background; the div stays clear.
         let background = gpui::transparent_black();
         div()
             .size_full()

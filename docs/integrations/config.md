@@ -44,7 +44,7 @@ applies nothing; the other files still apply.
   "font": { "family": "JetBrains Mono", "size": 14, "line_height": 2 },
   "theme": { "mode": "system", "light": "catppuccin-latte", "dark": "catppuccin-macchiato" },
   "colors": { "background": "#1e1e2e", "palette": { "1": "#ff5555" } },
-  "window": { "opacity": 0.75, "background": "glass", "padding": [10, 8] },
+  "window": { "padding": [10, 8] },
   "cursor": { "style": "bar", "blink": true, "opacity": 0.8 },
   "clipboard": { "copy_on_select": true, "osc52_write": true, "paste_protection": true },
   "scrollback_lines": 10000,
@@ -59,9 +59,7 @@ applies nothing; the other files still apply.
 | `font.line_height` | `0` | Points to add to each line, or a percentage such as `"10%"` |
 | `theme` | `sh1ft-light` / `sh1ft-dark` | A name, or `{ mode, light, dark }`; `mode` is `system` (follows macOS), `light` or `dark` |
 | `colors` | none | `background`, `foreground`, `cursor`, `selection_background`, `selection_foreground`, and `palette` by index (`"0"` to `"255"`), over the theme |
-| `window.opacity` | `1` | 0 to 1 |
-| `window.background` | `opaque` | Under a translucent background: `opaque`, `blur`, `glass`, `glass_clear`. The glass ones put real Liquid Glass (macOS 26) under each terminal card, tinted with the theme background at `window.opacity`; below 1 only |
-| `window.padding` | `[8, 6]` | `[horizontal, vertical]` points, 0 to 200 |
+| `window.padding` | `[8, 6]` | `[horizontal, vertical]` points, 0 to 200. Terminals are always opaque: the retired `window.opacity` and `window.background` are ignored, with a problem each while they stay in the file |
 | `cursor.style` | `block` | `block`, `bar`, `underline` |
 | `cursor.blink`, `cursor.opacity` | `true`, `1` | |
 | `clipboard.copy_on_select` | `false` | Copies the selection to the clipboard |

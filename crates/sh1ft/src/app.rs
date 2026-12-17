@@ -89,12 +89,6 @@ impl Root {
             crate::appearance::set_dark(cx, crate::appearance::is_dark(window.appearance()));
         })
         .detach();
-        // A reload can turn the window translucent or opaque.
-        cx.observe_global_in::<crate::appearance::ConfigState>(window, |_, window, cx| {
-            let config = &cx.global::<crate::appearance::ConfigState>().config;
-            window.set_background_appearance(crate::appearance::window_background(config));
-        })
-        .detach();
         cx.observe_window_activation(window, |_, window, cx| {
             if window.is_window_active() {
                 crate::appearance::reload(cx, false);
@@ -244,8 +238,7 @@ impl Render for Root {
                 .items_center()
                 .justify_center()
                 .p_8()
-                // No glass behind this screen: under Liquid Glass, `c.glass` is clear.
-                .bg(if c.glass.a > 0. { c.glass } else { c.surface })
+                .bg(c.glass)
                 .text_size(gpui::px(crate::theme::TEXT_BODY))
                 .text_color(c.muted)
                 .child(text)

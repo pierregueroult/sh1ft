@@ -142,13 +142,8 @@ Not covered yet: IME, grapheme clusters under mode 2027.
 
 ## Window look
 
-- `window.set_background_appearance` follows the config: `Opaque`, `Transparent` with
-  `background-opacity` below 1, `Blurred` with `background-blur` as well.
-- Liquid Glass (`macos::GlassLayer`): one `NSGlassEffectView` per terminal card, added below
-  GPUI's `NSView` (`addSubview:positioned:relativeTo:`, from `raw-window-handle`) and moved to the
-  cards' frames on every render. The glass carries the theme background as its tint, so the
-  terminal paints none. An `NSBox` veil over it while the window is inactive keeps text readable,
-  as Ghostty does.
+- The window background is always `WindowBackgroundAppearance::Opaque` and each terminal paints
+  its own opaque background: no transparency, blur or Liquid Glass behind the terminals.
 - The sidebar rows' ages move on a `background_executor().timer` loop (`AGE_TICK`) that runs
   only while the window is active; no GPUI animation element is used.
 - Hiding the pointer while typing is not done: GPUI 0.2.2 has `CursorStyle::None`

@@ -193,8 +193,7 @@ impl Element for TerminalElement {
                 origin.y + line_h * row as f32,
             )
         };
-        let mut background = hsla(frame.background);
-        background.a = frame.appearance.background_opacity;
+        let background = hsla(frame.background);
         // The top edge meets the pane's bar: only the bottom corners round.
         let radius = px(frame.corner_radius);
         let corners = gpui::Corners {

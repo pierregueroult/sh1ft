@@ -76,7 +76,7 @@ fn mix(from: Rgb, to: Rgb, t: f32) -> Rgb {
 /// The chrome's colors for one terminal appearance.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Chrome {
-    /// The terminal background, at the glass alpha: what panels sit on.
+    /// The terminal background: what panels sit on.
     pub glass: Hsla,
     pub surface: Hsla,
     pub hairline: Hsla,
@@ -88,7 +88,6 @@ pub struct Chrome {
     pub text: Hsla,
     pub muted: Hsla,
     pub accent: Hsla,
-    pub glass_alpha: f32,
     palette: [Hsla; 9],
 }
 
@@ -131,8 +130,6 @@ impl Chrome {
 /// The spec's mixes of the foreground into the background.
 pub fn chrome(a: &Appearance) -> Chrome {
     let (bg, fg) = (a.background, a.foreground);
-    let mut glass = hsla(bg);
-    glass.a = a.background_opacity;
     let mut muted = hsla(fg);
     muted.a = 0.55;
     let mut palette = [Hsla::default(); 9];
@@ -140,7 +137,7 @@ pub fn chrome(a: &Appearance) -> Chrome {
         *slot = hsla(color);
     }
     Chrome {
-        glass,
+        glass: hsla(bg),
         surface: hsla(mix(bg, fg, 0.04)),
         hairline: hsla(mix(bg, fg, 0.08)),
         hover: hsla(mix(bg, fg, 0.06)),
@@ -150,7 +147,6 @@ pub fn chrome(a: &Appearance) -> Chrome {
         text: hsla(fg),
         muted,
         accent: hsla(a.palette[4]),
-        glass_alpha: a.background_opacity,
         palette,
     }
 }
@@ -161,23 +157,20 @@ pub fn current(cx: &App) -> Chrome {
 }
 
 /// The window's own color, under the sidebar and around the terminals (shadcn's
-/// `bg-sidebar`): solid, so only the terminals show the desktop through.
+/// `bg-sidebar`).
 pub fn backdrop(c: &Chrome) -> Hsla {
     c.surface
 }
 
-/// Text on the accent: the terminal background made opaque, whatever the glass alpha
-/// (`Hsla::opacity` scales the alpha, it never raises it).
+/// Text on the accent: the terminal background.
 pub fn on_accent(c: &Chrome) -> Hsla {
-    c.glass.alpha(1.)
+    c.glass
 }
 
-/// A floating panel: glass, radius, hairline. No shadow: sh1ft draws none.
+/// A floating panel: surface, radius, hairline. No shadow: sh1ft draws none.
 pub fn overlay(c: &Chrome) -> Div {
-    let mut fill = c.surface;
-    fill.a = c.glass_alpha.max(0.92);
     div()
-        .bg(fill)
+        .bg(c.surface)
         .rounded(px(RADIUS))
         .border_1()
         .border_color(c.hairline)
@@ -232,20 +225,6 @@ mod tests {
     fn light_theme_mixes_toward_dark() {
         let c = chrome(&appearance(WHITE, BLACK));
         assert!((c.surface.l - 0.96).abs() < 0.005, "{:?}", c.surface);
-    }
-
-    #[test]
-    fn glass_follows_the_background_opacity() {
-        let mut a = appearance(BLACK, WHITE);
-        a.background_opacity = 0.75;
-        assert_eq!(chrome(&a).glass_alpha, 0.75);
-    }
-
-    #[test]
-    fn text_on_the_accent_stays_opaque_on_clear_glass() {
-        let mut a = appearance(BLACK, WHITE);
-        a.background_opacity = 0.2;
-        assert_eq!(on_accent(&chrome(&a)).a, 1.);
     }
 
     #[test]

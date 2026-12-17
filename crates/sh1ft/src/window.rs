@@ -164,9 +164,6 @@ pub struct WorkspaceWindow {
     held: crate::awake::Hold,
     #[cfg(target_os = "macos")]
     sleep: crate::macos::SleepHold,
-    /// The Liquid Glass under the terminal cards, when the config asks for it.
-    #[cfg(target_os = "macos")]
-    glass: crate::macos::GlassLayer,
     /// Redraws the agents' ages now and then, while the agents view shows.
     clock: Option<gpui::Task<()>>,
     /// The center's size at the last render: where the selected tab's panes are laid out.
@@ -373,8 +370,6 @@ impl WorkspaceWindow {
             held: crate::awake::Hold::default(),
             #[cfg(target_os = "macos")]
             sleep: crate::macos::SleepHold::default(),
-            #[cfg(target_os = "macos")]
-            glass: Default::default(),
             clock: None,
             center,
             dragging: None,
@@ -1352,44 +1347,6 @@ impl WorkspaceWindow {
             .collect()
     }
 
-    /// Puts the Liquid Glass under the cards, or takes it away when the config has none.
-    #[cfg(target_os = "macos")]
-    fn sync_glass(&mut self, window: &Window, holes: &[Rect], cx: &App) {
-        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-        let config = cx.try_global::<ConfigState>().map(|state| &state.config);
-        let glass = config.and_then(crate::appearance::glass);
-        let (Some(config), Some(glass)) = (config, glass) else {
-            self.glass.clear();
-            return;
-        };
-        let Ok(handle) = HasWindowHandle::window_handle(window) else {
-            return;
-        };
-        let RawWindowHandle::AppKit(handle) = handle.as_raw() else {
-            return;
-        };
-        let style = match glass {
-            sh1ft_config::Glass::Regular => 0,
-            sh1ft_config::Glass::Clear => 1,
-        };
-        let cards: Vec<[f64; 4]> = holes
-            .iter()
-            .map(|r| [r.x, r.y, r.w, r.h].map(f64::from))
-            .collect();
-        let background = cx
-            .try_global::<sh1ft_term::Appearance>()
-            .map(|a| a.background)
-            .unwrap_or_default();
-        self.glass.sync(
-            handle.ns_view.as_ptr().cast(),
-            &cards,
-            style,
-            crate::appearance::glass_tint(config, background),
-            window.is_window_active(),
-            f64::from(theme::PANE_RADIUS),
-        );
-    }
-
     /// A pane's bounds in the window, as last laid out.
     pub fn pane_rect(&self, address: &str) -> Option<Bounds<Pixels>> {
         let r = self.pane_area(address)?;
@@ -2013,8 +1970,6 @@ impl Render for WorkspaceWindow {
         self.update_awake();
         self.update_clock(window.is_window_active(), cx);
         let holes = self.holes();
-        #[cfg(target_os = "macos")]
-        self.sync_glass(window, &holes, cx);
         div()
             .id("workspace")
             .track_focus(&self.focus)
@@ -2117,7 +2072,7 @@ impl Render for WorkspaceWindow {
             .flex()
             .flex_row()
             .text_color(c.text)
-            // The window's color everywhere but under the terminals, which show the desktop.
+            // The window's color everywhere but under the terminal cards, which paint their own.
             .child(backdrop(theme::backdrop(&c), holes))
             .child(sidebar::sidebar(
                 sidebar::SidebarInput {

@@ -5,8 +5,8 @@ use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 
 use sh1ft_config::{
-    BindAction, CellAdjust, CopyOnSelect, CursorStyle, Glass, KeymapMode, Rgb, Sources,
-    ThemeChoice, Trigger, changed, load, resolve_theme, schema,
+    BindAction, CellAdjust, CopyOnSelect, CursorStyle, KeymapMode, Rgb, Sources, ThemeChoice,
+    Trigger, changed, load, resolve_theme, schema,
 };
 
 struct Home {
@@ -47,7 +47,7 @@ const SETTINGS: &str = r##"{
   "font": { "family": "JetBrains Mono", "size": 14, "line_height": "10%" },
   "theme": { "mode": "system", "light": "catppuccin-latte", "dark": "catppuccin-mocha" },
   "colors": { "background": "#1e1e2e", "palette": { "1": "#ff0000" } },
-  "window": { "opacity": 0.8, "background": "glass", "padding": [10, 4] },
+  "window": { "padding": [10, 4] },
   "cursor": { "style": "bar", "blink": false, "opacity": 0.5 },
   "clipboard": { "copy_on_select": true, "osc52_write": false, "paste_protection": false },
   "scrollback_lines": 20000,
@@ -60,7 +60,6 @@ fn no_files_give_the_defaults() {
     assert!(config.problems.is_empty(), "{:?}", config.problems);
     assert_eq!(config.font_size, 13.);
     assert_eq!(config.keymap, KeymapMode::Default);
-    assert_eq!(config.glass, None);
 }
 
 #[test]
@@ -81,9 +80,6 @@ fn settings_apply_over_defaults() {
     );
     assert_eq!(config.overrides.background, Some(Rgb(0x1e, 0x1e, 0x2e)));
     assert_eq!(config.overrides.palette[1], Some(Rgb(0xff, 0, 0)));
-    assert_eq!(config.background_opacity, 0.8);
-    assert!(config.blur);
-    assert_eq!(config.glass, Some(Glass::Regular));
     assert_eq!(config.padding, (10., 4.));
     assert_eq!(config.cursor.style, CursorStyle::Bar);
     assert!(!config.cursor.blink);
@@ -98,20 +94,28 @@ fn settings_apply_over_defaults() {
 }
 
 #[test]
-fn window_backgrounds() {
-    let background = |value: &str| {
-        let home = Home::new();
-        home.write(
-            "settings.json",
-            &format!(r#"{{"window": {{"opacity": 0.9, "background": "{value}"}}}}"#),
-        );
-        let config = home.load();
-        (config.blur, config.glass)
-    };
-    assert_eq!(background("opaque"), (false, None));
-    assert_eq!(background("blur"), (true, None));
-    assert_eq!(background("glass"), (true, Some(Glass::Regular)));
-    assert_eq!(background("glass_clear"), (true, Some(Glass::Clear)));
+fn old_window_keys_are_reported_and_ignored() {
+    let home = Home::new();
+    home.write(
+        "settings.json",
+        r#"{ "window": { "opacity": 0.75, "background": "glass", "padding": [10, 8] },
+             "font": { "size": 15 } }"#,
+    );
+    let config = home.load();
+    assert_eq!(config.padding, (10., 8.));
+    assert_eq!(config.font_size, 15.);
+    let messages = messages(&config);
+    assert!(
+        messages
+            .iter()
+            .any(|m| m.starts_with("window.opacity is no longer supported"))
+    );
+    assert!(
+        messages
+            .iter()
+            .any(|m| m.starts_with("window.background is no longer supported"))
+    );
+    assert_eq!(messages.len(), 2, "{messages:?}");
 }
 
 #[test]
@@ -195,16 +199,16 @@ fn out_of_range_values_are_problems() {
     let home = Home::new();
     home.write(
         "settings.json",
-        r#"{"font": {"size": 300}, "window": {"opacity": 2}, "scrollback_lines": 5}"#,
+        r#"{"font": {"size": 300}, "window": {"padding": [8, 300]}, "scrollback_lines": 5}"#,
     );
     let config = home.load();
     assert_eq!(config.font_size, 13.);
-    assert_eq!(config.background_opacity, 1.);
+    assert_eq!(config.padding, (8., 6.));
     assert_eq!(config.scrollback_lines, 10_000);
     let problems = messages(&config);
     assert_eq!(problems.len(), 3, "{problems:?}");
     assert!(problems.iter().any(|p| p.starts_with("font.size")));
-    assert!(problems.iter().any(|p| p.starts_with("window.opacity")));
+    assert!(problems.iter().any(|p| p.starts_with("window.padding")));
 }
 
 #[test]

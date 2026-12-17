@@ -187,14 +187,6 @@ impl Sources {
     }
 }
 
-/// The two Liquid Glass styles macOS offers.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Glass {
-    Regular,
-    /// More transparent.
-    Clear,
-}
-
 #[derive(Debug, Clone, PartialEq)]
 pub struct Config {
     pub font_family: Option<String>,
@@ -203,10 +195,6 @@ pub struct Config {
     pub theme: ThemeChoice,
     /// Colors set in the config itself, over the theme.
     pub overrides: Colors,
-    pub background_opacity: f32,
-    pub blur: bool,
-    /// macOS 26's Liquid Glass behind the terminals (`window.background`).
-    pub glass: Option<Glass>,
     /// Horizontal and vertical padding around the grid, in points.
     pub padding: (f32, f32),
     pub cursor: CursorConfig,
@@ -235,9 +223,6 @@ impl Default for Config {
                 dark: "sh1ft-dark".into(),
             },
             overrides: Colors::default(),
-            background_opacity: 1.,
-            blur: false,
-            glass: None,
             padding: (8., 6.),
             cursor: CursorConfig {
                 style: CursorStyle::Block,
@@ -264,8 +249,11 @@ pub fn load(sources: &Sources) -> Config {
     let mut config = Config::default();
     let mut files = Vec::new();
     let settings_path = sources.settings();
-    if let Some(value) = read_json(&settings_path, &mut files, &mut config.problems) {
-        let (read, mut messages) = lenient::read::<settings::Settings>(value);
+    if let Some(mut value) = read_json(&settings_path, &mut files, &mut config.problems) {
+        let mut messages = Vec::new();
+        settings::drop_retired(&mut value, &mut messages);
+        let (read, unread) = lenient::read::<settings::Settings>(value);
+        messages.extend(unread);
         settings::apply(read, &mut config, &mut messages);
         problems_in(&settings_path, messages, &mut config.problems);
     }

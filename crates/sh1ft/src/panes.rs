@@ -210,8 +210,8 @@ pub(crate) fn body(
             }))
             .child(bar)
             .child(content)
-            // The ring sits over the terminal: under a border of its own, the desktop would show
-            // through the border's ring.
+            // The ring sits over the terminal: under a border of its own, the window's backdrop
+            // would show through the border's ring.
             .child(ring)
     });
     let panes: Vec<_> = panes.collect();
