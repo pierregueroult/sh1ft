@@ -159,6 +159,13 @@ Not covered yet: IME, grapheme clusters under mode 2027.
 
 ## Window look
 
+- The palette draws over a scrim covering the whole window (`#0A090E` at 55% on a dark theme,
+  `text` at 22% on a light one, the side read from the chrome: card darker than text). The
+  launcher shows at most 8 rows and moves that window with the selection
+  (`palette/view.rs`, `lines`), so it needs no scroll handle; a group's header shows above its
+  first row in view and never counts as a row, so the highlighted row is the one `enter` runs.
+  GPUI does not clip children to a rounded parent: the footer rounds its own bottom corners.
+
 - The window background is always `WindowBackgroundAppearance::Opaque` and each terminal paints
   its own opaque background: no transparency, blur or Liquid Glass behind the terminals.
 - The sidebar rows' ages move on a `background_executor().timer` loop (`AGE_TICK`) that runs

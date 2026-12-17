@@ -883,6 +883,70 @@ fn palette_escape_closes_without_typing_into_the_pane(cx: &mut TestAppContext) {
     assert!(!window.read_with(cx, |w, cx| screen(w, cx, &address).contains("zzz")));
 }
 
+/// `Tab` on a task scopes the palette to it; `escape` leaves the scope first, then closes.
+#[gpui::test]
+fn palette_tab_scopes_and_escape_unscopes(cx: &mut TestAppContext) {
+    let (_iso, window, cx) = open(cx);
+    cx.dispatch_action(NewTab);
+    wait_until(cx, &window, "a first task", |w, _| {
+        w.selected_view().is_some()
+    });
+    let task = window.read_with(cx, |w, _| w.workspace().tabs[0].id);
+    cx.dispatch_action(sh1ft::window::Palette);
+    cx.simulate_keystrokes("tab");
+    window.read_with(cx, |w, _| {
+        assert!(w.palette_open());
+        assert_eq!(w.palette_scope(), Some(task));
+    });
+    cx.simulate_keystrokes("escape");
+    window.read_with(cx, |w, _| {
+        assert!(w.palette_open(), "escape leaves the scope, not the palette");
+        assert_eq!(w.palette_scope(), None);
+    });
+    cx.simulate_keystrokes("escape");
+    assert!(!window.read_with(cx, |w, _| w.palette_open()));
+}
+
+/// `backspace` edits a scoped query, and on an empty one goes back to everything.
+#[gpui::test]
+fn palette_backspace_leaves_the_scope_on_an_empty_query(cx: &mut TestAppContext) {
+    let (_iso, window, cx) = open(cx);
+    cx.dispatch_action(NewTab);
+    wait_until(cx, &window, "a first task", |w, _| {
+        w.selected_view().is_some()
+    });
+    let task = window.read_with(cx, |w, _| w.workspace().tabs[0].id);
+    cx.dispatch_action(sh1ft::window::Palette);
+    cx.simulate_keystrokes("tab d backspace");
+    window.read_with(cx, |w, _| {
+        assert_eq!(w.palette_query(), Some(""));
+        assert_eq!(w.palette_scope(), Some(task), "a typed letter goes first");
+    });
+    cx.simulate_keystrokes("backspace");
+    window.read_with(cx, |w, _| {
+        assert!(w.palette_open());
+        assert_eq!(w.palette_scope(), None);
+    });
+}
+
+/// `cmd-enter` starts a task from the query wherever the selection is.
+#[gpui::test]
+fn palette_cmd_enter_starts_a_task_from_anywhere(cx: &mut TestAppContext) {
+    let (_iso, window, cx) = open(cx);
+    cx.dispatch_action(NewTab);
+    wait_until(cx, &window, "a first task", |w, _| {
+        w.selected_view().is_some()
+    });
+    cx.dispatch_action(sh1ft::window::Palette);
+    cx.simulate_keystrokes("s p l i t");
+    cx.simulate_keystrokes("cmd-enter");
+    assert!(!window.read_with(cx, |w, _| w.palette_open()));
+    wait_until(cx, &window, "a second task", |w, _| {
+        w.workspace().tabs.len() == 2
+    });
+    assert_eq!(window.read_with(cx, |w, _| leaves(w).len()), 1, "no split");
+}
+
 /// While the palette is open, bound keys do nothing behind it: no paste, no closed pane.
 #[gpui::test]
 fn palette_blocks_bound_keys_behind_it(cx: &mut TestAppContext) {

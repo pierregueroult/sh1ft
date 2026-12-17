@@ -1059,6 +1059,14 @@ impl WorkspaceWindow {
         }
     }
 
+    /// The task the launcher is scoped to, after `Tab` on its row.
+    pub fn palette_scope(&self) -> Option<u64> {
+        match &self.palette {
+            Some(Shown::Commands(p)) => p.scope(),
+            _ => None,
+        }
+    }
+
     fn open_palette(&mut self, cx: &mut Context<Self>) {
         let defaults = sh1ft_config::Config::default();
         let state = cx.try_global::<ConfigState>();
@@ -1143,9 +1151,24 @@ impl WorkspaceWindow {
             return;
         };
         match key.key.as_str() {
-            "escape" => return self.close_palette(window, cx),
+            // A scoped list goes back to everything; only then does `escape` close.
+            "escape" => {
+                if !p.back() {
+                    return self.close_palette(window, cx);
+                }
+            }
+            "tab" if !(m.control || m.alt || m.platform || m.shift) => p.tab(),
             "enter" => {
-                let chosen = p.chosen().cloned();
+                // `cmd-enter` runs the start row from anywhere in the list.
+                let chosen = if m.platform {
+                    match p.start_row() {
+                        Some(start) => Some(start.clone()),
+                        // No start row (a blank query, a scope, `+ Add`): nothing to run.
+                        None => return,
+                    }
+                } else {
+                    p.chosen().cloned()
+                };
                 self.palette = None;
                 self.refocus(window, cx);
                 if let Some(entry) = chosen {
@@ -1158,7 +1181,12 @@ impl WorkspaceWindow {
             "down" => p.move_by(1),
             "p" if m.control => p.move_by(-1),
             "n" if m.control => p.move_by(1),
-            "backspace" => p.backspace(),
+            // On an empty query a scoped list goes back to everything first.
+            "backspace" => {
+                if !(p.query.is_empty() && p.back()) {
+                    p.backspace();
+                }
+            }
             "space" if !(m.control || m.alt || m.platform) => p.type_text(" "),
             _ => {
                 if let Some(text) = palette::typed(key) {
@@ -2088,7 +2116,14 @@ impl Render for WorkspaceWindow {
                 crate::hints::corner(chip, hints, &c)
             }))
             .children(self.banner.as_ref().map(|b| diff::mr::banner(b, &c, cx)))
-            .children(self.palette.as_ref().map(|p| palette::overlay(p, &c, cx)))
+            .children(self.palette.as_ref().map(|p| {
+                let around = palette::Around {
+                    workspace: &self.workspace,
+                    keymap: &self.keymap,
+                    home: &self.settings.home,
+                };
+                palette::overlay(p, &around, &c, cx)
+            }))
             .children(
                 self.confirm
                     .as_ref()

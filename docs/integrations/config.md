@@ -124,6 +124,12 @@ shelf, 1 to 9) and `["send_text", "..."]` (JSON escapes).
   git's message) unless an open task uses that checkout or may use it (a task of that repository
   with a terminal whose folder is not known yet, or a task showing no repository at all), which
   the notice then says.
+
+  The launcher's own keys are fixed, not in `keymap.json`: `↑`/`↓` (or `ctrl-p`/`ctrl-n`)
+  move, `enter` runs the highlighted row, `cmd-enter` runs the start row from anywhere in the
+  list, `tab` scopes the list to the highlighted task (on the start row it switches agent),
+  `backspace` on an empty query and `escape` leave the scope, and `escape` unscoped closes.
+  The footer shows the keys that apply as caps.
 - `add_pane` opens the palette in its Add mode (the top bar's `+ Add` does the same): the diff
   of a terminal in view that has a folder (the task's agent, else the focused terminal, else the
   first terminal in view, each only if it has a folder; absent without one), `nvim` and a

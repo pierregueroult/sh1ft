@@ -13,7 +13,7 @@ use std::rc::Rc;
 
 use sh1ft_config::{BindAction, Problem, ThemeChoice};
 
-pub(crate) use view::overlay;
+pub(crate) use view::{Around, overlay};
 
 use crate::appearance::AppearanceMode;
 use crate::diff::diff_target;
@@ -670,6 +670,14 @@ impl Palette {
 
     pub fn chosen(&self) -> Option<&Entry> {
         self.shown().get(self.selected).copied()
+    }
+
+    /// The start row, while it shows (a typed query, unscoped, in the launcher): what `cmd-enter`
+    /// runs from anywhere in the list.
+    pub fn start_row(&self) -> Option<&Entry> {
+        let shown =
+            self.mode == Mode::Commands && self.scope.is_none() && !self.query.trim().is_empty();
+        shown.then_some(&self.start)
     }
 
     /// The task the list is scoped to.
@@ -1420,6 +1428,28 @@ mod tests {
         let mut p = launcher(&three_tasks());
         p.type_text("   ");
         assert_eq!(group_names(&p), [Group::Tasks, Group::Commands]);
+    }
+
+    #[test]
+    fn the_start_row_is_offered_only_while_it_shows() {
+        let ws = three_tasks();
+        let mut p = launcher(&ws);
+        assert_eq!(p.start_row(), None, "a blank query has none");
+        p.type_text("fix the login");
+        p.selected = 0;
+        assert!(
+            matches!(p.start_row(), Some(Entry::StartTask { query, .. }) if query == "fix the login"),
+            "from anywhere in the list"
+        );
+        assert_eq!(p.start_row(), p.shown().last().copied());
+        let mut scoped = launcher(&ws);
+        select_task(&mut scoped, task_of(&ws, "a"));
+        scoped.tab();
+        scoped.type_text("diff");
+        assert_eq!(scoped.start_row(), None, "a scope has none");
+        let mut add = Palette::add(add_entries(&ws, 0));
+        add.type_text("sh");
+        assert_eq!(add.start_row(), None, "`+ Add` has none");
     }
 
     #[test]
