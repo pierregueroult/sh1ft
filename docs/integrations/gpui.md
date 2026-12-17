@@ -125,7 +125,22 @@ Not covered yet: IME, grapheme clusters under mode 2027.
   Accessibility frames on macOS 26: 16 × 16, one every 23 points). The tile sits at whole
   pixels (left 91, top 14). It is drawn with `img()`, not `svg()`: `svg()` paints an SVG as a
   mask in one color, `img()` rasterizes it with resvg at twice its size and keeps its colors.
-  GPUI 0.2.2 has no letter spacing, so the name keeps the font's own.
+  GPUI 0.2.2 has no letter spacing, so the name keeps the font's own. The name ends 8 px before
+  the collapse button and truncates there; the tile never shrinks.
+- Collapse: a 28 × 28 button at the band's right end, 12 px in (`SIDEBAR_INSET`), centered on
+  the lights, Phosphor's `sidebar-simple` at 16 px in `muted`, `hover` fill, tooltip "Hide
+  sidebar" with the caps of `toggle_sidebar` (`cmd-b`). Collapsed (`SidebarPrefs::collapsed`,
+  saved in `ui.json` on every toggle), the sidebar is not drawn, the main area takes `MAIN_PAD`
+  on its left too, and the top bar starts with "Show sidebar" (same button) at
+  `TRAFFIC_LIGHTS_RIGHT + 10` from the window's left; its height and top do not move. That button
+  carries a 6 px `attention` dot, ringed 1 px in the window's fill, while the sidebar's Needs you
+  section would list a task (`sections::task_sections`). Showing it again restores the stored
+  width. `WorkspaceWindow::sidebar_width` (0 when collapsed) and `center_origin` (the width, or
+  `MAIN_PAD` collapsed) feed the layout (`center_of`) and the hit tests (`pane_rect`, the divider
+  drag) alike.
+- GPUI's test frames never clear their debug bounds (`Frame::clear` leaves `debug_bounds`), so a
+  window test cannot see an element go away through `debug_bounds`: it checks "not drawn" on a
+  window opened afresh, or on what moved instead.
 - The sidebar's footer holds only "New task".
 - A new agent stays in attention, "New", while it is idle and has never run a
   turn since its pane appeared (`Pane::worked`, set by a `working`, `done` or `error` status,

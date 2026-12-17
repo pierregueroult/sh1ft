@@ -182,6 +182,7 @@ pub(crate) fn body(
         div()
             // Named by its pane: its buttons' ids stay its own when the layout changes.
             .id(ElementId::Name(address.clone().into()))
+            .debug_selector(|| "pane-card".into())
             .absolute()
             .left(px(r.x))
             .top(px(r.y))

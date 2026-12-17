@@ -37,7 +37,7 @@ use crate::panes::{self, DividerDrag};
 use crate::recipe::{Launch, Recipe, launch_argv};
 use crate::sidebar;
 use crate::theme;
-use crate::workspace::{self, Effect, LABEL, Saved, ViewState, Workspace};
+use crate::workspace::{self, Effect, LABEL, Saved, SidebarPrefs, ViewState, Workspace};
 
 /// Lines of scrollback kept by a view, and asked back from the core on attach.
 const SCROLLBACK: usize = 10_000;
@@ -89,6 +89,7 @@ actions!(
         ShowDiff,
         AddPane,
         MinimizePane,
+        ToggleSidebar,
     ]
 );
 
@@ -236,18 +237,31 @@ fn min_pane(window: &Window, cx: &App) -> (f32, f32) {
     )
 }
 
-/// Where the terminals' area starts in the window: right of the sidebar, under the main area's
-/// padding, the top bar and a gap.
-pub(crate) const CENTER_ORIGIN: (f32, f32) = (
-    theme::SIDEBAR_WIDTH,
-    theme::MAIN_PAD + theme::TOP_BAR + theme::GAP,
-);
+/// The sidebar's width on screen: its saved width, 0 when collapsed.
+fn shown_width(sidebar: &SidebarPrefs) -> f32 {
+    if sidebar.collapsed {
+        0.
+    } else {
+        sidebar.width()
+    }
+}
 
-/// The window minus the sidebar, inset by the main area's padding on its other three sides,
-/// under the top bar and a gap: where the panes lie.
-fn center_of(window: &Window) -> Size<Pixels> {
+/// Where the terminals' area starts in the window: right of the sidebar (the main area's padding
+/// when it is collapsed), under the main area's padding, the top bar and a gap.
+fn center_origin_for(sidebar_width: f32) -> (f32, f32) {
+    let x = if sidebar_width > 0. {
+        sidebar_width
+    } else {
+        theme::MAIN_PAD
+    };
+    (x, theme::MAIN_PAD + theme::TOP_BAR + theme::GAP)
+}
+
+/// The window minus the sidebar, inset by the main area's padding on its other sides (the left
+/// one too when the sidebar is collapsed), under the top bar and a gap: where the panes lie.
+fn center_of(window: &Window, sidebar_width: f32) -> Size<Pixels> {
     let mut center = window.viewport_size();
-    center.width -= px(theme::SIDEBAR_WIDTH + theme::MAIN_PAD);
+    center.width -= px(center_origin_for(sidebar_width).0 + theme::MAIN_PAD);
     center.height -= px(2. * theme::MAIN_PAD + theme::TOP_BAR + theme::GAP);
     center
 }
@@ -309,7 +323,7 @@ impl WorkspaceWindow {
         crate::macos::ask_to_notify();
         let focus = cx.focus_handle();
         focus.focus(window);
-        let center = center_of(window);
+        let center = center_of(window, shown_width(&workspace.sidebar));
         WorkspaceWindow {
             client,
             workspace,
@@ -1347,11 +1361,22 @@ impl WorkspaceWindow {
             .map(|(_, r)| panes::card(r))
     }
 
+    /// The sidebar's width on screen, 0 when collapsed.
+    pub fn sidebar_width(&self) -> f32 {
+        shown_width(&self.workspace.sidebar)
+    }
+
+    /// Where the terminals' area starts in the window, for the layout and the hit tests alike.
+    pub fn center_origin(&self) -> (f32, f32) {
+        center_origin_for(self.sidebar_width())
+    }
+
     /// A pane's bounds in the window, as last laid out.
     pub fn pane_rect(&self, address: &str) -> Option<Bounds<Pixels>> {
         let r = self.pane_area(address)?;
+        let (x, y) = self.center_origin();
         Some(Bounds::new(
-            point(px(CENTER_ORIGIN.0 + r.x), px(CENTER_ORIGIN.1 + r.y)),
+            point(px(x + r.x), px(y + r.y)),
             size(px(r.w), px(r.h)),
         ))
     }
@@ -1447,6 +1472,15 @@ impl WorkspaceWindow {
         cx.notify();
     }
 
+    /// Hides the sidebar, or shows it again at its last width; `ui.json` keeps the state.
+    pub(crate) fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
+        self.workspace.sidebar.toggle_collapsed();
+        if let Some(path) = &self.settings.ui_path {
+            let _ = self.workspace.save(path);
+        }
+        cx.notify();
+    }
+
     /// What `ui.json` keeps.
     fn saved_state(&self) -> Saved {
         self.workspace.saved()
@@ -1509,7 +1543,7 @@ impl WorkspaceWindow {
         self.workspace.set_view(address, ViewState::Attached);
         let client = self.client.clone();
         // The size the view will get, so the program is not squeezed to a default and back.
-        self.center = center_of(window);
+        self.center = center_of(window, self.sidebar_width());
         let area = panes::terminal_rect(
             self.pane_area(address)
                 .unwrap_or_else(|| panes::card(self.center_area())),
@@ -1745,8 +1779,9 @@ impl WorkspaceWindow {
             self.end_drag();
             return;
         }
-        let x = f32::from(position.x) - CENTER_ORIGIN.0;
-        let y = f32::from(position.y) - CENTER_ORIGIN.1;
+        let (left, top) = self.center_origin();
+        let x = f32::from(position.x) - left;
+        let y = f32::from(position.y) - top;
         let area = self.center_area();
         let min = min_pane(window, cx);
         if let Some(tab) = self.workspace.tab_mut(drag.tab)
@@ -1951,7 +1986,8 @@ impl Focusable for WorkspaceWindow {
 impl Render for WorkspaceWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let c = theme::current(cx);
-        self.center = center_of(window);
+        let sidebar_width = self.sidebar_width();
+        self.center = center_of(window, sidebar_width);
         // A held paste belongs to the terminal in front: another tab or a closed pane drops it.
         if let Some((view, _)) = &self.confirm
             && self.selected_view() != Some(view)
@@ -2072,6 +2108,7 @@ impl Render for WorkspaceWindow {
                 cx.listener(|w, _: &diff::Close, window, cx| w.close_focused_diff(window, cx)),
             )
             .on_action(cx.listener(|w, _: &KeepAwake, window, cx| w.cycle_awake(window, cx)))
+            .on_action(cx.listener(|w, _: &ToggleSidebar, _, cx| w.toggle_sidebar(cx)))
             .on_action(cx.listener(|w, _: &Quit, _, cx| w.request_quit(cx)))
             .on_action(cx.listener(|_, _: &OpenConfig, _, cx| open_config(cx)))
             .on_action(cx.listener(|_, _: &OpenKeymap, _, cx| open_keymap(cx)))
@@ -2091,21 +2128,26 @@ impl Render for WorkspaceWindow {
             .flex_row()
             .bg(theme::backdrop(&c))
             .text_color(c.text)
-            .child(sidebar::sidebar(
-                sidebar::SidebarInput {
-                    workspace: &self.workspace,
-                    open: &self.workspace.sidebar,
-                    notice,
-                    keymap: &self.keymap,
-                },
-                cx,
-            ))
+            // Collapsed, the sidebar is not drawn and the main area takes its left padding.
+            .when(sidebar_width > 0., |root| {
+                root.child(sidebar::sidebar(
+                    sidebar::SidebarInput {
+                        workspace: &self.workspace,
+                        open: &self.workspace.sidebar,
+                        notice,
+                        keymap: &self.keymap,
+                        width: sidebar_width,
+                    },
+                    cx,
+                ))
+            })
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
                     .h_full()
                     .flex()
+                    .when(sidebar_width == 0., |main| main.pl(px(theme::MAIN_PAD)))
                     .pt(px(theme::MAIN_PAD))
                     .pr(px(theme::MAIN_PAD))
                     .pb(px(theme::MAIN_PAD))

@@ -9,9 +9,9 @@ use gpui::{
 
 use crate::awake::Mode;
 use crate::panebar::bar_text;
-use crate::sections::{Section, TaskRow, pane_section, task_row};
+use crate::sections::{Section, TaskRow, pane_section, task_row, task_sections};
 use crate::sidebar::icon;
-use crate::theme::{self, Chrome};
+use crate::theme::{self, Chrome, KbdSize};
 use crate::window::WorkspaceWindow;
 use crate::workspace::{Workspace, now_ms};
 
@@ -24,6 +24,14 @@ const TASK_PAD: f32 = 12.;
 const CHIP_PAD: f32 = 10.;
 /// Keep Awake's cup.
 const AWAKE_ICON: f32 = 14.;
+/// The square of the sidebar's hide and show buttons, and their icon.
+pub(crate) const SIDEBAR_BUTTON: f32 = 28.;
+const SIDEBAR_ICON: f32 = 16.;
+/// Collapsed, the show button starts this far right of the last traffic light.
+const SHOW_GAP: f32 = 10.;
+/// The Needs you dot on the show button, and the ring of the button's fill around it.
+const DOT: f32 = 6.;
+const DOT_RING: f32 = 1.;
 
 /// A shelf chip's words: its pane's bar title, and whether that pane waits for the owner (it
 /// would put its task in Needs you).
@@ -80,6 +88,12 @@ pub(crate) fn top_bar(w: &WorkspaceWindow, c: &Chrome, cx: &mut Context<Workspac
         let (title, muted) = title_words(&row);
         (title, muted, row.project_key)
     });
+    // Collapsed, the bar starts right of the traffic lights with the show button; the main
+    // area's own padding already holds it `MAIN_PAD` in.
+    let collapsed = w.sidebar_width() == 0.;
+    let waits = !task_sections(ws).attention.is_empty();
+    let show =
+        collapsed.then(|| show_button(waits, w.keymap().action_caps("toggle_sidebar"), c, cx));
     let chips = chips(ws, now)
         .into_iter()
         .enumerate()
@@ -91,7 +105,11 @@ pub(crate) fn top_bar(w: &WorkspaceWindow, c: &Chrome, cx: &mut Context<Workspac
         .items_center()
         .h(px(theme::TOP_BAR))
         .gap(px(6.))
+        .when(collapsed, |bar| {
+            bar.pl(px(theme::TRAFFIC_LIGHTS_RIGHT + SHOW_GAP - theme::MAIN_PAD))
+        })
         .text_size(px(theme::TEXT_BODY))
+        .children(show)
         .child(
             div().flex_1().min_w_0().flex().children(
                 title.map(|(title, muted, project)| title_chip(title, muted, &project, c)),
@@ -214,7 +232,7 @@ fn keep_awake(
         .rounded(px(PILL_RADIUS))
         .hover(|s| s.bg(c.hover))
         .cursor_pointer()
-        .tooltip(move |_, cx| cx.new(|_| Tooltip(label)).into())
+        .tooltip(move |_, cx| cx.new(|_| Tooltip::new(label, None)).into())
         .on_click(cx.listener(|w, _, window, cx| w.cycle_awake(window, cx)))
         .child(icon("icons/coffee.svg", AWAKE_ICON, color))
         .when(mode == Mode::Auto && holding, |b| {
@@ -230,13 +248,78 @@ fn keep_awake(
         })
 }
 
-/// The text a hovered control shows.
-struct Tooltip(&'static str);
+/// "Show sidebar", first in the bar while the sidebar is collapsed. A dot in the attention
+/// color, ringed by the button's fill, says that a task needs you.
+fn show_button(
+    waits: bool,
+    caps: Option<Vec<String>>,
+    c: &Chrome,
+    cx: &mut Context<WorkspaceWindow>,
+) -> Stateful<Div> {
+    let ring = theme::backdrop(c);
+    sidebar_button("sidebar-show", "Show sidebar", caps, c)
+        .debug_selector(|| "sidebar-show".into())
+        .on_click(cx.listener(|w, _, _, cx| w.toggle_sidebar(cx)))
+        .when(waits, |b| {
+            b.child(
+                div()
+                    .debug_selector(|| "sidebar-show-dot".into())
+                    .absolute()
+                    .top(px(4.))
+                    .right(px(4.))
+                    .size(px(DOT + 2. * DOT_RING))
+                    .rounded_full()
+                    .border(px(DOT_RING))
+                    .border_color(ring)
+                    .bg(c.attention),
+            )
+        })
+}
+
+/// The sidebar's hide or show button: the sidebar icon, muted, with a hover fill and a tooltip
+/// that shows the shortcut.
+pub(crate) fn sidebar_button(
+    id: &'static str,
+    label: &'static str,
+    caps: Option<Vec<String>>,
+    c: &Chrome,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .relative()
+        .flex_none()
+        .size(px(SIDEBAR_BUTTON))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(PILL_RADIUS))
+        .hover(|s| s.bg(c.hover))
+        .cursor_pointer()
+        .tooltip(move |_, cx| cx.new(|_| Tooltip::new(label, caps.clone())).into())
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .child(icon("icons/sidebar-simple.svg", SIDEBAR_ICON, c.muted))
+}
+
+/// The text a hovered control shows, with the caps of its shortcut when it has one.
+struct Tooltip {
+    label: &'static str,
+    caps: Option<Vec<String>>,
+}
+
+impl Tooltip {
+    fn new(label: &'static str, caps: Option<Vec<String>>) -> Tooltip {
+        Tooltip { label, caps }
+    }
+}
 
 impl gpui::Render for Tooltip {
     fn render(&mut self, _: &mut gpui::Window, cx: &mut Context<Self>) -> impl IntoElement {
         let c = theme::current(cx);
         div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(6.))
             .px(px(8.))
             .py(px(4.))
             .rounded(px(theme::RADIUS))
@@ -245,7 +328,12 @@ impl gpui::Render for Tooltip {
             .border_color(c.hairline)
             .text_size(px(theme::TEXT_XS))
             .text_color(c.text)
-            .child(self.0)
+            .child(self.label)
+            .children(
+                self.caps
+                    .as_ref()
+                    .map(|caps| theme::kbd(caps, KbdSize::Small, &c)),
+            )
     }
 }
 

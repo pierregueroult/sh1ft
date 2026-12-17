@@ -13,7 +13,7 @@ use crate::window::{
     AddPane, ClosePane, CloseTab, CopyMode, FocusDown, FocusLeft, FocusRight, FocusUp, GotoTab,
     KeepAwake, MinimizePane, NewTab, NextTab, NextWaiting, OpenConfig, OpenKeymap, OpenSettings,
     Palette, PrevTab, Quit, ReloadConfig, ResizeDown, ResizeLeft, ResizeRight, ResizeUp,
-    RestorePane, Search, SendText, ShowDiff, SplitDown, SplitRight, Zoom,
+    RestorePane, Search, SendText, ShowDiff, SplitDown, SplitRight, ToggleSidebar, Zoom,
 };
 
 /// What a key does.
@@ -96,6 +96,7 @@ fn action(name: &str, arg: Option<u32>) -> Option<Box<dyn Action>> {
         "add_pane" => Box::new(AddPane),
         "minimize_pane" => Box::new(MinimizePane),
         "restore_pane" => Box::new(RestorePane(nth(arg?)?)),
+        "toggle_sidebar" => Box::new(ToggleSidebar),
         _ => return None,
     })
 }
@@ -124,7 +125,7 @@ fn numbered(name: &str, n: u32) -> Command {
 
 /// The default mode's bindings, as GPUI keystrokes (Ghostty's macOS defaults).
 pub fn default_bindings() -> Vec<(&'static str, Command)> {
-    const NAMED: [(&str, &str); 29] = [
+    const NAMED: [(&str, &str); 30] = [
         ("cmd-t", "new_tab"),
         ("cmd-w", "close_pane"),
         ("cmd-shift-w", "close_tab"),
@@ -155,6 +156,7 @@ pub fn default_bindings() -> Vec<(&'static str, Command)> {
         ("cmd-shift-a", "next_waiting"),
         ("cmd-alt-s", "add_pane"),
         ("cmd-shift-m", "minimize_pane"),
+        ("cmd-b", "toggle_sidebar"),
     ];
     const TABS: [&str; 9] = [
         "cmd-1", "cmd-2", "cmd-3", "cmd-4", "cmd-5", "cmd-6", "cmd-7", "cmd-8", "cmd-9",
@@ -818,6 +820,7 @@ mod tests {
         assert!(fires(&us, "cmd-alt-1", &RestorePane(0)));
         assert!(fires(&us, "cmd-alt-3", &RestorePane(2)));
         assert!(fires(&us, "cmd-alt-9", &RestorePane(8)));
+        assert!(fires(&us, "cmd-b", &ToggleSidebar));
         let keys: HashMap<&str, Command> = prefix_defaults()
             .into_iter()
             .map(|(key, command, _)| (key, command))
@@ -941,6 +944,7 @@ mod tests {
             "cmd-alt-7",
             "cmd-alt-8",
             "cmd-alt-9",
+            "cmd-b",
         ];
         let bound: Vec<Keystroke> = default_bindings().iter().map(|(k, _)| key(k)).collect();
         for shortcut in spec {
@@ -956,7 +960,7 @@ mod tests {
             let arg = matches!(*name, "goto_tab" | "restore_pane").then_some(1);
             assert!(action(name, arg).is_some(), "{name} does nothing here");
         }
-        for name in ["next_waiting", "keep_awake"] {
+        for name in ["next_waiting", "keep_awake", "toggle_sidebar"] {
             assert!(
                 sh1ft_config::ACTIONS.contains(&name),
                 "{name} cannot be bound"

@@ -243,7 +243,7 @@ fn folder_name(path: &Path) -> String {
 }
 
 /// The actions the palette offers, by binding name, with their label.
-pub(crate) const ACTIONS: [(&str, &str); 29] = [
+pub(crate) const ACTIONS: [(&str, &str); 30] = [
     ("new_tab", "New Tab"),
     ("show_diff", "Show diff"),
     ("split_right", "Split Right"),
@@ -273,6 +273,7 @@ pub(crate) const ACTIONS: [(&str, &str); 29] = [
     ("quit", "Quit sh1ft"),
     ("next_waiting", "Go to Next Agent Waiting"),
     ("keep_awake", "Keep Awake: Cycle Mode"),
+    ("toggle_sidebar", "Toggle Sidebar"),
 ];
 
 /// Everything the palette lists from the workspace and the config: the open tasks in sidebar

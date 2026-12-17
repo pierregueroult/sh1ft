@@ -8,6 +8,7 @@ use gpui::{
 
 use crate::keymap::KeymapView;
 use crate::theme::{self, Chrome, KbdSize};
+use crate::topbar::{SIDEBAR_BUTTON, sidebar_button};
 use crate::window::WorkspaceWindow;
 use crate::workspace::{SidebarPrefs, Workspace};
 
@@ -51,6 +52,8 @@ pub(crate) struct SidebarInput<'a> {
     pub notice: Option<(SharedString, bool)>,
     /// The keys the rows and "New task" show.
     pub keymap: &'a KeymapView,
+    /// The width it draws at.
+    pub width: f32,
 }
 
 /// Whether a section or folder is open: as last toggled, else `default`.
@@ -78,6 +81,7 @@ pub(crate) fn sidebar(input: SidebarInput, cx: &mut Context<WorkspaceWindow>) ->
         open,
         notice,
         keymap,
+        width,
     } = input;
     let (top, bottom) = tasks::tasks(workspace, open, keymap, &c, cx);
     let docked = !bottom.is_empty();
@@ -104,20 +108,26 @@ pub(crate) fn sidebar(input: SidebarInput, cx: &mut Context<WorkspaceWindow>) ->
     // Flush on the window's fill, as shadcn's inset variant: no panel of its own.
     div()
         .id("sidebar")
+        .debug_selector(|| "sidebar".into())
         .flex_none()
-        .w(px(theme::SIDEBAR_WIDTH))
+        .w(px(width))
         .h_full()
         .flex()
         .flex_col()
         .text_size(px(theme::TEXT_BODY))
-        // The traffic lights sit in this band, the app's name right of them; the window drags
-        // from it.
+        // The traffic lights sit in this band, the app's name right of them and the collapse
+        // button at its end; the window drags from it.
         .child(
             div()
                 .relative()
                 .flex_none()
                 .h(px(theme::TRAFFIC_BAND))
-                .child(brand(&c)),
+                .child(brand(&c))
+                .child(collapse_button(
+                    keymap.action_caps("toggle_sidebar"),
+                    &c,
+                    cx,
+                )),
         )
         .child(
             div()
@@ -147,12 +157,17 @@ pub(crate) fn sidebar(input: SidebarInput, cx: &mut Context<WorkspaceWindow>) ->
         )
 }
 
+/// The room the collapse button leaves at the band's right end, with a gap before it.
+const COLLAPSE_ROOM: f32 = theme::SIDEBAR_INSET + SIDEBAR_BUTTON + theme::BRAND_NAME_GAP;
+
 /// The app's tile, in its own colors, then "sh1ft", right of the traffic lights and centered
-/// on them. The tile is an image, not an `svg()`: `svg()` would tint it with one color.
+/// on them. The tile is an image, not an `svg()`: `svg()` would tint it with one color. The
+/// name truncates before the collapse button; the tile never shrinks.
 fn brand(c: &Chrome) -> impl IntoElement {
     div()
         .absolute()
         .left(px(theme::TRAFFIC_LIGHTS_RIGHT + theme::BRAND_GAP))
+        .right(px(COLLAPSE_ROOM))
         .top(px(theme::TRAFFIC_LIGHTS_MIDDLE - theme::BRAND_TILE / 2.))
         .h(px(theme::BRAND_TILE))
         .flex()
@@ -168,13 +183,30 @@ fn brand(c: &Chrome) -> impl IntoElement {
         .child(
             div()
                 .debug_selector(|| "brand-name".into())
+                .min_w_0()
+                .overflow_hidden()
                 .whitespace_nowrap()
+                .text_ellipsis()
                 .text_size(px(theme::BRAND_NAME))
                 .line_height(px(theme::BRAND_TILE))
                 .font_weight(FontWeight::BOLD)
                 .text_color(c.text)
                 .child("sh1ft"),
         )
+}
+
+/// "Hide sidebar", at the band's right end, centered on the traffic lights.
+fn collapse_button(
+    caps: Option<Vec<String>>,
+    c: &Chrome,
+    cx: &mut Context<WorkspaceWindow>,
+) -> impl IntoElement {
+    sidebar_button("sidebar-collapse", "Hide sidebar", caps, c)
+        .debug_selector(|| "sidebar-collapse".into())
+        .absolute()
+        .right(px(theme::SIDEBAR_INSET))
+        .top(px(theme::TRAFFIC_LIGHTS_MIDDLE - SIDEBAR_BUTTON / 2.))
+        .on_click(cx.listener(|w, _, _, cx| w.toggle_sidebar(cx)))
 }
 
 /// A column of sections that scrolls when it runs out of room.

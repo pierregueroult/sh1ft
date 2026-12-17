@@ -96,7 +96,7 @@ applies nothing; the other files still apply.
 `new_tab`, `close_pane`, `close_tab`, `split_right`, `split_down`, `focus_left|down|up|right`,
 `resize_left|down|up|right`, `zoom`, `next_tab`, `prev_tab`, `copy_mode`, `search`, `palette`,
 `copy`, `paste`, `reload_config`, `open_config`, `open_keymap`, `settings`, `quit`,
-`next_waiting`, `keep_awake`, `show_diff`, `add_pane`, `minimize_pane`;
+`next_waiting`, `keep_awake`, `show_diff`, `add_pane`, `minimize_pane`, `toggle_sidebar`;
 `["goto_tab", N]` (the task numbered N, 1 to 9), `["restore_pane", N]` (the Nth chip of the
 shelf, 1 to 9) and `["send_text", "..."]` (JSON escapes).
 
@@ -147,6 +147,9 @@ shelf, 1 to 9) and `["send_text", "..."]` (JSON escapes).
   pane comes back beside that split's first pane alone, in the same direction and side, so the
   tree can differ from before; when that pane is gone, it comes back right of the focused pane.
   Panes brought back in another order than they left can land elsewhere too.
+- `toggle_sidebar` hides the sidebar or shows it again at its last width; the state is saved in
+  `ui.json`. Collapsed, a "Show sidebar" button opens the top bar, with an amber dot while a task
+  needs you. `cmd-b` is free for it: macOS terminals do not pass `cmd` chords to programs.
 
 Pins and the sidebar's Terminals/Agents switch are gone. `ui.json`, where the window keeps its
 tabs, is at version 3; a version 2 file still loads: a pin whose terminal was running is an
@@ -222,6 +225,7 @@ ignored but kept. The saved side is read before the first frame.
 | `cmd-alt-s` | `+ Add`: a pane for this task |
 | `cmd-shift-m` | minimize the focused pane to the shelf |
 | `cmd-alt-1` .. `cmd-alt-9` | bring back the shelf's 1st .. 9th chip |
+| `cmd-b` | hide or show the sidebar (`Toggle Sidebar` in the palette) |
 
 `keep_awake` has no default key: the top bar's cup and the palette cycle it. `show_diff` has
 none either: the palette ("Show diff"), `sh1ft diff` in a pane and the "diff" control on a

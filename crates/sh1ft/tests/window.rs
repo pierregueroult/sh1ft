@@ -9,7 +9,7 @@ use gpui::{Entity, TestAppContext, VisualTestContext};
 use sh1ft::core::ensure_core;
 use sh1ft::window::{
     ClosePane, CoreLaunch, MinimizePane, NewTab, Quit, ResizeDown, ResizeUp, RestorePane,
-    SplitDown, SplitRight, WindowSettings, WorkspaceWindow, Zoom,
+    SplitDown, SplitRight, ToggleSidebar, WindowSettings, WorkspaceWindow, Zoom,
 };
 use sh1ft::workspace::{ViewState, Workspace};
 use support::{Isolated, hc_bin};
@@ -1824,4 +1824,155 @@ fn keep_awake_sits_before_add_in_the_top_bar(cx: &mut TestAppContext) {
     assert_eq!(cup.right() + px(6.), add.left(), "{cup:?} {add:?}");
     assert_eq!(cup.center().y, add.center().y, "{cup:?} {add:?}");
     assert!(cup.left() > px(272.), "{cup:?}");
+}
+
+/// Opens a window on a `ui.json` that holds a 300 px sidebar.
+fn open_at_300(
+    cx: &mut TestAppContext,
+) -> (Isolated, Entity<WorkspaceWindow>, &mut VisualTestContext) {
+    cx.executor().allow_parking();
+    cx.update(sh1ft::window::bind_keys);
+    let iso = Isolated::new();
+    let mut saved = Workspace::default();
+    saved.sidebar.set_width(300.);
+    saved.save(&iso.dir.path().join("ui.json")).unwrap();
+    let (window, cx) = open_on(cx, &iso);
+    cx.run_until_parked();
+    (iso, window, cx)
+}
+
+/// `cmd-b` hides the sidebar: the top bar then starts right of the lights with the show button,
+/// and `ui.json` keeps the state. Again, the sidebar comes back at the width it had. GPUI's
+/// test frames keep every debug bound ever drawn, so "not drawn" is checked on a window opened
+/// afresh on the saved state.
+#[gpui::test]
+fn toggling_the_sidebar_hides_it_and_brings_it_back(cx: &mut TestAppContext) {
+    use gpui::px;
+    use sh1ft::theme;
+
+    let (iso, window, vcx) = open_at_300(cx);
+    let ui_path = iso.dir.path().join("ui.json");
+    let sidebar = vcx.debug_bounds("sidebar").expect("the sidebar");
+    assert_eq!(sidebar.size.width, px(300.), "{sidebar:?}");
+    let collapse = vcx
+        .debug_bounds("sidebar-collapse")
+        .expect("the collapse button");
+    assert_eq!(collapse.size.width, px(28.), "{collapse:?}");
+    assert_eq!(collapse.size.height, px(28.), "{collapse:?}");
+    assert_eq!(
+        collapse.right(),
+        px(300. - theme::SIDEBAR_INSET),
+        "{collapse:?}"
+    );
+    assert!(collapse.bottom() <= px(theme::TRAFFIC_BAND), "{collapse:?}");
+    let name = vcx.debug_bounds("brand-name").expect("the app's name");
+    assert!(name.right() <= collapse.left(), "{name:?} {collapse:?}");
+    assert!(vcx.debug_bounds("sidebar-show").is_none());
+
+    vcx.dispatch_action(ToggleSidebar);
+    vcx.run_until_parked();
+    assert_eq!(window.read_with(vcx, |w, _| w.sidebar_width()), 0.);
+    let show = vcx.debug_bounds("sidebar-show").expect("the show button");
+    assert_eq!(
+        show.left(),
+        px(theme::TRAFFIC_LIGHTS_RIGHT + 10.),
+        "{show:?}"
+    );
+    assert_eq!(show.size.width, px(28.), "{show:?}");
+    assert_eq!(show.size.height, px(28.), "{show:?}");
+    assert!(
+        vcx.debug_bounds("sidebar-show-dot").is_none(),
+        "nothing needs you"
+    );
+    // The top bar keeps its height and place: only its left edge moves.
+    let add = vcx.debug_bounds("add-pane").expect("+ Add");
+    assert_eq!(show.center().y, add.center().y, "{show:?} {add:?}");
+    assert!(Workspace::load(&ui_path).sidebar.collapsed, "saved");
+
+    vcx.dispatch_action(ToggleSidebar);
+    vcx.run_until_parked();
+    assert_eq!(
+        window.read_with(vcx, |w, _| w.sidebar_width()),
+        300.,
+        "the width it had"
+    );
+    let saved = Workspace::load(&ui_path).sidebar;
+    assert!(!saved.collapsed, "saved");
+    assert_eq!(saved.width(), 300.);
+
+    vcx.dispatch_action(ToggleSidebar);
+    vcx.run_until_parked();
+    let (_again, vcx) = open_on(cx, &iso);
+    vcx.run_until_parked();
+    assert!(vcx.debug_bounds("sidebar").is_none(), "no sidebar drawn");
+    assert!(vcx.debug_bounds("sidebar-collapse").is_none());
+    let show = vcx.debug_bounds("sidebar-show").expect("the show button");
+    assert_eq!(show.left(), px(theme::TRAFFIC_LIGHTS_RIGHT + 10.));
+}
+
+/// A collapsed sidebar still says that an agent waits: a dot on the show button.
+#[gpui::test]
+fn a_collapsed_sidebar_still_shows_who_needs_you(cx: &mut TestAppContext) {
+    let (iso, window, cx) = open(cx);
+    cx.dispatch_action(ToggleSidebar);
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("sidebar-show-dot").is_none());
+    let address = cat_pane(
+        &iso,
+        cx,
+        &window,
+        "printf '\\033]7501;state=blocked:kind=question\\033\\\\'; ",
+    );
+    wait_until(cx, &window, "the program reports blocked", |w, _| {
+        w.workspace()
+            .pane(&address)
+            .and_then(|p| p.status.as_ref())
+            .is_some_and(|s| s.state == "blocked")
+    });
+    cx.run_until_parked();
+    let dot = cx
+        .debug_bounds("sidebar-show-dot")
+        .expect("the Needs you dot");
+    let show = cx.debug_bounds("sidebar-show").expect("the show button");
+    assert!(show.contains(&dot.center()), "{dot:?} {show:?}");
+}
+
+/// The cards are drawn where the hit tests look for them, shown at 300 px and collapsed.
+#[gpui::test]
+fn cards_lie_where_the_hit_tests_look_shown_and_collapsed(cx: &mut TestAppContext) {
+    use gpui::px;
+    use sh1ft::theme::{GAP, MAIN_PAD};
+
+    let (_iso, window, cx) = open_at_300(cx);
+    cx.dispatch_action(NewTab);
+    wait_until(cx, &window, "a first pane", |w, _| {
+        w.selected_view().is_some()
+    });
+    let address = window.read_with(cx, |w, _| {
+        w.workspace().focused_address().unwrap().to_owned()
+    });
+    // Shown, collapsed, then shown again.
+    for (step, (collapsed, x)) in [(false, 300.), (true, MAIN_PAD), (false, 300.)]
+        .into_iter()
+        .enumerate()
+    {
+        if step > 0 {
+            cx.dispatch_action(ToggleSidebar);
+        }
+        cx.run_until_parked();
+        let origin = window.read_with(cx, |w, _| w.center_origin());
+        assert_eq!(origin.0, x, "collapsed {collapsed}");
+        // The terminals' layout starts half a gap left of the origin; a card is inset by half
+        // a gap from its layout rect (`panes::card`).
+        let card_left = origin.0 - GAP / 2. + GAP / 2.;
+        let drawn = cx.debug_bounds("pane-card").expect("the card");
+        let hit = window.read_with(cx, |w, _| w.pane_rect(&address)).unwrap();
+        assert_eq!(
+            drawn.left(),
+            px(card_left),
+            "collapsed {collapsed}: {drawn:?}"
+        );
+        assert_eq!(hit.origin, drawn.origin, "collapsed {collapsed}");
+        assert_eq!(hit.size, drawn.size, "collapsed {collapsed}");
+    }
 }
