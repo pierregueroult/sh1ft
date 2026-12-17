@@ -983,10 +983,29 @@ impl Workspace {
     /// the same task comes along, right of it. A task left empty goes and its number is free
     /// again. False when the pane is already in `to` or either is unknown.
     pub fn move_leaf(&mut self, leaf: &str, to: u64) -> bool {
+        let Some(target) = self.tab_mut(to).map(|t| t.focused.clone()) else {
+            return false;
+        };
+        self.move_leaf_to(leaf, &target, Direction::Right)
+    }
+
+    /// Moves a pane out of its own task (tree or shelf) to `side` of the pane `target` in
+    /// another task's tree, which is selected; the pane takes the focus there. A terminal's diff
+    /// pane in the same task comes along, on the far side of it. A task left empty goes. False
+    /// when either is unknown or both share a task.
+    pub fn move_leaf_to(&mut self, leaf: &str, target: &str, side: Direction) -> bool {
         let Some(from) = self.tab_of(leaf).map(|t| t.id) else {
             return false;
         };
-        if from == to || !self.tabs.iter().any(|t| t.id == to) {
+        let Some(to) = self
+            .tabs
+            .iter()
+            .find(|t| t.layout.contains(target))
+            .map(|t| t.id)
+        else {
+            return false;
+        };
+        if from == to {
             return false;
         }
         let diff = Some(diff_leaf(leaf))
@@ -998,15 +1017,60 @@ impl Workspace {
         let Some(tab) = self.tab_mut(to) else {
             return false;
         };
-        let focused = tab.focused.clone();
-        tab.layout.insert(&focused, Dir::Row, leaf, true);
+        tab.layout.insert(target, side.axis(), leaf, side.forward());
         if let Some(d) = &diff {
-            tab.layout.insert(leaf, Dir::Row, d, true);
+            tab.layout.insert(leaf, side.axis(), d, side.forward());
         }
         tab.focused = leaf.to_owned();
         tab.zoomed = false;
         self.selected = Some(to);
         true
+    }
+
+    /// Exchanges two panes of the selected task's tree; `a` takes the focus.
+    pub fn swap_leaves(&mut self, a: &str, b: &str) -> bool {
+        let Some(tab) = self.selected_tab_mut() else {
+            return false;
+        };
+        if !tab.layout.swap(a, b) {
+            return false;
+        }
+        tab.focused = a.to_owned();
+        true
+    }
+
+    /// Moves a pane of the selected task's tree to `side` of another one there; it takes the
+    /// focus. False for a pane beside itself, or either not in that tree.
+    pub fn move_beside(&mut self, leaf: &str, target: &str, side: Direction) -> bool {
+        let Some(tab) = self.selected_tab_mut() else {
+            return false;
+        };
+        if leaf == target || !tab.layout.contains(leaf) || !tab.layout.contains(target) {
+            return false;
+        }
+        if !matches!(tab.layout.remove(leaf), RemoveResult::Removed { .. }) {
+            return false;
+        }
+        tab.layout.insert(target, side.axis(), leaf, side.forward());
+        tab.focused = leaf.to_owned();
+        tab.zoomed = false;
+        true
+    }
+
+    /// Swaps the focused pane with the one across its edge, which keeps the focus. Not while
+    /// it fills the task.
+    pub fn move_focused(&mut self, dir: Direction, area: Rect) -> bool {
+        let Some(tab) = self.selected_tab() else {
+            return false;
+        };
+        if tab.zoomed {
+            return false;
+        }
+        let focused = tab.focused.clone();
+        let Some(next) = tab.layout.neighbor(&focused, dir, area) else {
+            return false;
+        };
+        self.swap_leaves(&focused, &next)
     }
 
     /// Takes a leaf out of its tab's layout, as [`Workspace::remove_pane`] says.
@@ -2473,5 +2537,113 @@ mod tests {
         let before = ws.saved();
         ws.reveal("zz");
         assert_eq!(ws.saved(), before);
+    }
+
+    const AREA: Rect = Rect {
+        x: 0.,
+        y: 0.,
+        w: 1000.,
+        h: 600.,
+    };
+
+    /// One task: a | b | c, the last two in their own split.
+    fn row_of_three() -> Workspace {
+        let mut ws = Workspace::default();
+        ws.apply(&live(&["a"]));
+        ws.tabs[0].layout = Layout::Split {
+            dir: Dir::Row,
+            ratio: 0.5,
+            a: Box::new(Layout::Leaf("a".into())),
+            b: Box::new(split(Dir::Row, "b", "c")),
+        };
+        ws
+    }
+
+    #[test]
+    fn move_beside_puts_the_leaf_on_that_side() {
+        let sides = [
+            (Direction::Right, split(Dir::Row, "c", "a")),
+            (Direction::Left, split(Dir::Row, "a", "c")),
+            (Direction::Down, split(Dir::Column, "c", "a")),
+            (Direction::Up, split(Dir::Column, "a", "c")),
+        ];
+        for (side, around_c) in sides {
+            let mut ws = row_of_three();
+            assert!(ws.move_beside("a", "c", side), "{side:?}");
+            let tab = &ws.tabs[0];
+            let want = Layout::Split {
+                dir: Dir::Row,
+                ratio: 0.5,
+                a: Box::new(Layout::Leaf("b".into())),
+                b: Box::new(around_c),
+            };
+            assert_eq!(tab.layout, want, "{side:?}");
+            assert_eq!(tab.focused, "a");
+        }
+    }
+
+    #[test]
+    fn moving_a_pane_beside_itself_does_nothing() {
+        let mut ws = row_of_three();
+        let before = ws.tabs[0].layout.clone();
+        assert!(!ws.move_beside("a", "a", Direction::Right));
+        assert_eq!(ws.tabs[0].layout, before);
+    }
+
+    #[test]
+    fn moving_beside_the_only_sibling_keeps_both() {
+        let mut ws = Workspace::default();
+        ws.apply(&live(&["a"]));
+        ws.tabs[0].layout = split(Dir::Row, "a", "b");
+        assert!(ws.move_beside("a", "b", Direction::Down));
+        assert_eq!(ws.tabs[0].layout, split(Dir::Column, "b", "a"));
+    }
+
+    #[test]
+    fn move_leaf_to_brings_its_diff_and_unzooms() {
+        let mut ws = two_tasks();
+        let two = ws.tabs[1].id;
+        assert_eq!(ws.open_diff("b"), Some(true));
+        let name = diff_leaf("b");
+        ws.tab_mut(two).unwrap().zoomed = true;
+        assert!(ws.move_leaf_to("b", "c", Direction::Left));
+        let target = ws.tab_mut(two).unwrap();
+        // Left of `c`, its diff further left.
+        assert_eq!(target.visible(), [name.as_str(), "b", "c"]);
+        assert_eq!(target.focused, "b");
+        assert!(!target.zoomed);
+        assert_eq!(ws.selected, Some(two));
+    }
+
+    #[test]
+    fn a_move_to_a_gone_leaf_does_nothing() {
+        let mut ws = two_tasks();
+        let before = order(&ws)
+            .into_iter()
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        assert!(!ws.move_leaf_to("b", "zz", Direction::Right));
+        assert!(!ws.move_leaf_to("zz", "c", Direction::Right));
+        assert!(!ws.move_leaf_to("b", "a", Direction::Right), "same task");
+        assert!(!ws.move_beside("a", "zz", Direction::Right));
+        assert!(!ws.move_beside("a", "c", Direction::Right), "another task");
+        assert_eq!(order(&ws), before);
+    }
+
+    #[test]
+    fn move_focused_swaps_with_the_neighbor() {
+        let mut ws = Workspace::default();
+        ws.apply(&live(&["a"]));
+        ws.tabs[0].layout = split(Dir::Row, "a", "b");
+        ws.tabs[0].focused = "a".into();
+        assert!(ws.move_focused(Direction::Right, AREA));
+        assert_eq!(ws.tabs[0].layout, split(Dir::Row, "b", "a"));
+        assert_eq!(ws.tabs[0].focused, "a");
+        assert!(
+            !ws.move_focused(Direction::Right, AREA),
+            "nothing right of it"
+        );
+        ws.tabs[0].zoomed = true;
+        assert!(!ws.move_focused(Direction::Left, AREA), "not while filled");
     }
 }

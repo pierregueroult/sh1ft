@@ -137,14 +137,8 @@ pub(crate) fn grow_from(target: Rect, sibling: Option<(Dir, bool)>) -> Rect {
     }
 }
 
-#[cfg(target_os = "macos")]
 pub(crate) fn reduce_motion() -> bool {
-    crate::macos::reduce_motion()
-}
-
-#[cfg(not(target_os = "macos"))]
-pub(crate) fn reduce_motion() -> bool {
-    false
+    crate::motion::reduced()
 }
 
 #[cfg(test)]

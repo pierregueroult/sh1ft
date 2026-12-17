@@ -6,9 +6,33 @@
 //! already moved, only the drawing catches up.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::layout::Rect;
+
+static STILL: AtomicBool = AtomicBool::new(false);
+
+/// Turns every motion of the process off, as macOS Reduce motion does: changes snap or fade.
+/// Tests that read where things are drawn hold the app still, so they see the layout at rest.
+pub fn hold_still() {
+    STILL.store(true, Ordering::Relaxed);
+}
+
+/// Whether changes snap rather than move: the app is held still, or macOS asks for less motion.
+pub fn reduced() -> bool {
+    STILL.load(Ordering::Relaxed) || platform_reduces()
+}
+
+#[cfg(target_os = "macos")]
+fn platform_reduces() -> bool {
+    crate::macos::reduce_motion()
+}
+
+#[cfg(not(target_os = "macos"))]
+fn platform_reduces() -> bool {
+    false
+}
 
 /// A value that can be drawn part way between two others.
 pub trait Lerp: Copy + PartialEq {

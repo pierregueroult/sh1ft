@@ -66,6 +66,8 @@ fn new_terminal_appears_selected_and_attached(cx: &mut TestAppContext) {
 }
 
 fn open(cx: &mut TestAppContext) -> (Isolated, Entity<WorkspaceWindow>, &mut VisualTestContext) {
+    // Every frame drawn at rest: the assertions read where the layout puts things.
+    sh1ft::motion::hold_still();
     cx.executor().allow_parking();
     cx.update(sh1ft::window::bind_keys);
     let iso = Isolated::new();
@@ -132,6 +134,7 @@ fn open_on<'a>(
     cx: &'a mut TestAppContext,
     iso: &Isolated,
 ) -> (Entity<WorkspaceWindow>, &'a mut VisualTestContext) {
+    sh1ft::motion::hold_still();
     let client = block_on(ensure_core(&hc_bin(), &iso.paths, &iso.env)).unwrap();
     let ui_path = iso.dir.path().join("ui.json");
     let settings = WindowSettings {
