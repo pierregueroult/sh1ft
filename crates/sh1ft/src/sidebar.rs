@@ -165,7 +165,7 @@ pub(super) fn header(
         .child(chevron(open, c.muted))
 }
 
-/// A Lucide icon from the app's assets, in `color`.
+/// A Phosphor icon from the app's assets, in `color`.
 pub(super) fn icon(name: &'static str, size: f32, color: Hsla) -> impl IntoElement {
     gpui::svg()
         .path(name)
@@ -177,9 +177,9 @@ pub(super) fn icon(name: &'static str, size: f32, color: Hsla) -> impl IntoEleme
 pub(super) fn chevron(open: bool, color: Hsla) -> impl IntoElement {
     icon(
         if open {
-            "icons/chevron-down.svg"
+            "icons/caret-down.svg"
         } else {
-            "icons/chevron-right.svg"
+            "icons/caret-right.svg"
         },
         12.,
         color,

@@ -308,9 +308,9 @@ fn bar(
         })
     });
     let fill_icon = if buttons.filled {
-        "icons/copy.svg"
+        "icons/corners-in.svg"
     } else {
-        "icons/square.svg"
+        "icons/corners-out.svg"
     };
     let fill = if buttons.fill_acts() {
         let leaf = leaf.to_owned();
@@ -347,7 +347,7 @@ fn bar(
         .border_color(c.hairline)
         .text_size(px(theme::TEXT_BODY))
         .when(fit.grip, |bar| {
-            bar.child(icon("icons/grip-vertical.svg", BAR_ICON, c.muted))
+            bar.child(icon("icons/dots-six-vertical.svg", BAR_ICON, c.muted))
         })
         // The title gives way last, never under `TITLE_MIN`: the muted line, flex from nothing,
         // empties first.
