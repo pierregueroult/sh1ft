@@ -14,6 +14,12 @@ pub(crate) struct PaneDrag {
     pub tab: u64,
 }
 
+/// A task dragged from its sidebar row: its focused pane goes into the split.
+#[derive(Clone)]
+pub(crate) struct RowDrag {
+    pub task: u64,
+}
+
 /// What follows the pointer while a pane is dragged: a small pill of its bar.
 pub(crate) struct Ghost {
     pub icon: &'static str,

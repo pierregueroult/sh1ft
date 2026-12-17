@@ -2158,3 +2158,40 @@ fn the_focus_ring_lies_outside_the_card(cx: &mut TestAppContext) {
     assert_eq!(ring.right(), viewport.width - px(MAIN_PAD - RING));
     assert_eq!(ring.bottom(), viewport.height - px(MAIN_PAD - RING));
 }
+
+#[gpui::test]
+fn a_row_drop_moves_the_tasks_focused_pane_beside_the_target(cx: &mut TestAppContext) {
+    let (_iso, window, cx) = open(cx);
+    let (first, second) = tab_split_right(cx, &window);
+    cx.dispatch_action(NewTab);
+    wait_until(cx, &window, "a second task", |w, _| {
+        w.workspace().tabs.len() == 2 && w.selected_view().is_some()
+    });
+    let (task, moved) = window.read_with(cx, |w, _| {
+        let ws = w.workspace();
+        (
+            ws.selected_tab().unwrap().id,
+            ws.focused_leaf().unwrap().to_owned(),
+        )
+    });
+    window.update_in(cx, |w, window, cx| {
+        w.drop_row(task, &first, sh1ft::layout::Direction::Right, window, cx)
+    });
+    let (panes, tabs, focused) = window.read_with(cx, |w, _| {
+        let ws = w.workspace();
+        (
+            leaves(w),
+            ws.tabs.len(),
+            ws.focused_leaf().map(str::to_owned),
+        )
+    });
+    assert_eq!(panes, [first.clone(), moved.clone(), second.clone()]);
+    assert_eq!(tabs, 1, "the emptied task is gone");
+    assert_eq!(focused, Some(moved));
+
+    // The task left with its pane: dropping its row again changes nothing.
+    window.update_in(cx, |w, window, cx| {
+        w.drop_row(task, &second, sh1ft::layout::Direction::Left, window, cx)
+    });
+    assert_eq!(window.read_with(cx, |w, _| leaves(w)), panes);
+}

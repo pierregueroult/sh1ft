@@ -1894,13 +1894,7 @@ impl WorkspaceWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.drag_source = None;
-        let preview = self
-            .motion
-            .preview
-            .get("preview")
-            .map(|t| t.at(Instant::now()));
-        self.motion.preview.clear();
+        let preview = self.end_preview();
         let Some((target, zone)) = self.drop.take() else {
             cx.notify();
             return;
@@ -1909,20 +1903,104 @@ impl WorkspaceWindow {
             cx.notify();
             return;
         }
-        if let Some(from) = preview.filter(|_| !panes::reduce_motion()) {
-            let from = panes::uncard(from);
-            let now = Instant::now();
-            self.motion
-                .cards
-                .enter(&drag.leaf, from, from, now, Arm::DROP);
-        }
-        self.motion.arm(Arm::DROP);
+        self.land_from(&drag.leaf, preview);
         let leaf = drag.leaf.clone();
         self.select_with(window, cx, |ws| {
             match zone {
                 panes::Zone::Swap => ws.swap_leaves(&leaf, &target),
                 panes::Zone::Side(side) => ws.move_beside(&leaf, &target, side),
             };
+        });
+    }
+
+    /// Ends a drag's preview: where it was drawn last, if it was.
+    fn end_preview(&mut self) -> Option<Rect> {
+        self.drag_source = None;
+        let preview = self
+            .motion
+            .preview
+            .get("preview")
+            .map(|t| t.at(Instant::now()));
+        self.motion.preview.clear();
+        preview
+    }
+
+    /// Arms the drop's motion, with `leaf` gliding from the preview's card to its place.
+    fn land_from(&mut self, leaf: &str, preview: Option<Rect>) {
+        if let Some(from) = preview.filter(|_| !panes::reduce_motion()) {
+            let from = panes::uncard(from);
+            let now = Instant::now();
+            self.motion.cards.enter(leaf, from, from, now, Arm::DROP);
+        }
+        self.motion.arm(Arm::DROP);
+    }
+
+    /// Where a dragged task row would drop: beside the selected task's pane under `at`, its one
+    /// card when filled; a row never swaps.
+    pub(crate) fn drag_row_over(&mut self, at: Option<(f32, f32)>, cx: &mut Context<Self>) {
+        let area = self.center_area();
+        let drop = at.and_then(|(x, y)| {
+            let tab = self.workspace.selected_tab()?;
+            panes::drop_target(&panes::tab_rects(tab, area), "", x, y, false)
+        });
+        if drop != self.drop {
+            self.drop = drop;
+            cx.notify();
+        }
+    }
+
+    /// Drops a task's row where the preview shows: its focused pane joins the selected task.
+    pub(crate) fn drop_dragged_row(
+        &mut self,
+        drag: &panes::RowDrag,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let preview = self.end_preview();
+        match self.drop.take() {
+            Some((target, panes::Zone::Side(side))) => {
+                self.drop_row_from(drag.task, &target, side, preview, window, cx)
+            }
+            _ => cx.notify(),
+        }
+    }
+
+    /// Moves task `task`'s focused pane beside `target`, on `side`, into `target`'s task; a task
+    /// or pane gone since the drag began does nothing.
+    pub fn drop_row(
+        &mut self,
+        task: u64,
+        target: &str,
+        side: Direction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.drop_row_from(task, target, side, None, window, cx);
+    }
+
+    fn drop_row_from(
+        &mut self,
+        task: u64,
+        target: &str,
+        side: Direction,
+        preview: Option<Rect>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let leaf = self
+            .workspace
+            .tabs
+            .iter()
+            .find(|t| t.id == task)
+            .map(|t| t.focused.clone())
+            .filter(|leaf| self.workspace.tab_of(leaf).is_some_and(|t| t.id == task));
+        let Some(leaf) = leaf else {
+            cx.notify();
+            return;
+        };
+        self.land_from(&leaf, preview);
+        self.select_with(window, cx, |ws| {
+            ws.move_leaf_to(&leaf, target, side);
         });
     }
 

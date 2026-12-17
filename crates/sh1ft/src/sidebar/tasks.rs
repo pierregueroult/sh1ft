@@ -14,6 +14,7 @@ use super::{
 };
 use crate::keymap::KeymapView;
 use crate::layout::Rect;
+use crate::panes::{Ghost, RowDrag};
 use crate::sections::{self, AgentIcon, RowState, TaskRow, TaskSections};
 use crate::theme::{self, Chrome, KbdSize};
 use crate::window::WorkspaceWindow;
@@ -231,6 +232,22 @@ fn task_row(
         .when(!selected, |card| card.hover(move |s| s.bg(hover)))
         .cursor_pointer()
         .on_click(cx.listener(move |w, _, window, cx| w.select_tab(id, window, cx)))
+        // Another task's row drags into the split; a click still selects it.
+        .when(!selected, |card| {
+            let (glyph, title, c) = (
+                row.agent_icon.path(),
+                SharedString::from(row.title.clone()),
+                *c,
+            );
+            card.on_drag(RowDrag { task: id }, move |_, at, _, cx| {
+                cx.new(|_| Ghost {
+                    icon: glyph,
+                    title: title.clone(),
+                    at,
+                    c,
+                })
+            })
+        })
         .child(agent_tile(row.agent_icon, c))
         .child(
             div()

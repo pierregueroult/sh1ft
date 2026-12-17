@@ -8,7 +8,7 @@ use gpui::{
 mod drag;
 mod motion;
 
-pub(crate) use drag::{PaneDrag, Zone, target as drop_target, uncard};
+pub(crate) use drag::{Ghost, PaneDrag, RowDrag, Zone, target as drop_target, uncard};
 
 pub(crate) use motion::{PaneMotion, reduce_motion};
 
@@ -162,7 +162,7 @@ pub(crate) fn frames(drawn: Rect, last: Rect) -> (Rect, (f32, f32)) {
 }
 
 /// The layout rects of `tab` inside `area`: its focused pane alone when it is filled.
-fn tab_rects(tab: &Tab, area: Rect) -> Vec<(String, Rect)> {
+pub(crate) fn tab_rects(tab: &Tab, area: Rect) -> Vec<(String, Rect)> {
     if tab.zoomed {
         vec![(tab.focused.clone(), area)]
     } else {
@@ -468,6 +468,17 @@ pub(crate) fn body(
         }))
         .on_drop::<PaneDrag>(
             cx.listener(|w, drag: &PaneDrag, window, cx| w.drop_pane(drag, window, cx)),
+        )
+        .on_drag_move::<RowDrag>(cx.listener(|w, e: &gpui::DragMoveEvent<RowDrag>, _, cx| {
+            let at = e.event.position;
+            let local = (
+                f32::from(at.x - e.bounds.origin.x),
+                f32::from(at.y - e.bounds.origin.y),
+            );
+            w.drag_row_over(e.bounds.contains(&at).then_some(local), cx);
+        }))
+        .on_drop::<RowDrag>(
+            cx.listener(|w, drag: &RowDrag, window, cx| w.drop_dragged_row(drag, window, cx)),
         )
         // Another task, or any change under Reduce motion, fades in instead of moving.
         .with_animation(
