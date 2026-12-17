@@ -1,13 +1,16 @@
 //! The settings window: an Integrations section listing the agents sh1ft knows, whether each is
-//! installed and whether its version reports status by itself; then a GitLab section listing the
-//! hosts sh1ft holds a token for (never the token), each with a remove control.
+//! installed, whether its version reports status by itself and whether its sh1ft context hook is
+//! set up; then a GitLab section listing the hosts sh1ft holds a token for (never the token), each
+//! with a remove control.
 
+use std::collections::HashMap;
 use std::ffi::OsString;
 
 use gpui::{
     App, Bounds, Context, FocusHandle, Global, SharedString, TitlebarOptions, Window, WindowBounds,
     WindowHandle, WindowOptions, div, prelude::*, px, size,
 };
+use sh1ft_agents::hooks::{self, HookAgent};
 use sh1ft_agents::{AgentSpec, IntegrationState, detect, registry, state};
 
 use crate::api::mr::ForgeTokens;
@@ -18,6 +21,46 @@ pub struct AgentPath(pub OsString);
 
 impl Global for AgentPath {}
 
+/// The login environment's variables that say where agents keep their config: `HOME`,
+/// `CLAUDE_CONFIG_DIR`, `CODEX_HOME`.
+pub struct AgentEnv(pub HashMap<String, String>);
+
+impl Global for AgentEnv {}
+
+impl AgentEnv {
+    const KEYS: [&str; 3] = ["HOME", "CLAUDE_CONFIG_DIR", "CODEX_HOME"];
+
+    pub fn from_login(env: &HashMap<String, String>) -> AgentEnv {
+        AgentEnv(
+            Self::KEYS
+                .iter()
+                .filter_map(|k| env.get(*k).map(|v| ((*k).to_owned(), v.clone())))
+                .collect(),
+        )
+    }
+
+    /// The app's own, before the login shell answered.
+    fn from_app() -> AgentEnv {
+        AgentEnv(
+            Self::KEYS
+                .iter()
+                .filter_map(|k| std::env::var(k).ok().map(|v| ((*k).to_owned(), v)))
+                .collect(),
+        )
+    }
+}
+
+/// Whether an agent's user config runs `sh1ft context` at session start.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HookState {
+    /// sh1ft has no hook for this agent.
+    Unsupported,
+    NotSetUp,
+    SetUp,
+    /// The config cannot be read or changed: why.
+    Broken(String),
+}
+
 /// The one open settings window, if any.
 struct OpenWindow(WindowHandle<SettingsWindow>);
 
@@ -25,8 +68,12 @@ impl Global for OpenWindow {}
 
 pub struct SettingsWindow {
     path: OsString,
+    /// Where agents keep their config.
+    env: HashMap<String, String>,
     /// One entry per registry agent; `None` while its check runs.
     states: Vec<Option<IntegrationState>>,
+    /// One entry per registry agent; `None` while it is read or changed.
+    hooks: Vec<Option<HookState>>,
     /// Bumped on each check, so results from an older one are dropped.
     generation: u64,
     /// The hosts with a GitLab token; `None` while they are read, or without a store.
@@ -37,10 +84,16 @@ pub struct SettingsWindow {
 }
 
 impl SettingsWindow {
-    pub fn new(path: OsString, cx: &mut Context<Self>) -> SettingsWindow {
+    pub fn new(
+        path: OsString,
+        env: HashMap<String, String>,
+        cx: &mut Context<Self>,
+    ) -> SettingsWindow {
         let mut settings = SettingsWindow {
             path,
+            env,
             states: Vec::new(),
+            hooks: Vec::new(),
             generation: 0,
             hosts: None,
             gitlab_problem: None,
@@ -184,19 +237,42 @@ impl SettingsWindow {
             .collect()
     }
 
-    /// Runs every agent's `--version` off the UI thread, all at once (each may take up to 2 s).
+    /// Each agent's hook line, in registry order: empty when the agent is not installed or has
+    /// no hook.
+    pub fn hook_lines(&self) -> Vec<String> {
+        registry()
+            .iter()
+            .enumerate()
+            .map(|(i, spec)| {
+                match self.states.get(i).and_then(Option::as_ref) {
+                    None => return CHECKING.to_owned(),
+                    Some(IntegrationState::NotInstalled) => return String::new(),
+                    Some(_) => {}
+                }
+                hook_line(spec, self.hooks.get(i).and_then(Option::as_ref))
+            })
+            .collect()
+    }
+
+    /// Runs every agent's `--version` and reads its hook off the UI thread, all at once (each
+    /// may take up to 2 s).
     fn check(&mut self, cx: &mut Context<Self>) {
         self.generation += 1;
         let generation = self.generation;
         self.states = vec![None; registry().len()];
+        self.hooks = vec![None; registry().len()];
         for (i, spec) in registry().iter().enumerate() {
             let path = self.path.clone();
-            let found = cx.background_spawn(async move { state(spec, &detect(spec, &path)) });
+            let env = self.env.clone();
+            let found = cx.background_spawn(async move {
+                (state(spec, &detect(spec, &path)), hook_state(spec, &env))
+            });
             cx.spawn(async move |this, cx| {
-                let found = found.await;
+                let (found, hook) = found.await;
                 let _ = this.update(cx, |settings, cx| {
                     if settings.generation == generation {
                         settings.states[i] = Some(found);
+                        settings.hooks[i] = Some(hook);
                         cx.notify();
                     }
                 });
@@ -206,8 +282,67 @@ impl SettingsWindow {
         cx.notify();
     }
 
-    fn reopen(&mut self, path: OsString, window: &mut Window, cx: &mut Context<Self>) {
+    /// Adds agent `i`'s hook to its config, when it is not set up.
+    pub fn set_up_hook(&mut self, i: usize, cx: &mut Context<Self>) {
+        if self.hooks.get(i) == Some(&Some(HookState::NotSetUp)) {
+            self.change_hook(i, true, cx);
+        }
+    }
+
+    /// Takes agent `i`'s hook out of its config, when it is set up.
+    pub fn remove_hook(&mut self, i: usize, cx: &mut Context<Self>) {
+        if self.hooks.get(i) == Some(&Some(HookState::SetUp)) {
+            self.change_hook(i, false, cx);
+        }
+    }
+
+    /// Writes the change off the UI thread, then reads the file again for the line.
+    fn change_hook(&mut self, i: usize, add: bool, cx: &mut Context<Self>) {
+        let Some(spec) = registry().get(i) else {
+            return;
+        };
+        let Some(agent) = HookAgent::for_id(spec.id) else {
+            return;
+        };
+        let generation = self.generation;
+        let env = self.env.clone();
+        self.hooks[i] = None;
+        let done = cx.background_spawn(async move {
+            let Some(file) = hooks::config_file(agent, &env) else {
+                return HookState::Broken(NO_HOME.into());
+            };
+            let changed = if add {
+                hooks::set_up(&file, agent)
+            } else {
+                hooks::remove(&file)
+            };
+            match changed {
+                Ok(()) => hook_state(spec, &env),
+                Err(error) => HookState::Broken(error.to_string()),
+            }
+        });
+        cx.spawn(async move |this, cx| {
+            let state = done.await;
+            let _ = this.update(cx, |settings, cx| {
+                if settings.generation == generation {
+                    settings.hooks[i] = Some(state);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn reopen(
+        &mut self,
+        path: OsString,
+        env: HashMap<String, String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.path = path;
+        self.env = env;
         self.check(cx);
         self.read_hosts(cx);
         window.activate_window();
@@ -215,6 +350,48 @@ impl SettingsWindow {
 
     fn close(&mut self, _: &ClosePane, window: &mut Window, _cx: &mut Context<Self>) {
         window.remove_window();
+    }
+
+    /// The hook line of an installed agent sh1ft has a hook for, with its button.
+    fn hook_row(&self, i: usize, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let line = self.hook_lines().get(i).cloned().unwrap_or_default();
+        if line.is_empty() {
+            return None;
+        }
+        let state = self.hooks.get(i).and_then(Option::as_ref);
+        let c = crate::theme::current(cx);
+        let line_color = match state {
+            Some(HookState::SetUp) => c.status(Some("done")),
+            Some(HookState::Broken(_)) => c.status(Some("blocked")),
+            _ => c.muted,
+        };
+        let button = match state {
+            Some(HookState::NotSetUp) => Some(("Set up", true)),
+            Some(HookState::SetUp) => Some(("Remove", false)),
+            _ => None,
+        };
+        Some(
+            div()
+                .flex()
+                .flex_row()
+                .gap_2()
+                .text_sm()
+                .child(div().text_color(line_color).child(line))
+                .children(button.map(|(label, add)| {
+                    div()
+                        .id(("hook-button", i))
+                        .text_color(c.accent)
+                        .cursor_pointer()
+                        .child(label)
+                        .on_click(cx.listener(move |settings, _, _, cx| {
+                            if add {
+                                settings.set_up_hook(i, cx);
+                            } else {
+                                settings.remove_hook(i, cx);
+                            }
+                        }))
+                })),
+        )
     }
 
     fn row(&self, i: usize, spec: &'static AgentSpec, cx: &mut Context<Self>) -> impl IntoElement {
@@ -241,6 +418,9 @@ impl SettingsWindow {
                     .child(spec.name),
             )
             .child(div().text_sm().text_color(line_color).child(line));
+        if let Some(hook) = self.hook_row(i, cx) {
+            row = row.child(hook);
+        }
         if !installed {
             let hint = spec.install_hint;
             row = row.child(
@@ -257,10 +437,42 @@ impl SettingsWindow {
     }
 }
 
+const CHECKING: &str = "Checking…";
+const NO_HOME: &str = "no home folder in the login environment";
+
+/// Reads where agent `spec`'s hook stands.
+fn hook_state(spec: &AgentSpec, env: &HashMap<String, String>) -> HookState {
+    let Some(agent) = HookAgent::for_id(spec.id) else {
+        return HookState::Unsupported;
+    };
+    let Some(file) = hooks::config_file(agent, env) else {
+        return HookState::Broken(NO_HOME.into());
+    };
+    match hooks::read(&file) {
+        Ok(Some(doc)) if hooks::is_set_up(&doc) => HookState::SetUp,
+        Ok(_) => HookState::NotSetUp,
+        Err(error) => HookState::Broken(error.to_string()),
+    }
+}
+
+/// What the page says about agent `spec`'s hook; `None` while it is read or changed.
+pub fn hook_line(spec: &AgentSpec, state: Option<&HookState>) -> String {
+    match state {
+        None => CHECKING.into(),
+        Some(HookState::Unsupported) => String::new(),
+        Some(HookState::NotSetUp) => "sh1ft context: not set up".into(),
+        Some(HookState::SetUp) if HookAgent::for_id(spec.id) == Some(HookAgent::Codex) => {
+            "sh1ft context: set up. Approve it once in Codex with /hooks.".into()
+        }
+        Some(HookState::SetUp) => "sh1ft context: set up".into(),
+        Some(HookState::Broken(why)) => format!("sh1ft context: {why}"),
+    }
+}
+
 /// What the page says about an agent's status support; `None` while it is being checked.
 pub fn status_line(state: Option<&IntegrationState>) -> String {
     match state {
-        None => "Checking…".into(),
+        None => CHECKING.into(),
         Some(IntegrationState::NotInstalled) => "Not installed".into(),
         Some(IntegrationState::Native { version }) => {
             format!("Reports status natively (v{version})")
@@ -311,10 +523,13 @@ pub fn open_settings(cx: &mut App) {
         .map(|p| p.0.clone())
         .or_else(|| std::env::var_os("PATH"))
         .unwrap_or_default();
+    let env = cx
+        .try_global::<AgentEnv>()
+        .map_or_else(|| AgentEnv::from_app().0, |e| e.0.clone());
     if let Some(OpenWindow(handle)) = cx.try_global::<OpenWindow>() {
         let handle = *handle;
         let reopened = handle.update(cx, |settings, window, cx| {
-            settings.reopen(path.clone(), window, cx)
+            settings.reopen(path.clone(), env.clone(), window, cx)
         });
         if reopened.is_ok() {
             return;
@@ -331,7 +546,7 @@ pub fn open_settings(cx: &mut App) {
     };
     let opened = cx.open_window(options, |window, cx| {
         cx.new(|cx| {
-            let settings = SettingsWindow::new(path, cx);
+            let settings = SettingsWindow::new(path, env, cx);
             settings.focus.focus(window);
             settings
         })
