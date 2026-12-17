@@ -13,6 +13,7 @@ pub mod keymap;
 pub mod layout;
 #[cfg(target_os = "macos")]
 mod macos;
+pub mod motion;
 pub mod palette;
 mod panebar;
 mod panes;
