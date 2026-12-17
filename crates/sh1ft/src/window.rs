@@ -233,16 +233,19 @@ fn min_pane(window: &Window, cx: &App) -> (f32, f32) {
     )
 }
 
-/// Where the terminals' area starts in the window: right of the sidebar, a gap and the top bar
-/// down.
-pub(crate) const CENTER_ORIGIN: (f32, f32) = (sidebar::WIDTH, theme::GAP + theme::PANE_BAR);
+/// Where the terminals' area starts in the window: right of the sidebar, under the main area's
+/// padding, the top bar and a gap.
+pub(crate) const CENTER_ORIGIN: (f32, f32) = (
+    sidebar::WIDTH,
+    theme::MAIN_PAD + theme::TOP_BAR + theme::GAP,
+);
 
-/// The window minus the sidebar, inset by a gap on its other three sides (shadcn's
-/// `m-2 ml-0`), under the top bar: where the panes lie.
+/// The window minus the sidebar, inset by the main area's padding on its other three sides,
+/// under the top bar and a gap: where the panes lie.
 fn center_of(window: &Window) -> Size<Pixels> {
     let mut center = window.viewport_size();
-    center.width -= px(sidebar::WIDTH + theme::GAP);
-    center.height -= px(2. * theme::GAP + theme::PANE_BAR);
+    center.width -= px(sidebar::WIDTH + theme::MAIN_PAD);
+    center.height -= px(2. * theme::MAIN_PAD + theme::TOP_BAR + theme::GAP);
     center
 }
 
@@ -1901,6 +1904,7 @@ impl Render for WorkspaceWindow {
             .h_full()
             .flex()
             .flex_col()
+            .gap(px(theme::GAP))
             .child(crate::topbar::top_bar(self, &c, cx))
             .child(body);
         let notice = self
@@ -2028,9 +2032,9 @@ impl Render for WorkspaceWindow {
                     .min_w_0()
                     .h_full()
                     .flex()
-                    .pt(px(theme::GAP))
-                    .pr(px(theme::GAP))
-                    .pb(px(theme::GAP))
+                    .pt(px(theme::MAIN_PAD))
+                    .pr(px(theme::MAIN_PAD))
+                    .pb(px(theme::MAIN_PAD))
                     .child(center),
             )
             .children(self.prefix_chip().map(|chip| {

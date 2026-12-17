@@ -3,13 +3,25 @@
 
 use std::path::PathBuf;
 
-use gpui::{Context, Div, MouseButton, Stateful, div, prelude::*, px};
+use gpui::{
+    BoxShadow, Context, Div, FontWeight, MouseButton, Stateful, div, point, prelude::*, px,
+};
 
 use crate::panebar::bar_text;
 use crate::sections::{Section, TaskRow, section, task_row};
-use crate::theme::{self, Chrome, KbdSize};
+use crate::theme::{self, Chrome};
 use crate::window::WorkspaceWindow;
 use crate::workspace::{Workspace, now_ms};
+
+/// The height of the task pill, the shelf chips and `+ Add`.
+const PILL: f32 = 30.;
+/// Their corner radius.
+const PILL_RADIUS: f32 = 8.;
+/// The inset of the task pill's content, and of a shelf chip's.
+const TASK_PAD: f32 = 12.;
+const CHIP_PAD: f32 = 10.;
+/// The project dot before the task's title.
+const DOT: f32 = 7.;
 
 /// A shelf chip's words: its pane's bar title, and whether that pane waits for the owner (it
 /// would put its task in Needs you).
@@ -60,9 +72,12 @@ pub(crate) fn top_bar(w: &WorkspaceWindow, c: &Chrome, cx: &mut Context<Workspac
     let ws = w.workspace();
     let now = now_ms();
     let home = std::env::var_os("HOME").map(PathBuf::from);
-    let title = ws
-        .selected_tab()
-        .map(|tab| title_words(&task_row(ws, tab, now, home.as_deref(), w.keymap())));
+    // The project's color keys on the name the sidebar shows for it.
+    let title = ws.selected_tab().map(|tab| {
+        let row = task_row(ws, tab, now, home.as_deref(), w.keymap());
+        let (title, muted) = title_words(&row);
+        (title, muted, row.repo)
+    });
     let chips = chips(ws, now)
         .into_iter()
         .enumerate()
@@ -72,15 +87,13 @@ pub(crate) fn top_bar(w: &WorkspaceWindow, c: &Chrome, cx: &mut Context<Workspac
         .flex()
         .flex_row()
         .items_center()
-        .h(px(theme::PANE_BAR))
+        .h(px(theme::TOP_BAR))
         .gap(px(6.))
         .text_size(px(theme::TEXT_BODY))
         .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .children(title.map(|(title, muted)| title_chip(title, muted, c))),
+            div().flex_1().min_w_0().flex().children(
+                title.map(|(title, muted, project)| title_chip(title, muted, &project, c)),
+            ),
         )
         // Too many chips clip rather than push `+ Add` out of the window.
         .child(
@@ -96,23 +109,32 @@ pub(crate) fn top_bar(w: &WorkspaceWindow, c: &Chrome, cx: &mut Context<Workspac
         .child(add_button(w.keymap().action_caps("add_pane"), c, cx))
 }
 
-fn chip(c: &Chrome) -> Div {
+/// What the pill, the chips and `+ Add` share: their height and corners, content in a row.
+fn pill() -> Div {
     div()
         .flex()
         .flex_row()
         .items_center()
         .gap(px(6.))
-        .h(px(theme::PANE_BAR - theme::GAP))
-        .px(px(theme::ROW_INSET))
-        .rounded(px(theme::CHIP_RADIUS))
-        .bg(c.raised)
+        .h(px(PILL))
+        .rounded(px(PILL_RADIUS))
         .whitespace_nowrap()
 }
 
-fn title_chip(title: String, muted: String, c: &Chrome) -> Div {
-    chip(c)
+/// The selected task: its project's dot, its title, then whose agent works where.
+fn title_chip(title: String, muted: String, project: &str, c: &Chrome) -> Div {
+    pill()
+        .px(px(TASK_PAD))
+        .bg(c.raised)
         .min_w_0()
         .overflow_hidden()
+        .child(
+            div()
+                .flex_none()
+                .size(px(DOT))
+                .rounded_full()
+                .bg(c.tint(project)),
+        )
         .child(div().flex_none().text_color(c.text).child(title))
         .child(
             div()
@@ -132,9 +154,17 @@ fn shelf_chip(
     cx: &mut Context<WorkspaceWindow>,
 ) -> Stateful<Div> {
     let hover = c.hover;
-    chip(c)
+    pill()
         .id(("shelf", i))
         .flex_none()
+        .px(px(CHIP_PAD))
+        .bg(c.chip)
+        .shadow(vec![BoxShadow {
+            color: c.shadow,
+            offset: point(px(0.), px(1.)),
+            blur_radius: px(1.),
+            spread_radius: px(0.),
+        }])
         .cursor_pointer()
         .hover(move |d| d.bg(hover))
         .when(chip_words.waits, |d| {
@@ -163,15 +193,17 @@ fn add_button(
     c: &Chrome,
     cx: &mut Context<WorkspaceWindow>,
 ) -> Stateful<Div> {
-    let hover = c.hover;
-    chip(c)
+    pill()
         .id("add-pane")
         .flex_none()
+        .px(px(CHIP_PAD))
+        .bg(c.accent)
         .cursor_pointer()
-        .hover(move |d| d.bg(hover))
-        .text_color(c.accent)
+        .hover(|d| d.opacity(0.9))
+        .text_color(theme::on_accent(c))
+        .font_weight(FontWeight::SEMIBOLD)
         .child("+ Add")
-        .children(caps.map(|caps| theme::kbd(&caps, KbdSize::Small, c)))
+        .children(caps.map(|caps| theme::kbd_on_accent(&caps, c)))
         .on_click(cx.listener(|w, _, _, cx| w.open_add_palette(cx)))
 }
 

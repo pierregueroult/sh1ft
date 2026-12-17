@@ -443,10 +443,16 @@ fn the_terminal_area_leaves_room_for_the_bar(cx: &mut TestAppContext) {
         w.workspace().focused_address().unwrap().to_owned()
     });
     let card = window.read_with(cx, |w, _| w.pane_rect(&address)).unwrap();
-    // The window's top bar sits above the cards.
+    // Right of the 272 px sidebar; under the main area's padding, the top bar and a gap.
+    use sh1ft::theme::{GAP, MAIN_PAD, TOP_BAR};
+    assert_eq!(card.origin.x, gpui::px(272.));
+    assert_eq!(card.origin.y, gpui::px(MAIN_PAD + TOP_BAR + GAP));
+    // The main area's padding on the right and at the bottom, none on the left.
+    let viewport = cx.update(|window, _| window.viewport_size());
+    assert_eq!(card.size.width, viewport.width - gpui::px(272. + MAIN_PAD));
     assert_eq!(
-        card.origin.y,
-        gpui::px(sh1ft::theme::GAP + sh1ft::theme::PANE_BAR)
+        card.size.height,
+        viewport.height - gpui::px(2. * MAIN_PAD + TOP_BAR + GAP)
     );
     let (_, line_h) = cx.update(|window, cx| sh1ft_term::cell_size(window, cx));
     let expected =

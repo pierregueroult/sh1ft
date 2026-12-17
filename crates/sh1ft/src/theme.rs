@@ -17,19 +17,27 @@ pub const RADIUS: f32 = 8.;
 pub const CHIP_RADIUS: f32 = 6.;
 /// Smallest text.
 pub const TEXT_XS: f32 = 11.;
+/// Small text: the pane bars.
+pub const TEXT_SM: f32 = 12.;
 /// Body text.
 pub const TEXT_BODY: f32 = 13.;
-/// Inset of the sidebar's content from its edges.
-pub const SIDEBAR_INSET: f32 = 8.;
-/// Inset of a row's content.
+/// Inset of the sidebar's content from its sides and its bottom.
+pub const SIDEBAR_INSET: f32 = 12.;
+/// Inset of a row's content from its sides.
 pub const ROW_INSET: f32 = 10.;
-/// The space around the sidebar and the terminals, and between terminals: the window's color
+/// The space between terminal cards, and between the top bar and the cards: the window's color
 /// shows through it.
 pub const GAP: f32 = 8.;
-/// Corner radius of a terminal card (shadcn's `rounded-xl` on the inset content).
-pub const PANE_RADIUS: f32 = 12.;
-/// Height of the bar at the top of every pane card, and of the window's top bar.
-pub const PANE_BAR: f32 = 32.;
+/// The main area's padding on its top, right and bottom (none on the left, by the sidebar).
+pub const MAIN_PAD: f32 = 10.;
+/// Corner radius of a terminal card.
+pub const PANE_RADIUS: f32 = 10.;
+/// Corner radius of a floating panel: the palette and the dialogs.
+pub const OVERLAY_RADIUS: f32 = 12.;
+/// Height of the bar at the top of every pane card.
+pub const PANE_BAR: f32 = 28.;
+/// Height of the window's top bar, above the cards.
+pub const TOP_BAR: f32 = 32.;
 /// The band at the top of the sidebar that holds the traffic lights; the window drags from the
 /// native titlebar over it.
 pub const TRAFFIC_BAND: f32 = 40.;
@@ -254,11 +262,11 @@ pub fn on_accent(c: &Chrome) -> Hsla {
     c.card
 }
 
-/// A floating panel: card, hairline, the cards' radius.
+/// A floating panel: card, hairline, [`OVERLAY_RADIUS`].
 pub fn overlay(c: &Chrome) -> Div {
     div()
         .bg(c.card)
-        .rounded(px(PANE_RADIUS))
+        .rounded(px(OVERLAY_RADIUS))
         .border_1()
         .border_color(c.hairline)
 }

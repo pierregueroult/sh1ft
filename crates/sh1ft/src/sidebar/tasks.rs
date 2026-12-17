@@ -8,7 +8,7 @@ use gpui::{
     prelude::*, px,
 };
 
-use super::{ATTENTION, SETTLED, SHELLS, WORKING, header, is_open, opens_by_default};
+use super::{ATTENTION, SETTLED, SHELLS, WORKING, header, header_row, is_open, opens_by_default};
 use crate::keymap::KeymapView;
 use crate::sections::{self, RowState, TaskRow, TaskSections};
 use crate::theme::{self, Chrome, KbdSize};
@@ -44,7 +44,7 @@ pub(crate) fn drawn(ws: &Workspace, open: &SidebarPrefs) -> Vec<u64> {
         .collect()
 }
 
-/// The top list and the bottom list, each its headers and rows.
+/// The top list and the bottom list, each one element per section: its header and rows.
 pub(super) fn tasks(
     ws: &Workspace,
     open: &SidebarPrefs,
@@ -63,16 +63,12 @@ pub(super) fn tasks(
             continue;
         }
         let shown = shown(open, key);
-        let out = if folds(key) { &mut bottom } else { &mut top };
-        out.push(if folds(key) {
+        let mut items = vec![if folds(key) {
             header(key.into(), label.into(), ids.len(), shown, c, cx).into_any_element()
         } else {
             top_header(label, ids.len(), c).into_any_element()
-        });
-        if !shown {
-            continue;
-        }
-        for &id in ids {
+        }];
+        for &id in ids.iter().filter(|_| shown) {
             let Some(tab) = ws.tabs.iter().find(|t| t.id == id) else {
                 continue;
             };
@@ -82,27 +78,25 @@ pub(super) fn tasks(
                 .filter(|p| p.status.as_ref().is_some_and(|s| s.state == "done"))
                 .map(|p| p.address.clone());
             let selected = ws.selected == Some(id);
-            out.push(task_row(id, row, selected, done, mono.clone(), c, cx).into_any_element());
+            items.push(task_row(id, row, selected, done, mono.clone(), c, cx).into_any_element());
         }
+        let out = if folds(key) { &mut bottom } else { &mut top };
+        out.push(
+            div()
+                .flex_none()
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .children(items)
+                .into_any_element(),
+        );
     }
     (top, bottom)
 }
 
 /// A top section's header: its label and count, always open.
 fn top_header(label: &'static str, count: usize, c: &Chrome) -> impl IntoElement {
-    div()
-        .flex_none()
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(6.))
-        .h(px(26.))
-        .mt(px(4.))
-        .px(px(theme::ROW_INSET))
-        .text_size(px(theme::TEXT_XS))
-        .text_color(c.muted)
-        .child(div().flex_1().child(label))
-        .child(count.to_string())
+    header_row(label, count, c)
 }
 
 /// A task as T3 Code draws a thread: its repository, state and key; its title; where it works,

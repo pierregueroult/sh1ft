@@ -9,8 +9,9 @@
 | Zed monorepo | the real source, large, with workspace patches that do not apply to dependents |
 | `gpui-ce` | community fork 0.3.0, standalone |
 
-sh1ft uses **`gpui` 0.2.2 from crates.io**: official, no fork, plain Cargo dependency. Its source
-is vendored in `repos/gpui` ([decision 0001](../architecture/decisions/0001-vendor-dependencies.md)).
+sh1ft uses **`gpui` 0.2.2 from crates.io**: official, no fork, plain Cargo dependency. Its
+source is vendored in `repos/gpui`
+([decision 0001](../architecture/decisions/0001-vendor-dependencies.md)).
 Move to the standalone repository once Zed publishes it.
 
 ## Notes
@@ -19,7 +20,8 @@ Move to the standalone repository once Zed publishes it.
   `sum_tree`, `media`, `http_client`) from crates.io; they are not vendored.
 - On macOS it renders with Metal. Shaders compile at build time with `xcrun metal`, which needs
   Xcode and its "Metal Toolchain" component, now installed and used by default; the
-  `runtime_shaders` feature compiles them at app launch instead ([toolchain](../build/toolchain.md)).
+  `runtime_shaders` feature compiles them at app launch instead
+  ([toolchain](../build/toolchain.md)).
 - Start from `repos/gpui/examples` and `repos/gpui/docs`.
 
 ## Terminal rendering (spike 02)
@@ -102,8 +104,9 @@ Not covered yet: IME, grapheme clusters under mode 2027.
   the repository, the state and the key caps of the task's binding (`⌘` `1`, or `⌃` `A` `1` in
   the prefix mode, as `KeymapView::caps` reads the keymap in force); the title; the branch or
   folder, one fact (`N panes`, `MR !N`) and the agent's name. "New task" and `+ Add` show their
-  bindings' caps too (`theme::kbd`). A task keeps its number while it moves between sections. `sidebar::drawn` lists the rows the sidebar draws, for tests: it and the render
-  walk the sections apart, and a unit test holds them together.
+  bindings' caps too (`theme::kbd`). A task keeps its number while it moves between sections.
+  `sidebar::drawn` lists the rows the sidebar draws, for tests: it and the render walk the
+  sections apart, and a unit test holds them together.
 - An agent done or failed while on another pane stays in attention until its pane is focused
   with the window in front (`Workspace::mark_seen`). While the window is away, macOS gets a
   notification, and the Dock badge counts the agents waiting.
@@ -113,16 +116,17 @@ Not covered yet: IME, grapheme clusters under mode 2027.
 
 ## Panes (`panes.rs`, `panebar.rs`, `topbar.rs`)
 
-- Each pane is a card with its own bar: grip, title, a muted line, the diff's counts and file
-  arrows, then fill, minimize and close. The muted line is the agent's state and age, the diff's
-  base, the file nvim opened, or a shell's folder label (`~` for the home folder, else the
-  folder's name), not the spec's `in this worktree`.
-- A bar never overflows its card (`panes::bar_fit`): the title always shows, cut short but never
-  under 40 px. As the card narrows, the grip goes first, then the diff's counts, then its file
-  arrows (all of them fit from about 170 px for a shell, 280 px for a diff). Under 148 px the bar
+- Each pane is a card with its own bar, 28 px high: grip, title, a muted line right after it,
+  the diff's counts and file arrows, then minimize, fill and close. The muted line is the
+  agent's state and age, the diff's base, the file nvim opened, or a shell's folder label (`~`
+  for the home folder, else the folder's name), not the spec's `in this worktree`.
+- A bar never overflows its card (`panes::bar_fit`): the title always shows, cut short, the
+  title and its muted line together never under 40 px. As the card narrows, the grip goes
+  first, then the diff's counts, then its file arrows. Everything fits from 169 px for a shell,
+  and from 233 px plus the counts for a diff (284 px with `+12` `-3`). Under 148 px the bar
   clips what is left.
 - The focused card wears the accent ring only while the task shows more than one card: a lone
-  pane, or one filling the task, has the plain edge.
+  pane, or one filling the task, has the shadow the other cards wear.
 - The top bar holds the task's title chip, the shelf's chips (with the other panes while one
   fills the task) and `+ Add`.
 

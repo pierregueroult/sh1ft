@@ -1,7 +1,10 @@
 //! The task list: a native GPUI column on the window's fill, one row per task, sorted by what
 //! the task needs from you.
 
-use gpui::{Context, Hsla, IntoElement, ParentElement, SharedString, Styled, div, prelude::*, px};
+use gpui::{
+    Context, FontWeight, Hsla, IntoElement, ParentElement, SharedString, Styled, div, prelude::*,
+    px,
+};
 
 use crate::awake::Mode;
 use crate::keymap::KeymapView;
@@ -13,7 +16,17 @@ mod tasks;
 
 pub(crate) use tasks::drawn;
 
-pub(crate) const WIDTH: f32 = 220.;
+pub(crate) const WIDTH: f32 = 272.;
+/// The content's padding at the top, under the traffic lights' band.
+const PAD_TOP: f32 = 14.;
+/// The space between two sections.
+const SECTION_GAP: f32 = 16.;
+/// A section header's padding: on its sides, and under its label.
+const HEADER_PAD_X: f32 = 8.;
+const HEADER_PAD_BOTTOM: f32 = 6.;
+/// The bottom dock: room above its content, under its hairline, and between its parts.
+const DOCK_PAD_TOP: f32 = 8.;
+const DOCK_GAP: f32 = 4.;
 
 /// Order of urgency, most first.
 pub(crate) const URGENCY: [&str; 5] = ["blocked", "error", "working", "done", "idle"];
@@ -71,13 +84,13 @@ pub(crate) fn sidebar(input: SidebarInput, cx: &mut Context<WorkspaceWindow>) ->
     let (top, bottom) = tasks::tasks(workspace, open, keymap, &c, cx);
     let docked = !bottom.is_empty();
     // What needs you and the shells scroll at the top; what works and has settled is docked at
-    // the bottom, above a hairline, and scrolls on its own when it grows.
+    // the bottom, under a hairline above "New task", and scrolls on its own when it grows.
     let top = list("list", top).flex_shrink();
     let bottom = list("docked", bottom).flex_shrink();
     let notice = notice.map(|(text, problems)| {
         div()
             .id("notice")
-            .mx(px(theme::SIDEBAR_INSET))
+            .flex_none()
             .px(px(theme::ROW_INSET))
             .py(px(6.))
             .rounded(px(theme::RADIUS))
@@ -101,34 +114,75 @@ pub(crate) fn sidebar(input: SidebarInput, cx: &mut Context<WorkspaceWindow>) ->
         .text_size(px(theme::TEXT_BODY))
         // The traffic lights sit in this band; the window drags from it.
         .child(div().flex_none().h(px(theme::TRAFFIC_BAND)))
-        .child(top)
-        .child(div().flex_1())
-        .when(docked, |s| {
-            s.child(
-                div()
-                    .flex_none()
-                    .h(px(1.))
-                    .mx(px(theme::SIDEBAR_INSET))
-                    .bg(c.hairline),
-            )
-            .child(bottom)
-        })
-        .children(notice)
-        .child(footer(awake, keymap, &c, cx))
+        .child(
+            div()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .pt(px(PAD_TOP))
+                .px(px(theme::SIDEBAR_INSET))
+                .pb(px(theme::SIDEBAR_INSET))
+                .child(top)
+                .child(div().flex_1())
+                .child(
+                    div()
+                        .flex_shrink()
+                        .min_h_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(DOCK_GAP))
+                        .pt(px(DOCK_PAD_TOP))
+                        .border_t_1()
+                        .border_color(c.hairline)
+                        .when(docked, |dock| dock.child(bottom))
+                        .children(notice)
+                        .child(footer(awake, keymap, &c, cx)),
+                ),
+        )
 }
 
-/// A column of headers and rows that scrolls when it runs out of room.
+/// A column of sections that scrolls when it runs out of room.
 fn list(id: &'static str, items: Vec<gpui::AnyElement>) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
         .min_h_0()
         .flex()
         .flex_col()
-        .gap(px(2.))
-        .px(px(theme::SIDEBAR_INSET))
-        .pb(px(theme::SIDEBAR_INSET))
+        .gap(px(SECTION_GAP))
         .overflow_y_scroll()
         .children(items)
+}
+
+/// A section header's frame: padding 0 8 6, 12 px semibold label, the count right-aligned in
+/// `muted` after it.
+pub(super) fn header_row(label: impl Into<SharedString>, count: usize, c: &Chrome) -> gpui::Div {
+    div()
+        .flex_none()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(6.))
+        .px(px(HEADER_PAD_X))
+        .pb(px(HEADER_PAD_BOTTOM))
+        .text_size(px(theme::TEXT_SM))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(c.text)
+                .child(label.into()),
+        )
+        .child(
+            div()
+                .flex_none()
+                .text_color(c.muted)
+                .child(count.to_string()),
+        )
 }
 
 /// A foldable header: label, count, chevron.
@@ -141,31 +195,13 @@ pub(super) fn header(
     cx: &mut Context<WorkspaceWindow>,
 ) -> impl IntoElement {
     let toggle = key.clone();
-    div()
+    let hover = c.hover;
+    header_row(label, count, c)
         .id(SharedString::from(key))
-        .flex_none()
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(6.))
-        .h(px(26.))
-        .mt(px(4.))
-        .px(px(theme::ROW_INSET))
         .rounded(px(theme::RADIUS))
-        .text_size(px(theme::TEXT_XS))
-        .text_color(c.muted)
         .cursor_pointer()
-        .hover(|s| s.text_color(c.text))
+        .hover(move |s| s.bg(hover))
         .on_click(cx.listener(move |w, _, _, cx| w.toggle_section(&toggle, cx)))
-        .child(
-            div()
-                .flex_1()
-                .overflow_hidden()
-                .whitespace_nowrap()
-                .text_ellipsis()
-                .child(label),
-        )
-        .child(count.to_string())
         .child(chevron(open, c.muted))
 }
 
@@ -199,10 +235,9 @@ fn footer(
 ) -> impl IntoElement {
     div()
         .flex_none()
-        .p(px(theme::SIDEBAR_INSET))
         .flex()
         .flex_row()
-        .gap(px(2.))
+        .gap(px(DOCK_GAP))
         .child(new_tab(keymap.action_caps("new_tab"), c, cx))
         .child(keep_awake(awake, c, cx))
 }
