@@ -33,6 +33,8 @@ pub(crate) struct PaneMotion {
     pub chip_bounds: ChipBounds,
     /// The panes area's top left corner in the window, at the last paint.
     pub panes_origin: Rc<Cell<(f32, f32)>>,
+    /// Where a dragged pane would go, under the key `"preview"`: it eases between zones.
+    pub preview: Tracks<Rect>,
 }
 
 impl PaneMotion {
@@ -82,7 +84,7 @@ impl PaneMotion {
 
     /// Something still moves: the window asks for another frame only then.
     pub fn running(&self, now: Instant) -> bool {
-        self.cards.running(now) || self.flights.running(now)
+        self.cards.running(now) || self.flights.running(now) || self.preview.running(now)
     }
 
     /// How opaque a card is: one on its way in fades in, one flying to the shelf fades out.

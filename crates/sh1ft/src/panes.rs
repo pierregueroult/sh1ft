@@ -5,7 +5,10 @@ use gpui::{
     MouseButton, Stateful, canvas, div, point, prelude::*, px,
 };
 
+mod drag;
 mod motion;
+
+pub(crate) use drag::{PaneDrag, Zone, target as drop_target, uncard};
 
 pub(crate) use motion::{PaneMotion, reduce_motion};
 
@@ -259,6 +262,9 @@ pub(crate) fn body(
     let last = tab.visible().len() <= 1;
     let now = crate::workspace::now_ms();
     let mut ring = None;
+    let (dragged, drop) = w.pane_drag();
+    // A pane is dragged by its bar only where it has somewhere to go.
+    let draggable = !tab.zoomed && tab.visible().len() > 1;
     // The focused card is drawn last: the pane being moved passes over the ones making room.
     let mut rects = rects;
     rects.sort_by_key(|(address, _)| *address == tab.focused);
@@ -298,6 +304,11 @@ pub(crate) fn body(
                 // The ring rides on its card: it never moves on its own.
                 ring = Some(focus_ring(r, c));
             }
+            let title: gpui::SharedString = bar_text(w.workspace(), &address, now).title.into();
+            let drag = PaneDrag {
+                leaf: address.clone(),
+                tab: tab.id,
+            };
             let bar = bar(
                 w,
                 &address,
@@ -309,7 +320,25 @@ pub(crate) fn body(
                 now,
                 c,
                 cx,
-            );
+            )
+            .id(ElementId::Name(format!("bar:{address}").into()))
+            .when(draggable, |bar| {
+                let c = *c;
+                bar.cursor_grab().on_drag(drag, move |_, at, _, cx| {
+                    cx.new(|_| drag::Ghost {
+                        icon: "icons/terminal-window.svg",
+                        title: title.clone(),
+                        at,
+                        c,
+                    })
+                })
+            });
+            // The dragged card stays dimmed in its place until the drop.
+            let opacity = if dragged == Some(address.as_str()) {
+                opacity * DRAGGED_OPACITY
+            } else {
+                opacity
+            };
             // At its destination's size: the card clips it while it moves.
             let content = div()
                 .debug_selector(|| format!("pane-body:{address}"))
@@ -349,6 +378,24 @@ pub(crate) fn body(
                 .child(content)
         });
     let panes: Vec<_> = panes.collect();
+    // Where the dragged pane would go: the target's card, or its half on that side.
+    let preview = drop.and_then(|(target, zone)| {
+        let r = lasts.get(target)?;
+        Some(drag::preview(card(*r), *zone))
+    });
+    let preview = match preview {
+        Some(p) => {
+            let arm = (!reduce_motion()).then_some(Arm::PREVIEW);
+            Some(drop_preview(
+                motion.preview.drive("preview", p, instant, arm),
+                c,
+            ))
+        }
+        None => {
+            motion.preview.clear();
+            None
+        }
+    };
     let dividers = if tab.zoomed {
         Vec::new()
     } else {
@@ -403,11 +450,25 @@ pub(crate) fn body(
             .size_full(),
         )
         .children(panes)
+        .children(preview)
         // Over the cards, so a neighbor's shadow stays under it; under the dividers, which keep
         // their grip on the gap.
         .children(ring)
         .children(flights)
         .children(dividers)
+        .on_drag_move::<PaneDrag>(cx.listener(|w, e: &gpui::DragMoveEvent<PaneDrag>, _, cx| {
+            let drag = e.drag(cx).clone();
+            let at = e.event.position;
+            let inside = e.bounds.contains(&at);
+            let local = (
+                f32::from(at.x - e.bounds.origin.x),
+                f32::from(at.y - e.bounds.origin.y),
+            );
+            w.drag_pane_over(&drag, inside.then_some(local), cx);
+        }))
+        .on_drop::<PaneDrag>(
+            cx.listener(|w, drag: &PaneDrag, window, cx| w.drop_pane(drag, window, cx)),
+        )
         // Another task, or any change under Reduce motion, fades in instead of moving.
         .with_animation(
             ElementId::NamedInteger("panes-in".into(), fade),
@@ -546,6 +607,26 @@ fn bar(
         .children(counts)
         .children(arrows.into_iter().flatten())
         .children(controls)
+}
+
+/// How opaque a dragged card stays in its place.
+const DRAGGED_OPACITY: f32 = 0.4;
+
+/// Where a dragged pane would land: the accent, faint inside and ringed.
+fn drop_preview(r: Rect, c: &Chrome) -> Div {
+    let mut fill = c.accent;
+    fill.a *= 0.15;
+    div()
+        .debug_selector(|| "drop-preview".into())
+        .absolute()
+        .left(px(r.x))
+        .top(px(r.y))
+        .w(px(r.w))
+        .h(px(r.h))
+        .rounded(px(theme::PANE_RADIUS))
+        .bg(fill)
+        .border(px(1.5))
+        .border_color(c.accent)
 }
 
 /// The bar's own box: 28 px high, the card's color, its top corners rounded as the card's. GPUI

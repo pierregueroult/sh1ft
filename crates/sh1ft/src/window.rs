@@ -192,6 +192,9 @@ pub struct WorkspaceWindow {
     /// Bumped each time the palette opens: it eases in afresh.
     palette_opened: u64,
     palette_was: bool,
+    /// While a pane is dragged: the pane and the zone it would drop in, and the pane dragged.
+    drop: Option<(String, panes::Zone)>,
+    drag_source: Option<String>,
     /// The window's width at the last layout, which the sidebar's drawn width depends on.
     viewport: f32,
     /// The prefix machine; None in the default keyboard mode.
@@ -414,6 +417,8 @@ impl WorkspaceWindow {
             highlighted: None,
             palette_opened: 0,
             palette_was: false,
+            drop: None,
+            drag_source: None,
             confirm: None,
             palette: None,
             palette_loads: Vec::new(),
@@ -1857,6 +1862,75 @@ impl WorkspaceWindow {
         });
     }
 
+    /// Where a dragged pane would drop: the pane under `at` (the panes area's coordinates, `None`
+    /// off the area) and the zone there, in the task it comes from only.
+    pub(crate) fn drag_pane_over(
+        &mut self,
+        drag: &panes::PaneDrag,
+        at: Option<(f32, f32)>,
+        cx: &mut Context<Self>,
+    ) {
+        let area = self.center_area();
+        let drop = at.and_then(|(x, y)| {
+            let tab = self
+                .workspace
+                .selected_tab()
+                .filter(|t| t.id == drag.tab && !t.zoomed)?;
+            panes::drop_target(&tab.layout.rects(area), &drag.leaf, x, y, true)
+        });
+        let source = Some(drag.leaf.clone());
+        if drop != self.drop || source != self.drag_source {
+            self.drop = drop;
+            self.drag_source = source;
+            cx.notify();
+        }
+    }
+
+    /// Drops a dragged pane where the preview shows: swapped with the pane under it, or beside
+    /// it. It glides from the preview to its place, the others to theirs.
+    pub(crate) fn drop_pane(
+        &mut self,
+        drag: &panes::PaneDrag,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.drag_source = None;
+        let preview = self
+            .motion
+            .preview
+            .get("preview")
+            .map(|t| t.at(Instant::now()));
+        self.motion.preview.clear();
+        let Some((target, zone)) = self.drop.take() else {
+            cx.notify();
+            return;
+        };
+        if self.workspace.selected_tab().map(|t| t.id) != Some(drag.tab) {
+            cx.notify();
+            return;
+        }
+        if let Some(from) = preview.filter(|_| !panes::reduce_motion()) {
+            let from = panes::uncard(from);
+            let now = Instant::now();
+            self.motion
+                .cards
+                .enter(&drag.leaf, from, from, now, Arm::DROP);
+        }
+        self.motion.arm(Arm::DROP);
+        let leaf = drag.leaf.clone();
+        self.select_with(window, cx, |ws| {
+            match zone {
+                panes::Zone::Swap => ws.swap_leaves(&leaf, &target),
+                panes::Zone::Side(side) => ws.move_beside(&leaf, &target, side),
+            };
+        });
+    }
+
+    /// The pane being dragged, and where it would drop.
+    pub(crate) fn pane_drag(&self) -> (Option<&str>, Option<&(String, panes::Zone)>) {
+        (self.drag_source.as_deref(), self.drop.as_ref())
+    }
+
     fn resize(&mut self, dir: Direction, window: &mut Window, cx: &mut Context<Self>) {
         let area = self.center_area();
         let min = min_pane(window, cx);
@@ -2193,6 +2267,11 @@ impl Render for WorkspaceWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let now = std::time::Instant::now();
         self.frame_time = now;
+        // A drag that ended anywhere but on the panes leaves no preview behind.
+        if !cx.has_active_drag() {
+            self.drop = None;
+            self.drag_source = None;
+        }
         let c = theme::current(cx);
         self.viewport = viewport_width(window);
         let sidebar_width = self.sidebar_width();
