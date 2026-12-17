@@ -225,6 +225,14 @@ pub(crate) fn body(
     }
     motion.flights.retain(|key| !shown(key));
     motion.flights.retain_running(instant);
+    // A chip is measured only once drawn, a frame after its card took off: the flight follows it
+    // there, keeping its pace.
+    let flying: Vec<String> = motion.flights.keys().map(str::to_owned).collect();
+    for key in flying {
+        if let Some(chip) = motion.chip_rect(&key, origin) {
+            motion.flights.drive(&key, chip, instant, None);
+        }
+    }
     // A card coming in grows from the pane it split, or comes down from its chip.
     if let Some(arm) = arm {
         for (address, target) in &rects {
@@ -251,8 +259,6 @@ pub(crate) fn body(
     let last = tab.visible().len() <= 1;
     let now = crate::workspace::now_ms();
     let mut ring = None;
-    let moved_focus = motion.focused.as_deref() != Some(tab.focused.as_str());
-    motion.focused = Some(tab.focused.clone());
     let panes: Vec<_> = rects
         .into_iter()
         .map(|(address, target)| {
@@ -262,7 +268,8 @@ pub(crate) fn body(
             (address, frames(at, to), opacity)
         })
         .collect();
-    // The flights, under the cards that stay: a card on its way out never covers one at rest.
+    // The flights, over the cards that stay: the card growing into the room left never hides
+    // the one on its way to the shelf.
     let flights: Vec<_> = motion
         .flights
         .keys()
@@ -285,10 +292,8 @@ pub(crate) fn body(
         .map(|(address, (r, (term_w, term_h)), opacity)| {
             let focused = split && address == tab.focused;
             if focused {
-                // The ring rides on its card; it eases on its own only when the focus moves.
-                let ring_arm = moved_focus.then_some(Arm::RING).filter(|_| arm.is_some());
-                let at = motion.ring.drive("ring", r, instant, ring_arm);
-                ring = Some(focus_ring(at, c));
+                // The ring rides on its card: it never moves on its own.
+                ring = Some(focus_ring(r, c));
             }
             let bar = bar(
                 w,
@@ -394,11 +399,11 @@ pub(crate) fn body(
             .absolute()
             .size_full(),
         )
-        .children(flights)
         .children(panes)
         // Over the cards, so a neighbor's shadow stays under it; under the dividers, which keep
         // their grip on the gap.
         .children(ring)
+        .children(flights)
         .children(dividers)
         // Another task, or any change under Reduce motion, fades in instead of moving.
         .with_animation(

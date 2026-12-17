@@ -17,14 +17,10 @@ pub(crate) type ChipBounds = Rc<RefCell<HashMap<String, Rect>>>;
 pub(crate) struct PaneMotion {
     /// Each card, by its pane's address, in the panes area's coordinates.
     pub cards: Tracks<Rect>,
-    /// The focused card's accent ring, under the key `"ring"`.
-    pub ring: Tracks<Rect>,
     /// The motion the next frame plays, set by the change that asks for it.
     armed: Option<Arm>,
     /// The tab drawn last frame: another one snaps in rather than moving.
     pub tab: Option<u64>,
-    /// The pane focused last frame: the ring moves only when the focus does.
-    pub focused: Option<String>,
     /// Bumped for every change drawn as a fade instead of a movement: another task shown, or
     /// any change under Reduce motion.
     pub fade: u64,
@@ -76,7 +72,6 @@ impl PaneMotion {
         let first = self.tab.is_none();
         self.tab = Some(tab);
         self.cards.clear();
-        self.ring.clear();
         self.flights.clear();
         self.entered.clear();
         if !first {
@@ -87,13 +82,14 @@ impl PaneMotion {
 
     /// Something still moves: the window asks for another frame only then.
     pub fn running(&self, now: Instant) -> bool {
-        self.cards.running(now) || self.ring.running(now) || self.flights.running(now)
+        self.cards.running(now) || self.flights.running(now)
     }
 
     /// How opaque a card is: one on its way in fades in, one flying to the shelf fades out.
     pub fn opacity(&self, leaf: &str, now: Instant) -> f32 {
+        // A flying card stays whole for half its time, then fades as it lands on its chip.
         if let Some(flight) = self.flights.get(leaf) {
-            return 1. - flight.progress(now);
+            return (1. - (flight.elapsed(now) - 0.5) * 2.).clamp(0., 1.);
         }
         match self.cards.get(leaf) {
             Some(card) if self.entered.contains(leaf) => card.progress(now),
@@ -153,6 +149,8 @@ pub(crate) fn reduce_motion() -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
 
     const R: Rect = Rect {
@@ -207,6 +205,18 @@ mod tests {
         assert_eq!(m.begin(2, Some(Arm::PANES)), None);
         assert!(m.cards.is_empty(), "the last tab's cards are forgotten");
         assert_eq!(m.fade, fade + 1, "the new tab fades in");
+    }
+
+    #[test]
+    fn a_flying_card_stays_whole_for_half_its_way() {
+        let t0 = Instant::now();
+        let mut m = PaneMotion::default();
+        m.flights
+            .enter("a", R, Rect { w: 0., h: 0., ..R }, t0, Arm::SHELF);
+        assert_eq!(m.opacity("a", t0 + Duration::from_millis(110)), 1.);
+        let late = m.opacity("a", t0 + Duration::from_millis(200));
+        assert!(late > 0. && late < 1., "fading as it lands: {late}");
+        assert_eq!(m.opacity("a", t0 + Duration::from_millis(240)), 0.);
     }
 
     #[test]

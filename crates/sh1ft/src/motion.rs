@@ -73,8 +73,11 @@ impl Arm {
     };
     pub const PANES: Arm = arm(220);
     pub const CLOSE: Arm = arm(180);
-    pub const SHELF: Arm = arm(240);
-    pub const RING: Arm = arm(140);
+    /// To and from the shelf: off quickly, settling slowly.
+    pub const SHELF: Arm = Arm {
+        dur: Duration::from_millis(240),
+        ease: Ease::Out,
+    };
     pub const DROP: Arm = arm(220);
     pub const PREVIEW: Arm = arm(100);
 
@@ -135,6 +138,15 @@ impl<T: Lerp> Tween<T> {
     /// How far along it is, eased, from 0 to 1.
     pub fn progress(&self, now: Instant) -> f32 {
         self.arm.progress(self.start, now)
+    }
+
+    /// How much of its time has passed, from 0 to 1, without the easing.
+    pub fn elapsed(&self, now: Instant) -> f32 {
+        if self.arm.dur.is_zero() {
+            return 1.;
+        }
+        (now.saturating_duration_since(self.start).as_secs_f32() / self.arm.dur.as_secs_f32())
+            .min(1.)
     }
 
     pub fn running(&self, now: Instant) -> bool {
