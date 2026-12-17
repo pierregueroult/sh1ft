@@ -4,6 +4,7 @@
 //! sh1ft.app/Contents/
 //!   Info.plist                       dev.sh1ft.app
 //!   MacOS/sh1ft
+//!   Resources/AppIcon.icns           the app icon, drawn from resources/AppIcon.svg
 //!   Helpers/bin/sh1ft-cli            the `sh1ft` command, linked into each pane's PATH
 //!   Helpers/Herdr Core.app/Contents/
 //!     Info.plist                     dev.sh1ft.herdr-core, LSUIElement (no Dock icon)
@@ -51,6 +52,10 @@ fn layout(root: &Path, built: &Built, core_bin: &Path, contents: &Path) -> Vec<(
     vec![
         (built.client.clone(), contents.join("MacOS/sh1ft")),
         (resources.join("Info.plist"), contents.join("Info.plist")),
+        (
+            resources.join("AppIcon.icns"),
+            contents.join("Resources/AppIcon.icns"),
+        ),
         (built.cli.clone(), contents.join("Helpers/bin/sh1ft-cli")),
         (core_bin.to_path_buf(), helper.join("MacOS/herdr-core")),
         (
@@ -111,7 +116,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_command_ships_in_helpers_bin() {
+    fn the_command_and_the_icon_ship_in_the_bundle() {
         let root = Path::new("/w");
         let built = Built {
             client: root.join("target/release/sh1ft"),
@@ -131,6 +136,10 @@ mod tests {
             PathBuf::from("/w/core"),
             contents.join("Helpers/Herdr Core.app/Contents/MacOS/herdr-core"),
         )));
-        assert_eq!(files.len(), 5);
+        assert!(files.contains(&(
+            root.join("crates/sh1ft/resources/AppIcon.icns"),
+            contents.join("Resources/AppIcon.icns"),
+        )));
+        assert_eq!(files.len(), 6);
     }
 }

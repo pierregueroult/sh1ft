@@ -1,6 +1,7 @@
 //! The main window: the native tab list on the left, the selected terminal in the center.
 
 mod forge;
+mod launcher;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
@@ -33,10 +34,10 @@ use crate::keymap::{Command, KeymapView, Prefix, PrefixOutcome};
 use crate::layout::{Dir, Direction, Rect};
 use crate::palette::{self, Entry, Palette as PaletteState, Shown};
 use crate::panes::{self, DividerDrag};
-use crate::recipe::{Recipe, launch_argv};
+use crate::recipe::{Launch, Recipe, launch_argv};
 use crate::sidebar;
 use crate::theme;
-use crate::workspace::{self, Effect, LABEL, Saved, ViewState, Workspace};
+use crate::workspace::{self, Effect, LABEL, Saved, SidebarPrefs, ViewState, Workspace};
 
 /// Lines of scrollback kept by a view, and asked back from the core on attach.
 const SCROLLBACK: usize = 10_000;
@@ -88,6 +89,7 @@ actions!(
         ShowDiff,
         AddPane,
         MinimizePane,
+        ToggleSidebar,
     ]
 );
 
@@ -164,20 +166,23 @@ pub struct WorkspaceWindow {
     held: crate::awake::Hold,
     #[cfg(target_os = "macos")]
     sleep: crate::macos::SleepHold,
-    /// The Liquid Glass under the terminal cards, when the config asks for it.
-    #[cfg(target_os = "macos")]
-    glass: crate::macos::GlassLayer,
     /// Redraws the agents' ages now and then, while the agents view shows.
     clock: Option<gpui::Task<()>>,
     /// The center's size at the last render: where the selected tab's panes are laid out.
     center: Size<Pixels>,
     dragging: Option<DividerDrag>,
+    /// The sidebar's edge while held.
+    sidebar_drag: Option<SidebarDrag>,
     /// The prefix machine; None in the default keyboard mode.
     prefix: Option<Prefix>,
+    /// The keys the chrome shows, in the keyboard mode in force.
+    keymap: KeymapView,
     /// A paste held for the user's answer, and the terminal it goes to.
     confirm: Option<(Entity<TerminalView>, String)>,
     /// The command palette or the config problems, while open.
     palette: Option<Shown>,
+    /// The launcher's branches and merge requests being loaded: dropped when it closes.
+    palette_loads: Vec<gpui::Task<()>>,
     /// A quit held for the user's answer: the agents still working and the unsent review
     /// comments when it was asked.
     quit_confirm: Option<(usize, usize)>,
@@ -234,65 +239,53 @@ fn min_pane(window: &Window, cx: &App) -> (f32, f32) {
     )
 }
 
-/// The window filled with `color` but for rounded holes at `holes`: one path filled even-odd,
-/// since GPUI cannot cut a hole in a background.
-fn backdrop(color: gpui::Hsla, holes: Vec<Rect>) -> impl IntoElement {
-    gpui::canvas(
-        |_, _, _| {},
-        move |bounds, _, window, _| {
-            let mut path = gpui::PathBuilder::fill();
-            let (o, s) = (bounds.origin, bounds.size);
-            path.add_polygon(
-                &[
-                    o,
-                    point(o.x + s.width, o.y),
-                    point(o.x + s.width, o.y + s.height),
-                    point(o.x, o.y + s.height),
-                ],
-                true,
-            );
-            for r in &holes {
-                rounded_rect(&mut path, o, r, theme::PANE_RADIUS);
-            }
-            if let Ok(path) = path.build() {
-                window.paint_path(path, color);
-            }
-        },
-    )
-    .absolute()
-    .size_full()
+/// A drag on the sidebar's edge, while the button is held.
+#[derive(Debug, Clone, Copy)]
+struct SidebarDrag {
+    /// What letting go does: the live width, or hide.
+    to: sidebar::Drag,
+    /// Where the pointer is, for the width chip.
+    pointer: Point<Pixels>,
+    /// How far right of the edge the press landed, so a press alone moves nothing.
+    grab: f32,
 }
 
-/// Adds a closed rounded rectangle to `path`, `r` from `origin`.
-fn rounded_rect(path: &mut gpui::PathBuilder, origin: Point<Pixels>, r: &Rect, radius: f32) {
-    let radius = radius.min(r.w / 2.).min(r.h / 2.).max(0.);
-    let at = |x: f32, y: f32| point(origin.x + px(x), origin.y + px(y));
-    let arc = |path: &mut gpui::PathBuilder, x: f32, y: f32| {
-        path.arc_to(point(px(radius), px(radius)), px(0.), false, true, at(x, y));
+impl SidebarDrag {
+    /// The width the sidebar draws at while held: never under the minimum.
+    fn width(self) -> f32 {
+        match self.to {
+            sidebar::Drag::Width(width) => width,
+            sidebar::Drag::Hide => theme::SIDEBAR_MIN,
+        }
+    }
+}
+
+/// The sidebar's width on screen: its saved width, 0 when collapsed.
+fn shown_width(sidebar: &SidebarPrefs) -> f32 {
+    if sidebar.collapsed {
+        0.
+    } else {
+        sidebar.width()
+    }
+}
+
+/// Where the terminals' area starts in the window: right of the sidebar (the main area's padding
+/// when it is collapsed), under the main area's padding, the top bar and a gap.
+fn center_origin_for(sidebar_width: f32) -> (f32, f32) {
+    let x = if sidebar_width > 0. {
+        sidebar_width
+    } else {
+        theme::MAIN_PAD
     };
-    let (l, t, rt, b) = (r.x, r.y, r.x + r.w, r.y + r.h);
-    path.move_to(at(l + radius, t));
-    path.line_to(at(rt - radius, t));
-    arc(path, rt, t + radius);
-    path.line_to(at(rt, b - radius));
-    arc(path, rt - radius, b);
-    path.line_to(at(l + radius, b));
-    arc(path, l, b - radius);
-    path.line_to(at(l, t + radius));
-    arc(path, l + radius, t);
-    path.close();
+    (x, theme::MAIN_PAD + theme::TOP_BAR + theme::GAP)
 }
 
-/// Where the terminals' area starts in the window: right of the sidebar, a gap and the top bar
-/// down.
-pub(crate) const CENTER_ORIGIN: (f32, f32) = (sidebar::WIDTH, theme::GAP + theme::PANE_BAR);
-
-/// The window minus the sidebar, inset by a gap on its other three sides (shadcn's
-/// `m-2 ml-0`), under the top bar: where the panes lie.
-fn center_of(window: &Window) -> Size<Pixels> {
+/// The window minus the sidebar, inset by the main area's padding on its other sides (the left
+/// one too when the sidebar is collapsed), under the top bar and a gap: where the panes lie.
+fn center_of(window: &Window, sidebar_width: f32) -> Size<Pixels> {
     let mut center = window.viewport_size();
-    center.width -= px(sidebar::WIDTH + theme::GAP);
-    center.height -= px(2. * theme::GAP + theme::PANE_BAR);
+    center.width -= px(center_origin_for(sidebar_width).0 + theme::MAIN_PAD);
+    center.height -= px(2. * theme::MAIN_PAD + theme::TOP_BAR + theme::GAP);
     center
 }
 
@@ -353,7 +346,7 @@ impl WorkspaceWindow {
         crate::macos::ask_to_notify();
         let focus = cx.focus_handle();
         focus.focus(window);
-        let center = center_of(window);
+        let center = center_of(window, shown_width(&workspace.sidebar));
         WorkspaceWindow {
             client,
             workspace,
@@ -373,13 +366,13 @@ impl WorkspaceWindow {
             held: crate::awake::Hold::default(),
             #[cfg(target_os = "macos")]
             sleep: crate::macos::SleepHold::default(),
-            #[cfg(target_os = "macos")]
-            glass: Default::default(),
             clock: None,
             center,
             dragging: None,
+            sidebar_drag: None,
             confirm: None,
             palette: None,
+            palette_loads: Vec::new(),
             quit_confirm: None,
             quitting: false,
             diffs: HashMap::new(),
@@ -390,6 +383,10 @@ impl WorkspaceWindow {
             prefix: cx
                 .try_global::<ConfigState>()
                 .and_then(|state| Prefix::for_config(&state.config)),
+            keymap: cx.try_global::<ConfigState>().map_or_else(
+                || KeymapView::from_config(&sh1ft_config::Config::default()),
+                |state| KeymapView::from_config(&state.config),
+            ),
         }
     }
 
@@ -553,6 +550,17 @@ impl WorkspaceWindow {
     /// Takes the keyboard mode from `config`: the prefix machine or none.
     pub fn set_keymap(&mut self, config: &sh1ft_config::Config) {
         self.prefix = Prefix::for_config(config);
+        self.keymap = KeymapView::from_config(config);
+    }
+
+    /// Keep Awake's mode, and whether it holds sleep off now.
+    pub(crate) fn awake(&self) -> (crate::awake::Mode, bool) {
+        (self.workspace.awake, self.held.any())
+    }
+
+    /// The keys the chrome shows, in the keyboard mode in force.
+    pub(crate) fn keymap(&self) -> &KeymapView {
+        &self.keymap
     }
 
     pub fn prefix_pending(&self) -> bool {
@@ -1094,25 +1102,40 @@ impl WorkspaceWindow {
         }
     }
 
+    /// The task the launcher is scoped to, after `Tab` on its row.
+    pub fn palette_scope(&self) -> Option<u64> {
+        match &self.palette {
+            Some(Shown::Commands(p)) => p.scope(),
+            _ => None,
+        }
+    }
+
     fn open_palette(&mut self, cx: &mut Context<Self>) {
         let defaults = sh1ft_config::Config::default();
         let state = cx.try_global::<ConfigState>();
         let config = state.map_or(&defaults, |s| &s.config);
         let problems = state.map_or(0, |s| s.problems.len());
-        let keymap = KeymapView::from_config(config);
-        let entries = palette::entries(&self.workspace, &keymap, problems, &config.theme);
-        self.palette = Some(Shown::Commands(PaletteState::new(entries)));
+        let entries = palette::entries(&self.workspace, problems, &config.theme);
+        let (cwd, project) = palette::start_place(&self.workspace, &self.settings.home);
+        let choice = palette::sources::agent_choice(cx).0;
+        let launcher = PaletteState::new(entries)
+            .with_agents(palette::sources::session_agents(cx))
+            .remembering(choice)
+            .starting_in(cwd, project);
+        self.palette = Some(Shown::Commands(Box::new(launcher)));
+        self.load_palette_sources(cx);
         cx.notify();
     }
 
     /// `+ Add` and `cmd-alt-s`: the palette in its `Add` mode.
     pub(crate) fn open_add_palette(&mut self, cx: &mut Context<Self>) {
         let entries = palette::add_entries(&self.workspace, workspace::now_ms());
-        self.palette = Some(Shown::Commands(PaletteState::add(entries)));
+        self.palette = Some(Shown::Commands(Box::new(PaletteState::add(entries))));
         cx.notify();
     }
 
     pub(crate) fn close_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.palette_loads.clear();
         if self.palette.take().is_some() {
             self.refocus(window, cx);
             cx.notify();
@@ -1170,9 +1193,24 @@ impl WorkspaceWindow {
             return;
         };
         match key.key.as_str() {
-            "escape" => return self.close_palette(window, cx),
+            // A scoped list goes back to everything; only then does `escape` close.
+            "escape" => {
+                if !p.back() {
+                    return self.close_palette(window, cx);
+                }
+            }
+            "tab" if !(m.control || m.alt || m.platform || m.shift) => p.tab(),
             "enter" => {
-                let chosen = p.chosen().cloned();
+                // `cmd-enter` runs the start row from anywhere in the list.
+                let chosen = if m.platform {
+                    match p.start_row() {
+                        Some(start) => Some(start.clone()),
+                        // No start row (a blank query, a scope, `+ Add`): nothing to run.
+                        None => return,
+                    }
+                } else {
+                    p.chosen().cloned()
+                };
                 self.palette = None;
                 self.refocus(window, cx);
                 if let Some(entry) = chosen {
@@ -1185,7 +1223,12 @@ impl WorkspaceWindow {
             "down" => p.move_by(1),
             "p" if m.control => p.move_by(-1),
             "n" if m.control => p.move_by(1),
-            "backspace" => p.backspace(),
+            // On an empty query a scoped list goes back to everything first.
+            "backspace" => {
+                if !(p.query.is_empty() && p.back()) {
+                    p.backspace();
+                }
+            }
             "space" if !(m.control || m.alt || m.platform) => p.type_text(" "),
             _ => {
                 if let Some(text) = palette::typed(key) {
@@ -1196,7 +1239,9 @@ impl WorkspaceWindow {
         cx.notify();
     }
 
+    /// Runs the palette's chosen entry, the palette already closed: its loads stop.
     fn run_entry(&mut self, entry: Entry, window: &mut Window, cx: &mut Context<Self>) {
+        self.palette_loads.clear();
         match entry {
             Entry::Action {
                 run: Command::Action(action),
@@ -1222,6 +1267,17 @@ impl WorkspaceWindow {
             Entry::MovePane { leaf, to, .. } => self.select_with(window, cx, |ws| {
                 ws.move_leaf(&leaf, to);
             }),
+            Entry::Pane { leaf, .. } => self.select_address(&leaf, window, cx),
+            Entry::Branch { root, name, .. } => self.run_branch(name, root, window, cx),
+            Entry::MergeRequest { url, host, .. } => {
+                if palette::sources::mr_url_opens(&url, &host) {
+                    cx.open_url(&url);
+                }
+            }
+            Entry::TaskAction { task, action } => self.run_task_action(task, action, window, cx),
+            Entry::StartTask {
+                query, cwd, agent, ..
+            } => self.run_start_task(agent.as_ref(), &query, cwd, window, cx),
         }
     }
 
@@ -1329,72 +1385,25 @@ impl WorkspaceWindow {
             .map(|(_, r)| panes::card(r))
     }
 
-    /// Where the selected tab's cards lie in the window: the backdrop leaves them open.
-    fn holes(&self) -> Vec<Rect> {
-        let area = self.center_area();
-        let cards = match self.workspace.selected_tab() {
-            Some(tab) if tab.zoomed => vec![panes::card(area)],
-            Some(tab) => tab
-                .layout
-                .rects(area)
-                .into_iter()
-                .map(|(_, r)| panes::card(r))
-                .collect(),
-            None => vec![panes::card(area)],
-        };
-        cards
-            .into_iter()
-            .map(|r| Rect {
-                x: r.x + CENTER_ORIGIN.0,
-                y: r.y + CENTER_ORIGIN.1,
-                ..r
-            })
-            .collect()
+    /// The sidebar's width on screen, 0 when collapsed; the live width while its edge is held.
+    pub fn sidebar_width(&self) -> f32 {
+        match self.sidebar_drag {
+            Some(drag) if !self.workspace.sidebar.collapsed => drag.width(),
+            _ => shown_width(&self.workspace.sidebar),
+        }
     }
 
-    /// Puts the Liquid Glass under the cards, or takes it away when the config has none.
-    #[cfg(target_os = "macos")]
-    fn sync_glass(&mut self, window: &Window, holes: &[Rect], cx: &App) {
-        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-        let config = cx.try_global::<ConfigState>().map(|state| &state.config);
-        let glass = config.and_then(crate::appearance::glass);
-        let (Some(config), Some(glass)) = (config, glass) else {
-            self.glass.clear();
-            return;
-        };
-        let Ok(handle) = HasWindowHandle::window_handle(window) else {
-            return;
-        };
-        let RawWindowHandle::AppKit(handle) = handle.as_raw() else {
-            return;
-        };
-        let style = match glass {
-            sh1ft_config::Glass::Regular => 0,
-            sh1ft_config::Glass::Clear => 1,
-        };
-        let cards: Vec<[f64; 4]> = holes
-            .iter()
-            .map(|r| [r.x, r.y, r.w, r.h].map(f64::from))
-            .collect();
-        let background = cx
-            .try_global::<sh1ft_term::Appearance>()
-            .map(|a| a.background)
-            .unwrap_or_default();
-        self.glass.sync(
-            handle.ns_view.as_ptr().cast(),
-            &cards,
-            style,
-            crate::appearance::glass_tint(config, background),
-            window.is_window_active(),
-            f64::from(theme::PANE_RADIUS),
-        );
+    /// Where the terminals' area starts in the window, for the layout and the hit tests alike.
+    pub fn center_origin(&self) -> (f32, f32) {
+        center_origin_for(self.sidebar_width())
     }
 
     /// A pane's bounds in the window, as last laid out.
     pub fn pane_rect(&self, address: &str) -> Option<Bounds<Pixels>> {
         let r = self.pane_area(address)?;
+        let (x, y) = self.center_origin();
         Some(Bounds::new(
-            point(px(CENTER_ORIGIN.0 + r.x), px(CENTER_ORIGIN.1 + r.y)),
+            point(px(x + r.x), px(y + r.y)),
             size(px(r.w), px(r.h)),
         ))
     }
@@ -1490,6 +1499,16 @@ impl WorkspaceWindow {
         cx.notify();
     }
 
+    /// Hides the sidebar, or shows it again at its last width; `ui.json` keeps the state.
+    pub(crate) fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
+        self.sidebar_drag = None;
+        self.workspace.sidebar.toggle_collapsed();
+        if let Some(path) = &self.settings.ui_path {
+            let _ = self.workspace.save(path);
+        }
+        cx.notify();
+    }
+
     /// What `ui.json` keeps.
     fn saved_state(&self) -> Saved {
         self.workspace.saved()
@@ -1552,7 +1571,7 @@ impl WorkspaceWindow {
         self.workspace.set_view(address, ViewState::Attached);
         let client = self.client.clone();
         // The size the view will get, so the program is not squeezed to a default and back.
-        self.center = center_of(window);
+        self.center = center_of(window, self.sidebar_width());
         let area = panes::terminal_rect(
             self.pane_area(address)
                 .unwrap_or_else(|| panes::card(self.center_area())),
@@ -1655,14 +1674,32 @@ impl WorkspaceWindow {
         cx: &mut Context<Self>,
     ) {
         let cwd = self.focused_cwd();
-        self.start(split, Recipe { argv: vec![], cwd }, window, cx);
+        self.start(
+            split,
+            Recipe {
+                argv: vec![],
+                cwd,
+                launch: Launch::Script,
+            },
+            window,
+            cx,
+        );
     }
 
     /// `+ Add`'s programs: `argv` through the login shell, in the focused pane's folder, right
     /// of it.
     fn run_beside(&mut self, argv: Vec<String>, window: &mut Window, cx: &mut Context<Self>) {
         let cwd = self.focused_cwd();
-        self.start(Some(Dir::Row), Recipe { argv, cwd }, window, cx);
+        self.start(
+            Some(Dir::Row),
+            Recipe {
+                argv,
+                cwd,
+                launch: Launch::Script,
+            },
+            window,
+            cx,
+        );
     }
 
     /// The focused terminal's folder (the one a focused diff pane follows, else the task's
@@ -1770,8 +1807,9 @@ impl WorkspaceWindow {
             self.end_drag();
             return;
         }
-        let x = f32::from(position.x) - CENTER_ORIGIN.0;
-        let y = f32::from(position.y) - CENTER_ORIGIN.1;
+        let (left, top) = self.center_origin();
+        let x = f32::from(position.x) - left;
+        let y = f32::from(position.y) - top;
         let area = self.center_area();
         let min = min_pane(window, cx);
         if let Some(tab) = self.workspace.tab_mut(drag.tab)
@@ -1787,6 +1825,97 @@ impl WorkspaceWindow {
         if self.dragging.take().is_some()
             && let Some(path) = &self.settings.ui_path
         {
+            let _ = self.workspace.save(path);
+        }
+    }
+
+    /// A press on the sidebar's edge: the second click of a double-click resets the width, a
+    /// first one holds the edge.
+    pub(crate) fn start_sidebar_drag(
+        &mut self,
+        position: Point<Pixels>,
+        clicks: usize,
+        cx: &mut Context<Self>,
+    ) {
+        if clicks == 2 {
+            self.sidebar_drag = None;
+            self.workspace.sidebar.set_width(theme::SIDEBAR_WIDTH);
+            self.save_ui();
+            cx.notify();
+            return;
+        }
+        let width = self.sidebar_width();
+        self.sidebar_drag = Some(SidebarDrag {
+            to: sidebar::Drag::Width(width),
+            pointer: position,
+            grab: f32::from(position.x) - width,
+        });
+        cx.notify();
+    }
+
+    /// The widest the sidebar may go: what leaves the selected tab's panes their narrowest.
+    fn sidebar_cap(&self, window: &Window, cx: &App) -> f32 {
+        let columns = self
+            .workspace
+            .selected_tab()
+            .map_or(1, |tab| if tab.zoomed { 1 } else { tab.layout.columns() });
+        f32::from(window.viewport_size().width)
+            - theme::MAIN_PAD
+            - min_pane(window, cx).0 * columns as f32
+    }
+
+    /// Follows the pointer while the sidebar's edge is held: the panes are laid out at the live
+    /// width on every move. The button up, seen here or on the root, ends the drag.
+    fn sidebar_drag_to(
+        &mut self,
+        position: Point<Pixels>,
+        held: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(drag) = self.sidebar_drag else {
+            return;
+        };
+        if !held {
+            self.end_sidebar_drag(cx);
+            return;
+        }
+        let cap = self.sidebar_cap(window, cx);
+        self.sidebar_drag = Some(SidebarDrag {
+            to: sidebar::drag_to(f32::from(position.x) - drag.grab, cap),
+            pointer: position,
+            ..drag
+        });
+        cx.notify();
+    }
+
+    /// Lets the sidebar's edge go: it keeps the live width, or hides at the width it had.
+    /// `ui.json` is written here only, once per drag.
+    fn end_sidebar_drag(&mut self, cx: &mut Context<Self>) {
+        let Some(drag) = self.sidebar_drag.take() else {
+            return;
+        };
+        let prefs = &mut self.workspace.sidebar;
+        let changed = match drag.to {
+            sidebar::Drag::Hide => {
+                prefs.collapsed = true;
+                true
+            }
+            sidebar::Drag::Width(width) => {
+                let before = prefs.width();
+                prefs.set_width(width);
+                prefs.width() != before
+            }
+        };
+        if changed {
+            self.save_ui();
+        }
+        cx.notify();
+    }
+
+    /// Writes `ui.json`, when the window has one.
+    fn save_ui(&self) {
+        if let Some(path) = &self.settings.ui_path {
             let _ = self.workspace.save(path);
         }
     }
@@ -1976,7 +2105,8 @@ impl Focusable for WorkspaceWindow {
 impl Render for WorkspaceWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let c = theme::current(cx);
-        self.center = center_of(window);
+        let sidebar_width = self.sidebar_width();
+        self.center = center_of(window, sidebar_width);
         // A held paste belongs to the terminal in front: another tab or a closed pane drops it.
         if let Some((view, _)) = &self.confirm
             && self.selected_view() != Some(view)
@@ -1989,7 +2119,7 @@ impl Render for WorkspaceWindow {
             None => div()
                 .id("panes")
                 .flex_1()
-                .bg(c.glass)
+                .bg(c.card)
                 .rounded(px(theme::PANE_RADIUS))
                 .flex()
                 .items_center()
@@ -2004,6 +2134,7 @@ impl Render for WorkspaceWindow {
             .h_full()
             .flex()
             .flex_col()
+            .gap(px(theme::GAP))
             .child(crate::topbar::top_bar(self, &c, cx))
             .child(body);
         let notice = self
@@ -2012,9 +2143,6 @@ impl Render for WorkspaceWindow {
         self.update_badge();
         self.update_awake();
         self.update_clock(window.is_window_active(), cx);
-        let holes = self.holes();
-        #[cfg(target_os = "macos")]
-        self.sync_glass(window, &holes, cx);
         div()
             .id("workspace")
             .track_focus(&self.focus)
@@ -2099,13 +2227,21 @@ impl Render for WorkspaceWindow {
                 cx.listener(|w, _: &diff::Close, window, cx| w.close_focused_diff(window, cx)),
             )
             .on_action(cx.listener(|w, _: &KeepAwake, window, cx| w.cycle_awake(window, cx)))
+            .on_action(cx.listener(|w, _: &ToggleSidebar, _, cx| w.toggle_sidebar(cx)))
             .on_action(cx.listener(|w, _: &Quit, _, cx| w.request_quit(cx)))
             .on_action(cx.listener(|_, _: &OpenConfig, _, cx| open_config(cx)))
             .on_action(cx.listener(|_, _: &OpenKeymap, _, cx| open_keymap(cx)))
             .on_mouse_move(cx.listener(|w, e: &MouseMoveEvent, window, cx| {
-                w.drag_to(e.position, e.dragging(), window, cx)
+                w.drag_to(e.position, e.dragging(), window, cx);
+                w.sidebar_drag_to(e.position, e.dragging(), window, cx);
             }))
-            .on_mouse_up(MouseButton::Left, cx.listener(|w, _, _, _| w.end_drag()))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|w, _, _, cx| {
+                    w.end_drag();
+                    w.end_sidebar_drag(cx);
+                }),
+            )
             .on_action(cx.listener(|w, _: &NextTab, window, cx| {
                 w.select_with(window, cx, Workspace::select_next)
             }))
@@ -2116,28 +2252,45 @@ impl Render for WorkspaceWindow {
             .relative()
             .flex()
             .flex_row()
+            .bg(theme::backdrop(&c))
             .text_color(c.text)
-            // The window's color everywhere but under the terminals, which show the desktop.
-            .child(backdrop(theme::backdrop(&c), holes))
-            .child(sidebar::sidebar(
-                sidebar::SidebarInput {
-                    workspace: &self.workspace,
-                    open: &self.workspace.sidebar,
-                    notice,
-                    awake: (self.workspace.awake, self.held.any()),
-                },
-                cx,
-            ))
+            // Collapsed, the sidebar is not drawn and the main area takes its left padding.
+            .when(sidebar_width > 0., |root| {
+                root.child(sidebar::sidebar(
+                    sidebar::SidebarInput {
+                        workspace: &self.workspace,
+                        open: &self.workspace.sidebar,
+                        notice,
+                        keymap: &self.keymap,
+                        width: sidebar_width,
+                    },
+                    cx,
+                ))
+            })
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
                     .h_full()
                     .flex()
-                    .pt(px(theme::GAP))
-                    .pr(px(theme::GAP))
-                    .pb(px(theme::GAP))
+                    .when(sidebar_width == 0., |main| main.pl(px(theme::MAIN_PAD)))
+                    .pt(px(theme::MAIN_PAD))
+                    .pr(px(theme::MAIN_PAD))
+                    .pb(px(theme::MAIN_PAD))
                     .child(center),
+            )
+            // Over the main area, so the half of it right of the edge still takes the press.
+            .when(sidebar_width > 0., |root| {
+                root.child(sidebar::handle(
+                    sidebar_width,
+                    self.sidebar_drag.is_some(),
+                    &c,
+                    cx,
+                ))
+            })
+            .children(
+                self.sidebar_drag
+                    .map(|drag| sidebar::width_chip(drag.to, drag.pointer, &c)),
             )
             .children(self.prefix_chip().map(|chip| {
                 let hints = self
@@ -2147,7 +2300,14 @@ impl Render for WorkspaceWindow {
                 crate::hints::corner(chip, hints, &c)
             }))
             .children(self.banner.as_ref().map(|b| diff::mr::banner(b, &c, cx)))
-            .children(self.palette.as_ref().map(|p| palette::overlay(p, &c, cx)))
+            .children(self.palette.as_ref().map(|p| {
+                let around = palette::Around {
+                    workspace: &self.workspace,
+                    keymap: &self.keymap,
+                    home: &self.settings.home,
+                };
+                palette::overlay(p, &around, &c, cx)
+            }))
             .children(
                 self.confirm
                     .as_ref()
@@ -2477,7 +2637,7 @@ fn paste_dialog(text: &str, c: &theme::Chrome, cx: &mut Context<WorkspaceWindow>
             div()
                 .p(px(8.))
                 .rounded(px(theme::CHIP_RADIUS))
-                .bg(c.surface)
+                .bg(c.window)
                 .text_size(px(theme::TEXT_XS))
                 .text_color(c.muted)
                 .flex()

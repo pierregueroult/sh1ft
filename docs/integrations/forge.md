@@ -10,8 +10,9 @@ tokens live. Spec: [lot 1](../superpowers/specs/2026-12-16-lot-1-api-diff-mr-des
   instances work), the `GitLab` REST client, the `TokenStore` trait with `KeychainStore` and
   `MemoryStore`, and `glab_token`.
 - `crates/sh1ft-git`: `default_branch`, `is_dirty`, `origin_url`, `origin_push_urls`,
-  `branch_subjects`, `is_pushed`, `push` (system `git`, so the owner's credentials and pre-push
-  hooks apply; never `main` nor `master`, `PROTECTED_BRANCHES`).
+  `branch_subjects`, `is_pushed`, `local_branches`, `switch_branch`, `push` (system `git`, so
+  the owner's credentials and pre-push hooks apply; never `main` nor `master`,
+  `PROTECTED_BRANCHES`).
 - `crates/sh1ft/src/api/mr.rs`: the `mr.open` steps (`mr::open`) and `ForgeAccess`, the token
   store plus a host-to-client factory, injected into the handler (`AppHandler::new`). The app
   uses `ForgeAccess::system()` (Keychain, `https://<host>/api/v4`); tests a `MemoryStore` and a
@@ -89,6 +90,25 @@ they reach the terminal.
 - `uncommitted_changes`: one question; yes sends exactly "Please commit your changes." to the
   agent's terminal through `terminal.send` (never forced).
 - The same notice says once, at launch, when the API socket could not be served.
+
+## In the launcher
+
+The palette's "Merge requests" group (`crates/sh1ft/src/palette/sources.rs`, `window/launcher.rs`):
+
+- At each opening, for each open task's checkout and branch (`main` and `master` aside), the open
+  merge request from that branch (`GET /projects/:id/merge_requests?source_branch=`, the lookup
+  of `mr.open` step 8), only for a host the store lists (`hosts`, no secret asked) with a token.
+- Off the UI thread, on at most 4 lookup threads alive at once for the session: each thread
+  keeps its slot until it really ends; after 5 s its answer is given up (the request ends on its
+  own, at the client's 30 s at most, its answer dropped). Answers are added as they come. A
+  found merge request, and a definite "none", are kept per checkout and branch for the session;
+  no token, no network or a timeout is asked again at the next opening. Nothing shows when
+  nothing is found, and no error.
+- The loads stop when the palette closes.
+- The row reads `!<iid> <branch>` and `host/path`. Choosing it opens its URL with the system
+  opener only when it is `https` on the forge's own host exactly (port included, no user part).
+- Scoped to a task (`Tab`), "Open the merge request" shows only when one was recorded this
+  session for its terminal, and runs `m` on its diff pane (opened first).
 
 ## Tokens
 

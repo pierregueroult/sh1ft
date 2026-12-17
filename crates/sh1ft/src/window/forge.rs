@@ -25,7 +25,7 @@ impl WorkspaceWindow {
     }
 
     /// Opens the merge request of the task `terminal`'s diff pane shows.
-    fn open_mr_of(&mut self, terminal: String, cx: &mut Context<Self>) {
+    pub(super) fn open_mr_of(&mut self, terminal: String, cx: &mut Context<Self>) {
         let Some(view) = self.diffs.get(&terminal).cloned() else {
             return;
         };

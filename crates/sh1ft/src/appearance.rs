@@ -6,7 +6,7 @@ use std::cell::Cell;
 use gpui::{App, Global, WindowAppearance, WindowBackgroundAppearance, actions};
 use serde::{Deserialize, Serialize};
 use sh1ft_config::{
-    CellAdjust, Colors, Config, CursorStyle, Problem, Sources, ThemeChoice, resolve_theme,
+    CellAdjust, Colors, Config, CursorStyle, Problem, Sources, ThemeChoice, UiColors, resolve_theme,
 };
 use sh1ft_term::{Appearance, CursorShape, Rgb};
 
@@ -84,6 +84,12 @@ pub fn set_mode(cx: &mut App, mode: AppearanceMode) {
     let (config, sources, dark) = (state.config.clone(), state.sources.clone(), state.dark());
     install(cx, config, sources, dark);
 }
+
+/// The theme's `ui` block in force, beside the `Appearance` global: the chrome roles it names.
+#[derive(Debug, Clone, Default)]
+pub struct UiTheme(pub UiColors);
+
+impl Global for UiTheme {}
 
 /// The config read last, where it came from, and the system appearance it was resolved for.
 pub struct ConfigState {
@@ -173,25 +179,7 @@ pub fn appearance_from(config: &Config, colors: &Colors) -> Appearance {
         },
         cursor_blink: config.cursor.blink,
         cursor_opacity: config.cursor.opacity,
-        // Under Liquid Glass the glass takes the background's color (`glass_tint`), as in
-        // Ghostty: the terminal paints none of its own.
-        background_opacity: if glass(config).is_some() {
-            0.
-        } else {
-            config.background_opacity
-        },
     }
-}
-
-/// The glass's tint: the theme's background at the config's opacity, `[r, g, b, a]` from 0 to 1.
-pub fn glass_tint(config: &Config, background: Rgb) -> [f64; 4] {
-    let channel = |c: u8| f64::from(c) / 255.;
-    [
-        channel(background.r),
-        channel(background.g),
-        channel(background.b),
-        f64::from(config.background_opacity),
-    ]
 }
 
 /// The installed family `wanted` names, as Ghostty finds it: exact, else ignoring case, spaces,
@@ -240,6 +228,7 @@ pub fn install(cx: &mut App, config: Config, sources: Sources, dark: bool) {
             }
         }
     }
+    cx.set_global(UiTheme(colors.ui));
     cx.set_global(appearance);
     crate::keymap::install(cx, &config);
     cx.set_global(ConfigState {
@@ -282,32 +271,9 @@ pub fn set_dark(cx: &mut App, dark: bool) {
     install(cx, config, sources, dark);
 }
 
-/// The glass the terminals sit on: only behind translucent terminals, on a macOS that has it.
-pub fn glass(config: &Config) -> Option<sh1ft_config::Glass> {
-    config
-        .glass
-        .filter(|_| config.background_opacity < 1. && glass_available())
-}
-
-/// Liquid Glass came with macOS 26.
-fn glass_available() -> bool {
-    #[cfg(target_os = "macos")]
-    return crate::macos::glass_available();
-    #[cfg(not(target_os = "macos"))]
-    return false;
-}
-
-/// A translucent window when the config asks for one, blurred behind when it says so.
-pub fn window_background(config: &Config) -> WindowBackgroundAppearance {
-    // The glass views blur on their own: no blur of the whole window under them.
-    if glass(config).is_some() {
-        return WindowBackgroundAppearance::Transparent;
-    }
-    match (config.background_opacity < 1., config.blur) {
-        (false, _) => WindowBackgroundAppearance::Opaque,
-        (true, true) => WindowBackgroundAppearance::Blurred,
-        (true, false) => WindowBackgroundAppearance::Transparent,
-    }
+/// The window behind the terminals: always opaque, whatever the config.
+pub fn window_background() -> WindowBackgroundAppearance {
+    WindowBackgroundAppearance::Opaque
 }
 
 pub fn is_dark(appearance: WindowAppearance) -> bool {
@@ -324,18 +290,9 @@ pub fn init(cx: &mut App) {
 
 #[cfg(test)]
 mod tests {
-    use sh1ft_config::{Glass, ThemeChoice};
+    use sh1ft_config::ThemeChoice;
 
     use super::*;
-
-    fn config(opacity: f32, blur: bool, glass: Option<Glass>) -> Config {
-        Config {
-            background_opacity: opacity,
-            blur,
-            glass,
-            ..Config::default()
-        }
-    }
 
     #[test]
     fn effective_dark_follows_the_override() {
@@ -450,6 +407,29 @@ mod tests {
         });
     }
 
+    #[gpui::test]
+    fn install_sets_the_theme_ui_beside_the_appearance(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        cx.update(|cx| {
+            install(
+                cx,
+                Config::default(),
+                Sources::for_home(dir.path(), None),
+                true,
+            );
+            let ui = &cx.global::<UiTheme>().0;
+            assert_eq!(ui.window, Some(sh1ft_config::Rgb(0x17, 0x16, 0x1d)));
+            assert_eq!(
+                crate::theme::current(cx).window,
+                crate::theme::hsla(Rgb {
+                    r: 0x17,
+                    g: 0x16,
+                    b: 0x1d
+                })
+            );
+        });
+    }
+
     #[test]
     fn an_older_file_reads_as_system() {
         assert_eq!(AppearanceMode::default(), AppearanceMode::System);
@@ -462,41 +442,7 @@ mod tests {
     }
 
     #[test]
-    fn glass_needs_translucent_terminals() {
-        assert_eq!(
-            glass(&config(0.8, true, Some(Glass::Clear))),
-            glass_available().then_some(Glass::Clear)
-        );
-        assert_eq!(glass(&config(1., true, Some(Glass::Clear))), None);
-        assert_eq!(glass(&config(0.8, true, None)), None);
-    }
-
-    #[test]
-    fn the_glass_carries_the_terminal_background() {
-        let colors = Colors::default();
-        let glassy = appearance_from(&config(0.75, true, Some(Glass::Regular)), &colors);
-        let expected = if glass_available() { 0. } else { 0.75 };
-        assert_eq!(glassy.background_opacity, expected);
-        let blurred = appearance_from(&config(0.75, true, None), &colors);
-        assert_eq!(blurred.background_opacity, 0.75);
-    }
-
-    #[test]
-    fn the_glass_replaces_the_blur() {
-        let glassy = config(0.8, true, Some(Glass::Regular));
-        let expected = if glass_available() {
-            WindowBackgroundAppearance::Transparent
-        } else {
-            WindowBackgroundAppearance::Blurred
-        };
-        assert_eq!(window_background(&glassy), expected);
-        assert_eq!(
-            window_background(&config(0.8, true, None)),
-            WindowBackgroundAppearance::Blurred
-        );
-        assert_eq!(
-            window_background(&config(1., true, Some(Glass::Regular))),
-            WindowBackgroundAppearance::Opaque
-        );
+    fn the_window_is_always_opaque() {
+        assert_eq!(window_background(), WindowBackgroundAppearance::Opaque);
     }
 }

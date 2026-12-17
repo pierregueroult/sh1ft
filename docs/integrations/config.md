@@ -10,7 +10,7 @@ that keeps its default: the rest of the file still applies.
 | --- | --- |
 | `settings.json` | Every setting, grouped by key (below) |
 | `keymap.json` | Bindings, in blocks by context under `bindings` |
-| `themes/<name>.json` | A theme, terminal colors only; wins over a built-in theme of the same name |
+| `themes/<name>.json` | A theme: terminal colors, and optionally the chrome's in a `ui` block; wins over a built-in theme of the same name |
 | `schemas/*.json` | Written by sh1ft for editors: `settings.json`, `keymap.json`, `theme.json` |
 
 Built-in themes: `sh1ft-dark`, `sh1ft-light`, `catppuccin-latte`, `catppuccin-frappe`,
@@ -42,9 +42,9 @@ applies nothing; the other files still apply.
 {
   "$schema": "./schemas/settings.json",
   "font": { "family": "JetBrains Mono", "size": 14, "line_height": 2 },
-  "theme": { "mode": "system", "light": "catppuccin-latte", "dark": "catppuccin-macchiato" },
+  "theme": { "mode": "system", "light": "sh1ft-light", "dark": "sh1ft-dark" },
   "colors": { "background": "#1e1e2e", "palette": { "1": "#ff5555" } },
-  "window": { "opacity": 0.75, "background": "glass", "padding": [10, 8] },
+  "window": { "padding": [10, 8] },
   "cursor": { "style": "bar", "blink": true, "opacity": 0.8 },
   "clipboard": { "copy_on_select": true, "osc52_write": true, "paste_protection": true },
   "scrollback_lines": 10000,
@@ -59,9 +59,7 @@ applies nothing; the other files still apply.
 | `font.line_height` | `0` | Points to add to each line, or a percentage such as `"10%"` |
 | `theme` | `sh1ft-light` / `sh1ft-dark` | A name, or `{ mode, light, dark }`; `mode` is `system` (follows macOS), `light` or `dark` |
 | `colors` | none | `background`, `foreground`, `cursor`, `selection_background`, `selection_foreground`, and `palette` by index (`"0"` to `"255"`), over the theme |
-| `window.opacity` | `1` | 0 to 1 |
-| `window.background` | `opaque` | Under a translucent background: `opaque`, `blur`, `glass`, `glass_clear`. The glass ones put real Liquid Glass (macOS 26) under each terminal card, tinted with the theme background at `window.opacity`; below 1 only |
-| `window.padding` | `[8, 6]` | `[horizontal, vertical]` points, 0 to 200 |
+| `window.padding` | `[8, 6]` | `[horizontal, vertical]` points, 0 to 200. Terminals are always opaque: the retired `window.opacity` and `window.background` are ignored, with a problem each while they stay in the file |
 | `cursor.style` | `block` | `block`, `bar`, `underline` |
 | `cursor.blink`, `cursor.opacity` | `true`, `1` | |
 | `clipboard.copy_on_select` | `false` | Copies the selection to the clipboard |
@@ -98,10 +96,40 @@ applies nothing; the other files still apply.
 `new_tab`, `close_pane`, `close_tab`, `split_right`, `split_down`, `focus_left|down|up|right`,
 `resize_left|down|up|right`, `zoom`, `next_tab`, `prev_tab`, `copy_mode`, `search`, `palette`,
 `copy`, `paste`, `reload_config`, `open_config`, `open_keymap`, `settings`, `quit`,
-`next_waiting`, `keep_awake`, `show_diff`, `add_pane`, `minimize_pane`;
+`next_waiting`, `keep_awake`, `show_diff`, `add_pane`, `minimize_pane`, `toggle_sidebar`;
 `["goto_tab", N]` (the task numbered N, 1 to 9), `["restore_pane", N]` (the Nth chip of the
 shelf, 1 to 9) and `["send_text", "..."]` (JSON escapes).
 
+- `palette` opens the launcher (`crates/sh1ft/src/palette/`). A blank query lists the open
+  tasks, then the commands. A typed query (every term must match) lists, in groups of at most 5
+  and 7 rows in all: tasks (title, project folder, else the focused terminal's folder, branch),
+  every pane of every task (bar title and task title), the local branches of the open tasks'
+  repositories (listed off the UI thread at opening, once per repository), the merge requests
+  GitLab finds for their branches ([forge](forge.md#in-the-launcher)), the commands; then "Start
+  a task: <query>". That row runs `claude`, `codex` or `vibe` (those on the login shell's
+  `PATH`, looked up once per session; the choice is kept for the session) as `<agent> --
+  <query>` in the current task's folder (else home). The agent is resolved to an absolute path
+  on the login shell's `PATH` and run as `Launch::Args` (`crates/sh1ft/src/recipe.rs`): sh,
+  bash, zsh, dash and ksh get the constant script `$SHELL -l -c 'exec "$@"' <name> <agent> --
+  <query>`, fish `$SHELL -l -c 'exec $argv' <agent> -- <query>` (its `-c` takes the extra
+  arguments as `$argv`, https://fishshell.com/docs/current/cmds/fish.html), any other shell the
+  argv itself. The login profile applies, and the query is a positional parameter no shell ever
+  parses. A query starting with `-` is refused, since no agent's `--help` documents `--`, and so
+  is a one-word query naming one of the agent's subcommands (`claude update`, `codex exec`:
+  their parsers dispatch on it even after `--`; the list is `palette::sources::subcommands`,
+  taken from each `--help`). Without an agent it opens a shell. Scoped to a task, Shelve shows
+  only with more than one pane in view and minimizes the focused one. Choosing a branch goes to
+  the open task already on it, else opens a shell task in the repository's main checkout,
+  switched first (`git switch --no-guess`, never forced, stashed or discarded; a refusal shows
+  git's message) unless an open task uses that checkout or may use it (a task of that repository
+  with a terminal whose folder is not known yet, or a task showing no repository at all), which
+  the notice then says.
+
+  The launcher's own keys are fixed, not in `keymap.json`: `↑`/`↓` (or `ctrl-p`/`ctrl-n`)
+  move, `enter` runs the highlighted row, `cmd-enter` runs the start row from anywhere in the
+  list, `tab` scopes the list to the highlighted task (on the start row it switches agent),
+  `backspace` on an empty query and `escape` leave the scope, and `escape` unscoped closes.
+  The footer shows the keys that apply as caps.
 - `add_pane` opens the palette in its Add mode (the top bar's `+ Add` does the same): the diff
   of a terminal in view that has a folder (the task's agent, else the focused terminal, else the
   first terminal in view, each only if it has a folder; absent without one), `nvim` and a
@@ -119,6 +147,9 @@ shelf, 1 to 9) and `["send_text", "..."]` (JSON escapes).
   pane comes back beside that split's first pane alone, in the same direction and side, so the
   tree can differ from before; when that pane is gone, it comes back right of the focused pane.
   Panes brought back in another order than they left can land elsewhere too.
+- `toggle_sidebar` hides the sidebar or shows it again at its last width; the state is saved in
+  `ui.json`. Collapsed, a "Show sidebar" button opens the top bar, with an amber dot while a task
+  needs you. `cmd-b` is free for it: macOS terminals do not pass `cmd` chords to programs.
 
 Pins and the sidebar's Terminals/Agents switch are gone. `ui.json`, where the window keeps its
 tabs, is at version 3; a version 2 file still loads: a pin whose terminal was running is an
@@ -141,6 +172,29 @@ ordinary task, its tab where it was, and the pins and the view switch are droppe
 
 The file name without `.json` is the name settings use. A color a theme lacks or gets wrong is
 the default theme's for that appearance; a theme not found is the default with a problem.
+
+An optional `ui` block names the chrome's colors by role: `window`, `card`, `raised`, `chip`,
+`hairline`, `divider`, `text`, `muted`, `faint`, `accent`, `attention`, `success`, `danger`,
+`warm`, `added_bg`, `removed_bg`, `shadow`, and `projects`, a list of colors projects pick from.
+Every key is optional. Colors are `#rrggbb` or `#rgb`; `shadow` alone also takes `#rrggbbaa`
+(`parse_color_alpha`). An unknown key or a bad color in `ui` is a problem of that file, and the
+rest of the block applies. Unlike the terminal colors, a role the block lacks is never the
+default theme's: a theme's `ui` comes only from its own file, so a user theme (even one named
+`sh1ft-dark`) and the Catppuccin themes, which have no block, keep their chrome derived from
+their terminal colors. The settings' `colors` leave the theme's `ui` as it is.
+
+The derivation (`theme::chrome`), one role at a time, from the terminal background `bg` and
+foreground `fg`: `card` is `bg`; `window` is `bg` 4% toward black in dark, 6% in light (light
+when `bg` is brighter than `fg`); `raised`, `chip`, `hairline`, `divider`, `muted` and `faint`
+mix `bg` toward `fg` by 10, 5, 12, 8, 60 and 35%; `text` is `fg`; `accent`, `attention`,
+`success`, `danger` and `warm` are palette slots 4, 3, 2, 1 and 9; `added_bg` and `removed_bg`
+mix `bg` 15% toward slots 2 and 1; `shadow` is black at 50% in dark, 12% in light; `projects` are
+slots 2 to 6. `hover` is always derived (`bg` 6% toward `fg`). A `projects` list keeps its first
+six colors.
+
+`sh1ft-dark` and `sh1ft-light` carry a full `ui` block (a Rosé Pine-derived palette): their
+terminal background is `card`, the foreground `text`, the cursor `accent`, and each of palette
+slots 1-7 and 9-15 reads at 4.5:1 or more on `card`.
 
 The palette's `Appearance: System`, `Appearance: Light` and `Appearance: Dark` pick a side of the
 light/dark pair, so they are listed only while `theme` is a pair whose `mode` is `system` (the
@@ -171,8 +225,9 @@ ignored but kept. The saved side is read before the first frame.
 | `cmd-alt-s` | `+ Add`: a pane for this task |
 | `cmd-shift-m` | minimize the focused pane to the shelf |
 | `cmd-alt-1` .. `cmd-alt-9` | bring back the shelf's 1st .. 9th chip |
+| `cmd-b` | hide or show the sidebar (`Toggle Sidebar` in the palette) |
 
-`keep_awake` has no default key: the sidebar's cup and the palette cycle it. `show_diff` has
+`keep_awake` has no default key: the top bar's cup and the palette cycle it. `show_diff` has
 none either: the palette ("Show diff"), `sh1ft diff` in a pane and the "diff" control on a
 finished agent's row open the diff pane beside the terminal.
 

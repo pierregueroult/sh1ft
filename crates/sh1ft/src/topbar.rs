@@ -1,15 +1,37 @@
-//! The bar above the panes: the selected task's title chip at the left, its shelf's chips and
-//! `+ Add` at the right. Drawn every frame from the workspace alone: no disk, no git.
+//! The bar above the panes: the selected task's title chip at the left, its shelf's chips, Keep
+//! Awake and `+ Add` at the right. Drawn every frame from the workspace alone: no disk, no git.
 
 use std::path::PathBuf;
 
-use gpui::{Context, Div, MouseButton, Stateful, div, prelude::*, px};
+use gpui::{
+    BoxShadow, Context, Div, FontWeight, MouseButton, Stateful, div, point, prelude::*, px,
+};
 
+use crate::awake::Mode;
 use crate::panebar::bar_text;
-use crate::sections::{Section, TaskRow, section, task_row};
-use crate::theme::{self, Chrome};
+use crate::sections::{Section, TaskRow, pane_section, task_row, task_sections};
+use crate::sidebar::icon;
+use crate::theme::{self, Chrome, KbdSize};
 use crate::window::WorkspaceWindow;
 use crate::workspace::{Workspace, now_ms};
+
+/// The height of the task pill, the shelf chips and `+ Add`.
+const PILL: f32 = 30.;
+/// Their corner radius.
+const PILL_RADIUS: f32 = 8.;
+/// The inset of the task pill's content, and of a shelf chip's.
+const TASK_PAD: f32 = 12.;
+const CHIP_PAD: f32 = 10.;
+/// Keep Awake's cup.
+const AWAKE_ICON: f32 = 14.;
+/// The square of the sidebar's hide and show buttons, and their icon.
+pub(crate) const SIDEBAR_BUTTON: f32 = 28.;
+const SIDEBAR_ICON: f32 = 16.;
+/// Collapsed, the show button starts this far right of the last traffic light.
+const SHOW_GAP: f32 = 10.;
+/// The Needs you dot on the show button, and the ring of the button's fill around it.
+const DOT: f32 = 6.;
+const DOT_RING: f32 = 1.;
 
 /// A shelf chip's words: its pane's bar title, and whether that pane waits for the owner (it
 /// would put its task in Needs you).
@@ -36,9 +58,9 @@ pub(crate) fn chips(ws: &Workspace, now_ms: u64) -> Vec<Chip> {
             Chip {
                 title: text.title.clone(),
                 place: Some(text.sub.clone()).filter(|sub| twin && !sub.is_empty()),
-                waits: ws.pane(leaf).is_some_and(|p| {
-                    section(p.status.as_ref(), p.unseen) == Some(Section::Attention)
-                }),
+                waits: ws
+                    .pane(leaf)
+                    .is_some_and(|p| pane_section(p) == Some(Section::Attention)),
             }
         })
         .collect()
@@ -60,9 +82,18 @@ pub(crate) fn top_bar(w: &WorkspaceWindow, c: &Chrome, cx: &mut Context<Workspac
     let ws = w.workspace();
     let now = now_ms();
     let home = std::env::var_os("HOME").map(PathBuf::from);
-    let title = ws
-        .selected_tab()
-        .map(|tab| title_words(&task_row(ws, tab, now, home.as_deref())));
+    // The project's color keys on what the sidebar's dot keys on.
+    let title = ws.selected_tab().map(|tab| {
+        let row = task_row(ws, tab, now, home.as_deref(), w.keymap());
+        let (title, muted) = title_words(&row);
+        (title, muted, row.project_key)
+    });
+    // Collapsed, the bar starts right of the traffic lights with the show button; the main
+    // area's own padding already holds it `MAIN_PAD` in.
+    let collapsed = w.sidebar_width() == 0.;
+    let waits = !task_sections(ws).attention.is_empty();
+    let show =
+        collapsed.then(|| show_button(waits, w.keymap().action_caps("toggle_sidebar"), c, cx));
     let chips = chips(ws, now)
         .into_iter()
         .enumerate()
@@ -72,15 +103,17 @@ pub(crate) fn top_bar(w: &WorkspaceWindow, c: &Chrome, cx: &mut Context<Workspac
         .flex()
         .flex_row()
         .items_center()
-        .h(px(theme::PANE_BAR))
+        .h(px(theme::TOP_BAR))
         .gap(px(6.))
+        .when(collapsed, |bar| {
+            bar.pl(px(theme::TRAFFIC_LIGHTS_RIGHT + SHOW_GAP - theme::MAIN_PAD))
+        })
         .text_size(px(theme::TEXT_BODY))
+        .children(show)
         .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .children(title.map(|(title, muted)| title_chip(title, muted, c))),
+            div().flex_1().min_w_0().flex().children(
+                title.map(|(title, muted, project)| title_chip(title, muted, &project, c)),
+            ),
         )
         // Too many chips clip rather than push `+ Add` out of the window.
         .child(
@@ -93,26 +126,36 @@ pub(crate) fn top_bar(w: &WorkspaceWindow, c: &Chrome, cx: &mut Context<Workspac
                 .gap(px(6.))
                 .children(chips),
         )
-        .child(add_button(c, cx))
+        .child(keep_awake(w.awake(), c, cx))
+        .child(add_button(w.keymap().action_caps("add_pane"), c, cx))
 }
 
-fn chip(c: &Chrome) -> Div {
+/// What the pill, the chips and `+ Add` share: their height and corners, content in a row.
+fn pill() -> Div {
     div()
         .flex()
         .flex_row()
         .items_center()
         .gap(px(6.))
-        .h(px(theme::PANE_BAR - theme::GAP))
-        .px(px(theme::ROW_INSET))
-        .rounded(px(theme::CHIP_RADIUS))
-        .bg(c.card)
+        .h(px(PILL))
+        .rounded(px(PILL_RADIUS))
         .whitespace_nowrap()
 }
 
-fn title_chip(title: String, muted: String, c: &Chrome) -> Div {
-    chip(c)
+/// The selected task: its project's dot, its title, then whose agent works where.
+fn title_chip(title: String, muted: String, project: &str, c: &Chrome) -> Div {
+    pill()
+        .px(px(TASK_PAD))
+        .bg(c.raised)
         .min_w_0()
         .overflow_hidden()
+        .child(
+            div()
+                .flex_none()
+                .size(px(theme::PROJECT_DOT))
+                .rounded_full()
+                .bg(c.tint(project)),
+        )
         .child(div().flex_none().text_color(c.text).child(title))
         .child(
             div()
@@ -132,9 +175,17 @@ fn shelf_chip(
     cx: &mut Context<WorkspaceWindow>,
 ) -> Stateful<Div> {
     let hover = c.hover;
-    chip(c)
+    pill()
         .id(("shelf", i))
         .flex_none()
+        .px(px(CHIP_PAD))
+        .bg(c.chip)
+        .shadow(vec![BoxShadow {
+            color: c.shadow,
+            offset: point(px(0.), px(1.)),
+            blur_radius: px(1.),
+            spread_radius: px(0.),
+        }])
         .cursor_pointer()
         .hover(move |d| d.bg(hover))
         .when(chip_words.waits, |d| {
@@ -157,15 +208,153 @@ fn shelf_chip(
         .on_click(cx.listener(move |w, _, window, cx| w.restore_chip(i, window, cx)))
 }
 
-fn add_button(c: &Chrome, cx: &mut Context<WorkspaceWindow>) -> Stateful<Div> {
-    let hover = c.hover;
-    chip(c)
-        .id("add-pane")
+/// A cup: muted when Off, plain in Auto with a dot while it holds, accent when On.
+fn keep_awake(
+    (mode, holding): (Mode, bool),
+    c: &Chrome,
+    cx: &mut Context<WorkspaceWindow>,
+) -> Stateful<Div> {
+    let color = match mode {
+        Mode::Off => c.muted,
+        Mode::Auto => c.text,
+        Mode::On => c.accent,
+    };
+    let label = mode.label();
+    div()
+        .id("keep-awake")
+        .debug_selector(|| "keep-awake".into())
+        .relative()
         .flex_none()
+        .size(px(PILL))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(PILL_RADIUS))
+        .hover(|s| s.bg(c.hover))
         .cursor_pointer()
-        .hover(move |d| d.bg(hover))
-        .text_color(c.accent)
+        .tooltip(move |_, cx| cx.new(|_| Tooltip::new(label, None)).into())
+        .on_click(cx.listener(|w, _, window, cx| w.cycle_awake(window, cx)))
+        .child(icon("icons/coffee.svg", AWAKE_ICON, color))
+        .when(mode == Mode::Auto && holding, |b| {
+            b.child(
+                div()
+                    .absolute()
+                    .top(px(6.))
+                    .right(px(6.))
+                    .size(px(5.))
+                    .rounded_full()
+                    .bg(c.accent),
+            )
+        })
+}
+
+/// "Show sidebar", first in the bar while the sidebar is collapsed. A dot in the attention
+/// color, ringed by the button's fill, says that a task needs you.
+fn show_button(
+    waits: bool,
+    caps: Option<Vec<String>>,
+    c: &Chrome,
+    cx: &mut Context<WorkspaceWindow>,
+) -> Stateful<Div> {
+    let ring = theme::backdrop(c);
+    sidebar_button("sidebar-show", "Show sidebar", caps, c)
+        .debug_selector(|| "sidebar-show".into())
+        .on_click(cx.listener(|w, _, _, cx| w.toggle_sidebar(cx)))
+        .when(waits, |b| {
+            b.child(
+                div()
+                    .debug_selector(|| "sidebar-show-dot".into())
+                    .absolute()
+                    .top(px(4.))
+                    .right(px(4.))
+                    .size(px(DOT + 2. * DOT_RING))
+                    .rounded_full()
+                    .border(px(DOT_RING))
+                    .border_color(ring)
+                    .bg(c.attention),
+            )
+        })
+}
+
+/// The sidebar's hide or show button: the sidebar icon, muted, with a hover fill and a tooltip
+/// that shows the shortcut.
+pub(crate) fn sidebar_button(
+    id: &'static str,
+    label: &'static str,
+    caps: Option<Vec<String>>,
+    c: &Chrome,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .relative()
+        .flex_none()
+        .size(px(SIDEBAR_BUTTON))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(PILL_RADIUS))
+        .hover(|s| s.bg(c.hover))
+        .cursor_pointer()
+        .tooltip(move |_, cx| cx.new(|_| Tooltip::new(label, caps.clone())).into())
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .child(icon("icons/sidebar-simple.svg", SIDEBAR_ICON, c.muted))
+}
+
+/// The text a hovered control shows, with the caps of its shortcut when it has one.
+struct Tooltip {
+    label: &'static str,
+    caps: Option<Vec<String>>,
+}
+
+impl Tooltip {
+    fn new(label: &'static str, caps: Option<Vec<String>>) -> Tooltip {
+        Tooltip { label, caps }
+    }
+}
+
+impl gpui::Render for Tooltip {
+    fn render(&mut self, _: &mut gpui::Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let c = theme::current(cx);
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(6.))
+            .px(px(8.))
+            .py(px(4.))
+            .rounded(px(theme::RADIUS))
+            .bg(c.window)
+            .border_1()
+            .border_color(c.hairline)
+            .text_size(px(theme::TEXT_XS))
+            .text_color(c.text)
+            .child(self.label)
+            .children(
+                self.caps
+                    .as_ref()
+                    .map(|caps| theme::kbd(caps, KbdSize::Small, &c)),
+            )
+    }
+}
+
+/// `+ Add`, with the caps of the key that opens it.
+fn add_button(
+    caps: Option<Vec<String>>,
+    c: &Chrome,
+    cx: &mut Context<WorkspaceWindow>,
+) -> Stateful<Div> {
+    pill()
+        .id("add-pane")
+        .debug_selector(|| "add-pane".into())
+        .flex_none()
+        .px(px(CHIP_PAD))
+        .bg(c.accent)
+        .cursor_pointer()
+        .hover(|d| d.opacity(0.9))
+        .text_color(theme::on_accent(c))
+        .font_weight(FontWeight::SEMIBOLD)
         .child("+ Add")
+        .children(caps.map(|caps| theme::kbd_on_accent(&caps, c)))
         .on_click(cx.listener(|w, _, _, cx| w.open_add_palette(cx)))
 }
 
@@ -174,7 +363,7 @@ mod tests {
     use sh1ft_hc::{CoreEvent, Status, TerminalInfo};
 
     use super::*;
-    use crate::sections::RowState;
+    use crate::sections::{AgentIcon, RowState};
 
     fn terminal(address: &str, state: Option<&str>) -> TerminalInfo {
         TerminalInfo {
@@ -306,6 +495,8 @@ mod tests {
             place: "feat/task-view".into(),
             fact: None,
             agent: Some("Claude Code".into()),
+            agent_icon: AgentIcon::Claude,
+            project_key: "/w/sh1ft/.git".into(),
         };
         assert_eq!(
             title_words(&row),

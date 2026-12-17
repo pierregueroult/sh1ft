@@ -5,8 +5,8 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 use gpui::{
-    App, Context, FocusHandle, Focusable, Hsla, Render, ScrollStrategy, UniformListScrollHandle,
-    Window, div, prelude::*, px, uniform_list,
+    App, Context, FocusHandle, Focusable, Render, ScrollStrategy, UniformListScrollHandle, Window,
+    div, prelude::*, px, uniform_list,
 };
 use sh1ft_git::{Diff, FileStatus, GitError, Limits, LineKind, Task};
 use sh1ft_hc::Status;
@@ -460,7 +460,7 @@ impl DiffView {
                 .gap(px(8.))
                 .h(px(line_h))
                 .px(px(12.))
-                .when(selected, |row| row.bg(c.selected))
+                .when(selected, |row| row.bg(c.raised))
                 .hover(|row| row.bg(c.hover))
                 .cursor_pointer()
                 .on_click(cx.listener(move |view, _, _, cx| {
@@ -565,13 +565,11 @@ impl DiffView {
                 else {
                     return base.into_any_element();
                 };
-                let (sign, color) = match line.kind {
-                    LineKind::Added => ("+", c.added()),
-                    LineKind::Removed => ("-", c.removed()),
-                    LineKind::Context => (" ", c.text),
+                let (sign, color, wash) = match line.kind {
+                    LineKind::Added => ("+", c.added(), Some(c.added_bg)),
+                    LineKind::Removed => ("-", c.removed(), Some(c.removed_bg)),
+                    LineKind::Context => (" ", c.text, None),
                 };
-                let mut wash: Hsla = color;
-                wash.a = 0.1;
                 let cursor = self.is_cursor(row);
                 let number = review::line_no(line)
                     .map(|n| n.to_string())
@@ -579,8 +577,8 @@ impl DiffView {
                 // Tabs and controls would draw nothing or garbage: spaces and nothing.
                 let text = review::sanitize(&line.text.replace('\t', "    "));
                 base.gap(px(8.))
-                    .when(line.kind != LineKind::Context, |row| row.bg(wash))
-                    .when(cursor, |row| row.bg(c.selected))
+                    .when_some(wash, |row, wash| row.bg(wash))
+                    .when(cursor, |row| row.bg(c.raised))
                     .cursor_pointer()
                     .on_click(cx.listener(move |view, _, window, cx| {
                         view.state.select_line(h, l);
@@ -653,7 +651,9 @@ impl Render for DiffView {
             .size_full()
             .flex()
             .flex_col()
-            .bg(c.glass)
+            // Under the pane bar: only the card's bottom corners, as a terminal's.
+            .rounded_b(px(theme::PANE_RADIUS))
+            .bg(c.card)
             .text_color(c.text)
             .text_size(px(theme::TEXT_BODY))
             .children(notices.into_iter().map(|text| {

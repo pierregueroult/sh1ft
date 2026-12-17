@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 pub use keys::{ACTIONS, BindAction, KEY_NAMES, NUMBERED, Trigger};
-pub use theme::{BUILT_IN, default_theme, parse_color};
+pub use theme::{BUILT_IN, default_theme, parse_color, parse_color_alpha};
 
 /// What "Open Config File" creates.
 pub const STARTER_SETTINGS: &str = r#"{
@@ -53,6 +53,69 @@ pub(crate) fn read_bounded(path: &Path) -> std::io::Result<String> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Rgb(pub u8, pub u8, pub u8);
 
+/// A color with alpha, 255 opaque.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Rgba {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+    pub a: u8,
+}
+
+/// The chrome colors a theme's `ui` block names; `None` (or no projects) leaves that role to
+/// be derived from the terminal colors.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UiColors {
+    pub window: Option<Rgb>,
+    pub card: Option<Rgb>,
+    pub raised: Option<Rgb>,
+    pub chip: Option<Rgb>,
+    pub hairline: Option<Rgb>,
+    pub divider: Option<Rgb>,
+    pub text: Option<Rgb>,
+    pub muted: Option<Rgb>,
+    pub faint: Option<Rgb>,
+    pub accent: Option<Rgb>,
+    pub attention: Option<Rgb>,
+    pub success: Option<Rgb>,
+    pub danger: Option<Rgb>,
+    pub warm: Option<Rgb>,
+    pub added_bg: Option<Rgb>,
+    pub removed_bg: Option<Rgb>,
+    pub shadow: Option<Rgba>,
+    pub projects: Vec<Rgb>,
+}
+
+impl UiColors {
+    /// `over`'s roles where it names them, else this one's; its projects when it lists any.
+    pub fn layered(&self, over: &UiColors) -> UiColors {
+        UiColors {
+            window: over.window.or(self.window),
+            card: over.card.or(self.card),
+            raised: over.raised.or(self.raised),
+            chip: over.chip.or(self.chip),
+            hairline: over.hairline.or(self.hairline),
+            divider: over.divider.or(self.divider),
+            text: over.text.or(self.text),
+            muted: over.muted.or(self.muted),
+            faint: over.faint.or(self.faint),
+            accent: over.accent.or(self.accent),
+            attention: over.attention.or(self.attention),
+            success: over.success.or(self.success),
+            danger: over.danger.or(self.danger),
+            warm: over.warm.or(self.warm),
+            added_bg: over.added_bg.or(self.added_bg),
+            removed_bg: over.removed_bg.or(self.removed_bg),
+            shadow: over.shadow.or(self.shadow),
+            projects: if over.projects.is_empty() {
+                self.projects.clone()
+            } else {
+                over.projects.clone()
+            },
+        }
+    }
+}
+
 /// Colors a theme or the config sets; `None` leaves the layer below.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Colors {
@@ -62,6 +125,8 @@ pub struct Colors {
     pub selection_background: Option<Rgb>,
     pub selection_foreground: Option<Rgb>,
     pub palette: [Option<Rgb>; 256],
+    /// The chrome colors; only a theme file's own `ui` block sets them.
+    pub ui: UiColors,
 }
 
 impl Default for Colors {
@@ -73,6 +138,7 @@ impl Default for Colors {
             selection_background: None,
             selection_foreground: None,
             palette: [None; 256],
+            ui: UiColors::default(),
         }
     }
 }
@@ -93,6 +159,7 @@ impl Colors {
             selection_background: over.selection_background.or(self.selection_background),
             selection_foreground: over.selection_foreground.or(self.selection_foreground),
             palette,
+            ui: self.ui.layered(&over.ui),
         }
     }
 }
@@ -187,14 +254,6 @@ impl Sources {
     }
 }
 
-/// The two Liquid Glass styles macOS offers.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Glass {
-    Regular,
-    /// More transparent.
-    Clear,
-}
-
 #[derive(Debug, Clone, PartialEq)]
 pub struct Config {
     pub font_family: Option<String>,
@@ -203,10 +262,6 @@ pub struct Config {
     pub theme: ThemeChoice,
     /// Colors set in the config itself, over the theme.
     pub overrides: Colors,
-    pub background_opacity: f32,
-    pub blur: bool,
-    /// macOS 26's Liquid Glass behind the terminals (`window.background`).
-    pub glass: Option<Glass>,
     /// Horizontal and vertical padding around the grid, in points.
     pub padding: (f32, f32),
     pub cursor: CursorConfig,
@@ -235,9 +290,6 @@ impl Default for Config {
                 dark: "sh1ft-dark".into(),
             },
             overrides: Colors::default(),
-            background_opacity: 1.,
-            blur: false,
-            glass: None,
             padding: (8., 6.),
             cursor: CursorConfig {
                 style: CursorStyle::Block,
@@ -264,8 +316,11 @@ pub fn load(sources: &Sources) -> Config {
     let mut config = Config::default();
     let mut files = Vec::new();
     let settings_path = sources.settings();
-    if let Some(value) = read_json(&settings_path, &mut files, &mut config.problems) {
-        let (read, mut messages) = lenient::read::<settings::Settings>(value);
+    if let Some(mut value) = read_json(&settings_path, &mut files, &mut config.problems) {
+        let mut messages = Vec::new();
+        settings::drop_retired(&mut value, &mut messages);
+        let (read, unread) = lenient::read::<settings::Settings>(value);
+        messages.extend(unread);
         settings::apply(read, &mut config, &mut messages);
         problems_in(&settings_path, messages, &mut config.problems);
     }

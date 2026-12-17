@@ -357,7 +357,7 @@ impl Render for SettingsWindow {
             .overflow_y_scroll()
             .flex()
             .flex_col()
-            .bg(c.surface)
+            .bg(c.window)
             .text_size(px(crate::theme::TEXT_BODY))
             .child(
                 div()

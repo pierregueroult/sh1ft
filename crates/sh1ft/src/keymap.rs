@@ -13,7 +13,7 @@ use crate::window::{
     AddPane, ClosePane, CloseTab, CopyMode, FocusDown, FocusLeft, FocusRight, FocusUp, GotoTab,
     KeepAwake, MinimizePane, NewTab, NextTab, NextWaiting, OpenConfig, OpenKeymap, OpenSettings,
     Palette, PrevTab, Quit, ReloadConfig, ResizeDown, ResizeLeft, ResizeRight, ResizeUp,
-    RestorePane, Search, SendText, ShowDiff, SplitDown, SplitRight, Zoom,
+    RestorePane, Search, SendText, ShowDiff, SplitDown, SplitRight, ToggleSidebar, Zoom,
 };
 
 /// What a key does.
@@ -96,6 +96,7 @@ fn action(name: &str, arg: Option<u32>) -> Option<Box<dyn Action>> {
         "add_pane" => Box::new(AddPane),
         "minimize_pane" => Box::new(MinimizePane),
         "restore_pane" => Box::new(RestorePane(nth(arg?)?)),
+        "toggle_sidebar" => Box::new(ToggleSidebar),
         _ => return None,
     })
 }
@@ -124,7 +125,7 @@ fn numbered(name: &str, n: u32) -> Command {
 
 /// The default mode's bindings, as GPUI keystrokes (Ghostty's macOS defaults).
 pub fn default_bindings() -> Vec<(&'static str, Command)> {
-    const NAMED: [(&str, &str); 29] = [
+    const NAMED: [(&str, &str); 30] = [
         ("cmd-t", "new_tab"),
         ("cmd-w", "close_pane"),
         ("cmd-shift-w", "close_tab"),
@@ -155,6 +156,7 @@ pub fn default_bindings() -> Vec<(&'static str, Command)> {
         ("cmd-shift-a", "next_waiting"),
         ("cmd-alt-s", "add_pane"),
         ("cmd-shift-m", "minimize_pane"),
+        ("cmd-b", "toggle_sidebar"),
     ];
     const TABS: [&str; 9] = [
         "cmd-1", "cmd-2", "cmd-3", "cmd-4", "cmd-5", "cmd-6", "cmd-7", "cmd-8", "cmd-9",
@@ -337,23 +339,27 @@ fn on_layout(keystroke: &str, equivalent: &dyn Fn(char) -> Option<char>) -> Stri
 
 /// A key as macOS menus show it: `cmd-shift-d` is `⇧⌘D`.
 pub fn key_label(keystroke: &str) -> String {
+    key_parts(keystroke).concat()
+}
+
+/// A key as caps, in the menus' order: `cmd-shift-a` is `⇧` `⌘` `A`. A keystroke GPUI cannot
+/// parse is one cap as written.
+pub fn key_parts(keystroke: &str) -> Vec<String> {
     let Ok(k) = Keystroke::parse(keystroke) else {
-        return keystroke.to_owned();
+        return vec![keystroke.to_owned()];
     };
     let m = k.modifiers;
-    let mut out = String::new();
-    for (on, sign) in [
+    [
         (m.control, "⌃"),
         (m.alt, "⌥"),
         (m.shift, "⇧"),
         (m.platform, "⌘"),
-    ] {
-        if on {
-            out.push_str(sign);
-        }
-    }
-    out.push_str(&key_sign(&k.key));
-    out
+    ]
+    .into_iter()
+    .filter(|(on, _)| *on)
+    .map(|(_, sign)| sign.to_owned())
+    .chain(std::iter::once(key_sign(&k.key)))
+    .collect()
 }
 
 fn key_sign(key: &str) -> String {
@@ -383,8 +389,24 @@ pub fn prefix_label(t: &Trigger) -> String {
 /// The keys that run each command in the keyboard mode in force, to show them.
 pub struct KeymapView {
     keys: Vec<(String, Command)>,
-    /// The prefix's label and the keys after it; None in the default mode.
-    prefix: Option<(String, Vec<(String, Command)>)>,
+    /// The prefix and the keys after it; None in the default mode.
+    prefix: Option<PrefixView>,
+}
+
+struct PrefixView {
+    /// As caps: `⌃` `A`.
+    caps: Vec<String>,
+    keys: Vec<(String, Command)>,
+}
+
+impl PrefixView {
+    /// The first key after the prefix that runs `command`.
+    fn key(&self, command: &Command) -> Option<&str> {
+        self.keys
+            .iter()
+            .find(|(_, c)| c == command)
+            .map(|(key, _)| key.as_str())
+    }
 }
 
 impl KeymapView {
@@ -395,9 +417,16 @@ impl KeymapView {
                 .iter()
                 .map(|(key, (command, _))| (key.clone(), command.clone()))
                 .collect();
-            // Shortest first, then by name: one stable pick when two keys run a command.
-            keys.sort_by(|a, b| (a.0.len(), &a.0).cmp(&(b.0.len(), &b.0)));
-            (prefix_label(&p.trigger), keys)
+            // Shortest first, then letters and digits (`1` before the AZERTY `&` on its key),
+            // then by name: one stable pick when two keys run a command.
+            keys.sort_by_cached_key(|(key, _)| {
+                let plain = key.chars().all(|ch| ch.is_ascii_alphanumeric());
+                (key.len(), !plain, key.clone())
+            });
+            PrefixView {
+                caps: key_parts(&p.trigger.to_gpui()),
+                keys,
+            }
         });
         KeymapView {
             keys: bindings_for(config),
@@ -405,25 +434,39 @@ impl KeymapView {
         }
     }
 
-    /// `^A -  ⌘D`: the prefix key first in the prefix mode, then the cmd key.
-    pub fn binding(&self, command: &Command) -> Option<String> {
-        let prefix = self.prefix.as_ref().and_then(|(label, keys)| {
-            keys.iter().find(|(_, c)| c == command).map(|(key, _)| {
-                let key = if key.chars().count() == 1 {
-                    key.clone()
-                } else {
-                    key_label(key)
-                };
-                format!("{label} {key}")
-            })
-        });
-        let cmd = self
-            .keys
+    /// The cmd key that runs `command`, as GPUI spells it.
+    fn cmd_key(&self, command: &Command) -> Option<&str> {
+        self.keys
             .iter()
             .find(|(_, c)| c == command)
-            .map(|(key, _)| key_label(key));
-        let both: Vec<String> = prefix.into_iter().chain(cmd).collect();
-        (!both.is_empty()).then(|| both.join("  "))
+            .map(|(key, _)| key.as_str())
+    }
+
+    /// The caps of the one binding to show for `command`: in the prefix mode the prefix then its
+    /// key (`⌃` `A` `1`), else, or without a prefix key, the cmd key (`⌘` `1`).
+    pub fn caps(&self, command: &Command) -> Option<Vec<String>> {
+        let prefixed = self.prefix.as_ref().and_then(|p| {
+            p.key(command).map(|key| {
+                let key = if key.chars().count() == 1 {
+                    vec![key.to_owned()]
+                } else {
+                    key_parts(key)
+                };
+                p.caps.iter().cloned().chain(key).collect()
+            })
+        });
+        prefixed.or_else(|| self.cmd_key(command).map(key_parts))
+    }
+
+    /// The caps of an action without an argument, named as in `keymap.json`: `new_tab`.
+    pub fn action_caps(&self, name: &str) -> Option<Vec<String>> {
+        self.caps(&command(&BindAction::Action(name.into(), None))?)
+    }
+
+    /// The caps that go to task `number`, 1 to 9.
+    pub fn task_caps(&self, number: u8) -> Option<Vec<String>> {
+        let n = Some(u32::from(number)).filter(|n| (1..=9).contains(n))?;
+        self.caps(&numbered("goto_tab", n))
     }
 }
 
@@ -777,6 +820,7 @@ mod tests {
         assert!(fires(&us, "cmd-alt-1", &RestorePane(0)));
         assert!(fires(&us, "cmd-alt-3", &RestorePane(2)));
         assert!(fires(&us, "cmd-alt-9", &RestorePane(8)));
+        assert!(fires(&us, "cmd-b", &ToggleSidebar));
         let keys: HashMap<&str, Command> = prefix_defaults()
             .into_iter()
             .map(|(key, command, _)| (key, command))
@@ -900,6 +944,7 @@ mod tests {
             "cmd-alt-7",
             "cmd-alt-8",
             "cmd-alt-9",
+            "cmd-b",
         ];
         let bound: Vec<Keystroke> = default_bindings().iter().map(|(k, _)| key(k)).collect();
         for shortcut in spec {
@@ -915,7 +960,7 @@ mod tests {
             let arg = matches!(*name, "goto_tab" | "restore_pane").then_some(1);
             assert!(action(name, arg).is_some(), "{name} does nothing here");
         }
-        for name in ["next_waiting", "keep_awake"] {
+        for name in ["next_waiting", "keep_awake", "toggle_sidebar"] {
             assert!(
                 sh1ft_config::ACTIONS.contains(&name),
                 "{name} cannot be bound"
@@ -950,6 +995,61 @@ mod tests {
         assert!(!has("cmd-d"));
         assert!(has("cmd-shift-d"));
         assert!(has("shift-enter"));
+    }
+
+    #[test]
+    fn key_parts_split_a_binding_into_caps() {
+        assert_eq!(key_parts("cmd-shift-a"), ["⇧", "⌘", "A"]);
+        assert_eq!(key_parts("cmd-1"), ["⌘", "1"]);
+        assert_eq!(key_parts("ctrl-alt-cmd-s"), ["⌃", "⌥", "⌘", "S"]);
+        assert_eq!(key_parts("not a key"), ["not a key"]);
+    }
+
+    #[test]
+    fn a_prefix_binding_shows_the_prefix_then_the_key() {
+        let mut config = Config {
+            keymap: sh1ft_config::KeymapMode::Prefix,
+            ..Config::default()
+        };
+        let goto_1 = numbered("goto_tab", 1);
+        // The digit, not the AZERTY key on the same row.
+        assert_eq!(
+            KeymapView::from_config(&config).caps(&goto_1),
+            Some(vec!["⌃".into(), "A".into(), "1".into()])
+        );
+        // A command without a prefix key keeps its cmd key.
+        assert_eq!(
+            KeymapView::from_config(&config).caps(&named("settings")),
+            Some(vec!["⌘".into(), ",".into()])
+        );
+        config.keymap = sh1ft_config::KeymapMode::Default;
+        assert_eq!(
+            KeymapView::from_config(&config).caps(&goto_1),
+            Some(vec!["⌘".into(), "1".into()])
+        );
+    }
+
+    #[test]
+    fn caps_follow_a_rebound_key() {
+        let mut config = Config::default();
+        config.keybinds.push((
+            Trigger::parse("ctrl-shift-n").unwrap(),
+            BindAction::Action("new_tab".into(), None),
+        ));
+        config
+            .keybinds
+            .push((Trigger::parse("cmd-t").unwrap(), BindAction::Unbind));
+        assert_eq!(
+            KeymapView::from_config(&config).caps(&named("new_tab")),
+            Some(vec!["⌃".into(), "⇧".into(), "N".into()])
+        );
+        config
+            .keybinds
+            .push((Trigger::parse("ctrl-shift-n").unwrap(), BindAction::Unbind));
+        assert_eq!(
+            KeymapView::from_config(&config).caps(&named("new_tab")),
+            None
+        );
     }
 
     /// The French layout's key equivalents GPUI reads on macOS, for the keys sh1ft binds.

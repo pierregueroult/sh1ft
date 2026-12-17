@@ -306,3 +306,39 @@ fn commit_of(task: &Task, rev: &str) -> Result<Option<String>, GitError> {
     ]))?;
     Ok(out.status.success().then(|| text(&out.stdout)))
 }
+
+/// The most bytes of `for-each-ref` output read: a repository with tens of thousands of branches
+/// is cut there rather than read whole.
+const BRANCHES_MAX_BYTES: usize = 1024 * 1024;
+
+/// The repository's local branches (`refs/heads`), by name, in git's order (sorted). Each name is
+/// as git stores it: never read by a shell.
+pub fn local_branches(task: &Task) -> Result<Vec<String>, GitError> {
+    let (out, _) = run_bounded(
+        git(&task.root).args([
+            "for-each-ref",
+            // Not `:short`: a tag of the same name would shorten it to `heads/<name>`.
+            "--format=%(refname:lstrip=2)",
+            "refs/heads",
+        ]),
+        BRANCHES_MAX_BYTES,
+    )?;
+    Ok(out
+        .split(|b| *b == b'\n')
+        .filter(|name| !name.is_empty())
+        .map(|name| String::from_utf8_lossy(name).into_owned())
+        .collect())
+}
+
+/// Switches the task's work tree to the local branch `name` (`git switch --no-guess`): never
+/// creates one from a remote, never forces, stashes or discards. Local changes that would be
+/// lost make git refuse, with its message. A name that is empty or starts with `-` is refused
+/// before git runs.
+pub fn switch_branch(task: &Task, name: &str) -> Result<(), GitError> {
+    if name.is_empty() || name.starts_with('-') {
+        return Err(GitError::Failed(format!("not a branch name: {name:?}")));
+    }
+    // Writes: the owner's post-checkout hooks run, as with their own `git switch`.
+    run(git_write(&task.root).args(["switch", "--no-guess", "--", name]))?;
+    Ok(())
+}

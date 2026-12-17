@@ -9,7 +9,7 @@ use gpui::{Entity, TestAppContext, VisualTestContext};
 use sh1ft::core::ensure_core;
 use sh1ft::window::{
     ClosePane, CoreLaunch, MinimizePane, NewTab, Quit, ResizeDown, ResizeUp, RestorePane,
-    SplitDown, SplitRight, WindowSettings, WorkspaceWindow, Zoom,
+    SplitDown, SplitRight, ToggleSidebar, WindowSettings, WorkspaceWindow, Zoom,
 };
 use sh1ft::workspace::{ViewState, Workspace};
 use support::{Isolated, hc_bin};
@@ -443,10 +443,16 @@ fn the_terminal_area_leaves_room_for_the_bar(cx: &mut TestAppContext) {
         w.workspace().focused_address().unwrap().to_owned()
     });
     let card = window.read_with(cx, |w, _| w.pane_rect(&address)).unwrap();
-    // The window's top bar sits above the cards.
+    // Right of the 272 px sidebar; under the main area's padding, the top bar and a gap.
+    use sh1ft::theme::{GAP, MAIN_PAD, TOP_BAR};
+    assert_eq!(card.origin.x, gpui::px(272.));
+    assert_eq!(card.origin.y, gpui::px(MAIN_PAD + TOP_BAR + GAP));
+    // The main area's padding on the right and at the bottom, none on the left.
+    let viewport = cx.update(|window, _| window.viewport_size());
+    assert_eq!(card.size.width, viewport.width - gpui::px(272. + MAIN_PAD));
     assert_eq!(
-        card.origin.y,
-        gpui::px(sh1ft::theme::GAP + sh1ft::theme::PANE_BAR)
+        card.size.height,
+        viewport.height - gpui::px(2. * MAIN_PAD + TOP_BAR + GAP)
     );
     let (_, line_h) = cx.update(|window, cx| sh1ft_term::cell_size(window, cx));
     let expected =
@@ -875,6 +881,70 @@ fn palette_escape_closes_without_typing_into_the_pane(cx: &mut TestAppContext) {
         screen(w, cx, &address).contains("ok")
     });
     assert!(!window.read_with(cx, |w, cx| screen(w, cx, &address).contains("zzz")));
+}
+
+/// `Tab` on a task scopes the palette to it; `escape` leaves the scope first, then closes.
+#[gpui::test]
+fn palette_tab_scopes_and_escape_unscopes(cx: &mut TestAppContext) {
+    let (_iso, window, cx) = open(cx);
+    cx.dispatch_action(NewTab);
+    wait_until(cx, &window, "a first task", |w, _| {
+        w.selected_view().is_some()
+    });
+    let task = window.read_with(cx, |w, _| w.workspace().tabs[0].id);
+    cx.dispatch_action(sh1ft::window::Palette);
+    cx.simulate_keystrokes("tab");
+    window.read_with(cx, |w, _| {
+        assert!(w.palette_open());
+        assert_eq!(w.palette_scope(), Some(task));
+    });
+    cx.simulate_keystrokes("escape");
+    window.read_with(cx, |w, _| {
+        assert!(w.palette_open(), "escape leaves the scope, not the palette");
+        assert_eq!(w.palette_scope(), None);
+    });
+    cx.simulate_keystrokes("escape");
+    assert!(!window.read_with(cx, |w, _| w.palette_open()));
+}
+
+/// `backspace` edits a scoped query, and on an empty one goes back to everything.
+#[gpui::test]
+fn palette_backspace_leaves_the_scope_on_an_empty_query(cx: &mut TestAppContext) {
+    let (_iso, window, cx) = open(cx);
+    cx.dispatch_action(NewTab);
+    wait_until(cx, &window, "a first task", |w, _| {
+        w.selected_view().is_some()
+    });
+    let task = window.read_with(cx, |w, _| w.workspace().tabs[0].id);
+    cx.dispatch_action(sh1ft::window::Palette);
+    cx.simulate_keystrokes("tab d backspace");
+    window.read_with(cx, |w, _| {
+        assert_eq!(w.palette_query(), Some(""));
+        assert_eq!(w.palette_scope(), Some(task), "a typed letter goes first");
+    });
+    cx.simulate_keystrokes("backspace");
+    window.read_with(cx, |w, _| {
+        assert!(w.palette_open());
+        assert_eq!(w.palette_scope(), None);
+    });
+}
+
+/// `cmd-enter` starts a task from the query wherever the selection is.
+#[gpui::test]
+fn palette_cmd_enter_starts_a_task_from_anywhere(cx: &mut TestAppContext) {
+    let (_iso, window, cx) = open(cx);
+    cx.dispatch_action(NewTab);
+    wait_until(cx, &window, "a first task", |w, _| {
+        w.selected_view().is_some()
+    });
+    cx.dispatch_action(sh1ft::window::Palette);
+    cx.simulate_keystrokes("s p l i t");
+    cx.simulate_keystrokes("cmd-enter");
+    assert!(!window.read_with(cx, |w, _| w.palette_open()));
+    wait_until(cx, &window, "a second task", |w, _| {
+        w.workspace().tabs.len() == 2
+    });
+    assert_eq!(window.read_with(cx, |w, _| leaves(w).len()), 1, "no split");
 }
 
 /// While the palette is open, bound keys do nothing behind it: no paste, no closed pane.
@@ -1698,4 +1768,390 @@ fn quit_waits_for_merge_requests_without_a_server() {
         start.elapsed()
     );
     worker.join().unwrap();
+}
+
+/// With no task, the sidebar still shows "Needs you" and "Working", each with its empty line,
+/// and the app's mark and name sit right of the traffic lights, centered on them, inside the band.
+#[gpui::test]
+fn an_empty_sidebar_keeps_its_sections_and_names_the_app(cx: &mut TestAppContext) {
+    use gpui::px;
+    use sh1ft::theme;
+
+    let (_iso, _window, cx) = open(cx);
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("empty-section:attention").is_some(),
+        "Nothing needs you"
+    );
+    assert!(
+        cx.debug_bounds("empty-section:working").is_some(),
+        "No agent working"
+    );
+    // The tile first, 20 px square at whole pixels, then the name 8 px after it.
+    let mark = cx.debug_bounds("brand-mark").expect("the app's mark");
+    let left = theme::TRAFFIC_LIGHTS_RIGHT + theme::BRAND_GAP;
+    assert_eq!(mark.left(), px(left), "{mark:?}");
+    assert_eq!(mark.size.width, px(theme::BRAND_TILE), "{mark:?}");
+    assert_eq!(mark.size.height, px(theme::BRAND_TILE), "{mark:?}");
+    assert_eq!(f32::from(mark.top()).fract(), 0., "{mark:?}");
+    let name = cx.debug_bounds("brand-name").expect("the app's name");
+    assert_eq!(
+        name.left(),
+        px(left + theme::BRAND_TILE + theme::BRAND_NAME_GAP),
+        "{name:?}"
+    );
+    for part in [mark, name] {
+        let middle = (part.top() + part.bottom()) / 2.;
+        assert!(
+            (middle - px(theme::TRAFFIC_LIGHTS_MIDDLE)).abs() < px(0.5),
+            "{part:?}"
+        );
+        assert!(part.bottom() <= px(theme::TRAFFIC_BAND), "{part:?}");
+    }
+}
+
+/// Keep Awake sits in the top bar, a 30 px square right before `+ Add`, out of the sidebar.
+#[gpui::test]
+fn keep_awake_sits_before_add_in_the_top_bar(cx: &mut TestAppContext) {
+    use gpui::px;
+
+    let (_iso, _window, cx) = open(cx);
+    cx.run_until_parked();
+    let cup = cx.debug_bounds("keep-awake").expect("Keep Awake");
+    let add = cx.debug_bounds("add-pane").expect("+ Add");
+    assert_eq!(cup.size.width, px(30.), "{cup:?}");
+    assert_eq!(cup.size.height, px(30.), "{cup:?}");
+    assert_eq!(cup.right() + px(6.), add.left(), "{cup:?} {add:?}");
+    assert_eq!(cup.center().y, add.center().y, "{cup:?} {add:?}");
+    assert!(cup.left() > px(272.), "{cup:?}");
+}
+
+/// Opens a window on a `ui.json` that holds a 300 px sidebar.
+fn open_at_300(
+    cx: &mut TestAppContext,
+) -> (Isolated, Entity<WorkspaceWindow>, &mut VisualTestContext) {
+    cx.executor().allow_parking();
+    cx.update(sh1ft::window::bind_keys);
+    let iso = Isolated::new();
+    let mut saved = Workspace::default();
+    saved.sidebar.set_width(300.);
+    saved.save(&iso.dir.path().join("ui.json")).unwrap();
+    let (window, cx) = open_on(cx, &iso);
+    cx.run_until_parked();
+    (iso, window, cx)
+}
+
+/// `cmd-b` hides the sidebar: the top bar then starts right of the lights with the show button,
+/// and `ui.json` keeps the state. Again, the sidebar comes back at the width it had. GPUI's
+/// test frames keep every debug bound ever drawn, so "not drawn" is checked on a window opened
+/// afresh on the saved state.
+#[gpui::test]
+fn toggling_the_sidebar_hides_it_and_brings_it_back(cx: &mut TestAppContext) {
+    use gpui::px;
+    use sh1ft::theme;
+
+    let (iso, window, vcx) = open_at_300(cx);
+    let ui_path = iso.dir.path().join("ui.json");
+    let sidebar = vcx.debug_bounds("sidebar").expect("the sidebar");
+    assert_eq!(sidebar.size.width, px(300.), "{sidebar:?}");
+    let collapse = vcx
+        .debug_bounds("sidebar-collapse")
+        .expect("the collapse button");
+    assert_eq!(collapse.size.width, px(28.), "{collapse:?}");
+    assert_eq!(collapse.size.height, px(28.), "{collapse:?}");
+    assert_eq!(
+        collapse.right(),
+        px(300. - theme::SIDEBAR_INSET),
+        "{collapse:?}"
+    );
+    assert!(collapse.bottom() <= px(theme::TRAFFIC_BAND), "{collapse:?}");
+    let name = vcx.debug_bounds("brand-name").expect("the app's name");
+    assert!(name.right() <= collapse.left(), "{name:?} {collapse:?}");
+    assert!(vcx.debug_bounds("sidebar-show").is_none());
+
+    vcx.dispatch_action(ToggleSidebar);
+    vcx.run_until_parked();
+    assert_eq!(window.read_with(vcx, |w, _| w.sidebar_width()), 0.);
+    let show = vcx.debug_bounds("sidebar-show").expect("the show button");
+    assert_eq!(
+        show.left(),
+        px(theme::TRAFFIC_LIGHTS_RIGHT + 10.),
+        "{show:?}"
+    );
+    assert_eq!(show.size.width, px(28.), "{show:?}");
+    assert_eq!(show.size.height, px(28.), "{show:?}");
+    assert!(
+        vcx.debug_bounds("sidebar-show-dot").is_none(),
+        "nothing needs you"
+    );
+    // The top bar keeps its height and place: only its left edge moves.
+    let add = vcx.debug_bounds("add-pane").expect("+ Add");
+    assert_eq!(show.center().y, add.center().y, "{show:?} {add:?}");
+    assert!(Workspace::load(&ui_path).sidebar.collapsed, "saved");
+
+    vcx.dispatch_action(ToggleSidebar);
+    vcx.run_until_parked();
+    assert_eq!(
+        window.read_with(vcx, |w, _| w.sidebar_width()),
+        300.,
+        "the width it had"
+    );
+    let saved = Workspace::load(&ui_path).sidebar;
+    assert!(!saved.collapsed, "saved");
+    assert_eq!(saved.width(), 300.);
+
+    vcx.dispatch_action(ToggleSidebar);
+    vcx.run_until_parked();
+    let (_again, vcx) = open_on(cx, &iso);
+    vcx.run_until_parked();
+    assert!(vcx.debug_bounds("sidebar").is_none(), "no sidebar drawn");
+    assert!(vcx.debug_bounds("sidebar-collapse").is_none());
+    let show = vcx.debug_bounds("sidebar-show").expect("the show button");
+    assert_eq!(show.left(), px(theme::TRAFFIC_LIGHTS_RIGHT + 10.));
+}
+
+/// A collapsed sidebar still says that an agent waits: a dot on the show button.
+#[gpui::test]
+fn a_collapsed_sidebar_still_shows_who_needs_you(cx: &mut TestAppContext) {
+    let (iso, window, cx) = open(cx);
+    cx.dispatch_action(ToggleSidebar);
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("sidebar-show-dot").is_none());
+    let address = cat_pane(
+        &iso,
+        cx,
+        &window,
+        "printf '\\033]7501;state=blocked:kind=question\\033\\\\'; ",
+    );
+    wait_until(cx, &window, "the program reports blocked", |w, _| {
+        w.workspace()
+            .pane(&address)
+            .and_then(|p| p.status.as_ref())
+            .is_some_and(|s| s.state == "blocked")
+    });
+    cx.run_until_parked();
+    let dot = cx
+        .debug_bounds("sidebar-show-dot")
+        .expect("the Needs you dot");
+    let show = cx.debug_bounds("sidebar-show").expect("the show button");
+    assert!(show.contains(&dot.center()), "{dot:?} {show:?}");
+}
+
+/// The cards are drawn where the hit tests look for them, shown at 300 px and collapsed.
+#[gpui::test]
+fn cards_lie_where_the_hit_tests_look_shown_and_collapsed(cx: &mut TestAppContext) {
+    use gpui::px;
+    use sh1ft::theme::{GAP, MAIN_PAD};
+
+    let (_iso, window, cx) = open_at_300(cx);
+    cx.dispatch_action(NewTab);
+    wait_until(cx, &window, "a first pane", |w, _| {
+        w.selected_view().is_some()
+    });
+    let address = window.read_with(cx, |w, _| {
+        w.workspace().focused_address().unwrap().to_owned()
+    });
+    // Shown, collapsed, then shown again.
+    for (step, (collapsed, x)) in [(false, 300.), (true, MAIN_PAD), (false, 300.)]
+        .into_iter()
+        .enumerate()
+    {
+        if step > 0 {
+            cx.dispatch_action(ToggleSidebar);
+        }
+        cx.run_until_parked();
+        let origin = window.read_with(cx, |w, _| w.center_origin());
+        assert_eq!(origin.0, x, "collapsed {collapsed}");
+        // The terminals' layout starts half a gap left of the origin; a card is inset by half
+        // a gap from its layout rect (`panes::card`).
+        let card_left = origin.0 - GAP / 2. + GAP / 2.;
+        let drawn = cx.debug_bounds("pane-card").expect("the card");
+        let hit = window.read_with(cx, |w, _| w.pane_rect(&address)).unwrap();
+        assert_eq!(
+            drawn.left(),
+            px(card_left),
+            "collapsed {collapsed}: {drawn:?}"
+        );
+        assert_eq!(hit.origin, drawn.origin, "collapsed {collapsed}");
+        assert_eq!(hit.size, drawn.size, "collapsed {collapsed}");
+    }
+}
+
+/// Presses the left button on the sidebar's drag handle, `clicks` being the click count.
+fn press_handle(cx: &mut VisualTestContext, clicks: usize) -> gpui::Point<gpui::Pixels> {
+    let handle = cx.debug_bounds("sidebar-handle").expect("the drag handle");
+    let at = handle.center();
+    cx.simulate_event(gpui::MouseDownEvent {
+        button: gpui::MouseButton::Left,
+        position: at,
+        modifiers: gpui::Modifiers::default(),
+        click_count: clicks,
+        first_mouse: false,
+    });
+    at
+}
+
+/// Moves the held pointer so the edge lands at `x`, keeping where the press grabbed the handle.
+fn drag_handle_to(cx: &mut VisualTestContext, from: gpui::Point<gpui::Pixels>, x: f32) {
+    let to = gpui::point(gpui::px(x) + (from.x - gpui::px(300.)), from.y);
+    cx.simulate_mouse_move(to, gpui::MouseButton::Left, gpui::Modifiers::default());
+}
+
+/// Lets the button go at `x` on the handle's line.
+fn release_handle(cx: &mut VisualTestContext, x: f32, y: gpui::Pixels) {
+    cx.simulate_mouse_up(
+        gpui::point(gpui::px(x), y),
+        gpui::MouseButton::Left,
+        gpui::Modifiers::default(),
+    );
+}
+
+/// The handle straddles the sidebar's edge under the band; dragging it moves the edge live,
+/// shows the width chip, and `ui.json` takes the width once, on release.
+#[gpui::test]
+fn dragging_the_sidebar_handle_sets_its_width(cx: &mut TestAppContext) {
+    use gpui::px;
+    use sh1ft::theme;
+
+    let (iso, window, cx) = open_at_300(cx);
+    let ui_path = iso.dir.path().join("ui.json");
+    cx.dispatch_action(NewTab);
+    wait_until(cx, &window, "a first pane", |w, _| {
+        w.selected_view().is_some()
+    });
+    let handle = cx.debug_bounds("sidebar-handle").expect("the drag handle");
+    assert_eq!(handle.size.width, px(6.), "{handle:?}");
+    assert_eq!(handle.left(), px(292.), "{handle:?}");
+    assert_eq!(handle.right(), px(298.), "{handle:?}");
+    let card = cx.debug_bounds("pane-card").expect("the first card");
+    assert!(
+        handle.right() <= card.left() - px(theme::FOCUS_RING),
+        "{handle:?} over {card:?} or its focus ring"
+    );
+    assert_eq!(handle.top(), px(theme::TRAFFIC_BAND), "{handle:?}");
+
+    let at = press_handle(cx, 1);
+    drag_handle_to(cx, at, 330.);
+    assert_eq!(window.read_with(cx, |w, _| w.sidebar_width()), 330., "live");
+    assert_eq!(window.read_with(cx, |w, _| w.center_origin()).0, 330.);
+    let sidebar = cx.debug_bounds("sidebar").expect("the sidebar");
+    assert_eq!(sidebar.size.width, px(330.), "{sidebar:?}");
+    assert!(cx.debug_bounds("sidebar-width-chip").is_some(), "the chip");
+    assert_eq!(
+        Workspace::load(&ui_path).sidebar.width(),
+        300.,
+        "nothing saved while held"
+    );
+
+    release_handle(cx, 330., at.y);
+    assert_eq!(window.read_with(cx, |w, _| w.sidebar_width()), 330.);
+    assert_eq!(
+        window.read_with(cx, |w, _| w.workspace().sidebar.width()),
+        330.
+    );
+    assert_eq!(Workspace::load(&ui_path).sidebar.width(), 330., "saved");
+}
+
+/// Under 160 px the drag hides the sidebar: it draws at 220 while held, collapses on release,
+/// and keeps the width it had.
+#[gpui::test]
+fn dragging_the_handle_far_left_hides_the_sidebar(cx: &mut TestAppContext) {
+    let (iso, window, cx) = open_at_300(cx);
+    let ui_path = iso.dir.path().join("ui.json");
+    let at = press_handle(cx, 1);
+    drag_handle_to(cx, at, 100.);
+    assert_eq!(
+        window.read_with(cx, |w, _| w.sidebar_width()),
+        220.,
+        "never under 220"
+    );
+    release_handle(cx, 100., at.y);
+    assert_eq!(window.read_with(cx, |w, _| w.sidebar_width()), 0.);
+    let saved = Workspace::load(&ui_path).sidebar;
+    assert!(saved.collapsed, "saved collapsed");
+    assert_eq!(saved.width(), 300., "the width it had");
+    assert_eq!(
+        window.read_with(cx, |w, _| w.workspace().sidebar.width()),
+        300.
+    );
+}
+
+/// Collapsing with `cmd-b` mid-drag drops the drag: no chip, and the release keeps the width.
+#[gpui::test]
+fn toggling_the_sidebar_mid_drag_keeps_the_stored_width(cx: &mut TestAppContext) {
+    let (iso, window, cx) = open_at_300(cx);
+    let ui_path = iso.dir.path().join("ui.json");
+    let at = press_handle(cx, 1);
+    drag_handle_to(cx, at, 330.);
+    cx.dispatch_action(ToggleSidebar);
+    cx.run_until_parked();
+    drag_handle_to(cx, at, 350.);
+    release_handle(cx, 350., at.y);
+    assert_eq!(window.read_with(cx, |w, _| w.sidebar_width()), 0.);
+    assert!(
+        window.read_with(cx, |w, _| w.workspace().sidebar.collapsed),
+        "still collapsed"
+    );
+    assert_eq!(Workspace::load(&ui_path).sidebar.width(), 300., "unchanged");
+}
+
+/// A double-click on the handle brings the default width back.
+#[gpui::test]
+fn double_clicking_the_handle_resets_the_width(cx: &mut TestAppContext) {
+    let (iso, window, cx) = open_at_300(cx);
+    let ui_path = iso.dir.path().join("ui.json");
+    let at = press_handle(cx, 1);
+    release_handle(cx, f32::from(at.x), at.y);
+    assert_eq!(
+        window.read_with(cx, |w, _| w.sidebar_width()),
+        300.,
+        "a click alone changes nothing"
+    );
+    let at = press_handle(cx, 2);
+    release_handle(cx, f32::from(at.x), at.y);
+    assert_eq!(window.read_with(cx, |w, _| w.sidebar_width()), 272.);
+    assert_eq!(Workspace::load(&ui_path).sidebar.width(), 272., "saved");
+}
+
+/// The focus ring lies outside the focused card: both cards keep their content at the same place
+/// in their card, and the ring is the card grown by its 2 px on every side, inside the window.
+#[gpui::test]
+fn the_focus_ring_lies_outside_the_card(cx: &mut TestAppContext) {
+    use gpui::{point, px, size};
+    use sh1ft::theme::{MAIN_PAD, PANE_BAR};
+    const RING: f32 = 2.;
+
+    let (_iso, window, cx) = open(cx);
+    let (first, second) = tab_split_right(cx, &window);
+    cx.run_until_parked();
+    let focused = window.read_with(cx, |w, _| {
+        w.workspace().focused_address().map(str::to_owned)
+    });
+    assert_eq!(focused.as_deref(), Some(second.as_str()));
+    // `debug_bounds` takes a static name: two leaked strings, once per test.
+    for address in [&first, &second] {
+        let card = window.read_with(cx, |w, _| w.pane_rect(address)).unwrap();
+        let body = cx
+            .debug_bounds(format!("pane-body:{address}").leak())
+            .unwrap_or_else(|| panic!("the body of {address}"));
+        assert_eq!(
+            body.origin,
+            card.origin + point(px(0.), px(PANE_BAR)),
+            "{address}: card {card:?}, body {body:?}"
+        );
+        assert_eq!(body.size.width, card.size.width, "{address}");
+    }
+    let card = window.read_with(cx, |w, _| w.pane_rect(&second)).unwrap();
+    let ring = cx.debug_bounds("focus-ring").expect("the focus ring");
+    assert_eq!(
+        ring,
+        gpui::Bounds::new(
+            card.origin - point(px(RING), px(RING)),
+            card.size + size(px(2. * RING), px(2. * RING)),
+        )
+    );
+    // At the main area's edge, the ring keeps clear of the window's.
+    let viewport = cx.update(|window, _| window.viewport_size());
+    assert_eq!(ring.right(), viewport.width - px(MAIN_PAD - RING));
+    assert_eq!(ring.bottom(), viewport.height - px(MAIN_PAD - RING));
 }

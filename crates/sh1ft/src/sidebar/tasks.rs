@@ -4,15 +4,28 @@
 use std::path::PathBuf;
 
 use gpui::{
-    AnyElement, Context, FontWeight, IntoElement, ParentElement, SharedString, Styled, div,
-    prelude::*, px,
+    AnyElement, BoxShadow, Context, FontWeight, IntoElement, ParentElement, SharedString, Styled,
+    div, point, prelude::*, px,
 };
 
-use super::{ATTENTION, SETTLED, SHELLS, WORKING, header, is_open, opens_by_default};
-use crate::sections::{self, RowState, TaskRow, TaskSections};
-use crate::theme::{self, Chrome};
+use super::{
+    ATTENTION, HEADER_PAD_X, SETTLED, SHELLS, WORKING, header, header_row, icon, is_open,
+    opens_by_default,
+};
+use crate::keymap::KeymapView;
+use crate::sections::{self, AgentIcon, RowState, TaskRow, TaskSections};
+use crate::theme::{self, Chrome, KbdSize};
 use crate::window::WorkspaceWindow;
 use crate::workspace::{SidebarPrefs, Workspace};
+
+/// A row's padding above and below; its sides take `theme::ROW_INSET`.
+const ROW_PAD_Y: f32 = 8.;
+/// The space between the agent's tile and the row's lines, and between two lines.
+const ROW_GAP: f32 = 10.;
+const LINE_GAP: f32 = 3.;
+/// The agent's tile, and the icon on it.
+const TILE: f32 = 24.;
+const TILE_ICON: f32 = 14.;
 
 /// The sections in drawn order: key, label, their tasks.
 fn sections(s: &TaskSections) -> [(&'static str, &'static str, &[u64]); 4] {
@@ -29,6 +42,27 @@ fn folds(key: &str) -> bool {
     key == WORKING || key == SETTLED
 }
 
+/// What an empty section says under its header. The agent sections stay when empty, so the
+/// user sees there is nothing; Shells goes.
+fn empty_text(key: &str) -> Option<&'static str> {
+    match key {
+        ATTENTION => Some("Nothing needs you"),
+        WORKING => Some("No agent working"),
+        SETTLED => Some("Nothing settled"),
+        _ => None,
+    }
+}
+
+/// The line a section shows under its header: its empty text, while it has no task and is open.
+fn empty_shown(key: &str, ids: &[u64], shown: bool) -> Option<&'static str> {
+    empty_text(key).filter(|_| ids.is_empty() && shown)
+}
+
+/// Whether a section is drawn: with tasks, or empty when it says so.
+fn listed(key: &str, ids: &[u64]) -> bool {
+    !ids.is_empty() || empty_text(key).is_some()
+}
+
 /// Whether a section's rows show: always at the top, as last toggled at the bottom.
 fn shown(open: &SidebarPrefs, key: &str) -> bool {
     !folds(key) || is_open(open, key, opens_by_default(key))
@@ -43,10 +77,11 @@ pub(crate) fn drawn(ws: &Workspace, open: &SidebarPrefs) -> Vec<u64> {
         .collect()
 }
 
-/// The top list and the bottom list, each its headers and rows.
+/// The top list and the bottom list, each one element per section: its header and rows.
 pub(super) fn tasks(
     ws: &Workspace,
     open: &SidebarPrefs,
+    keymap: &KeymapView,
     c: &Chrome,
     cx: &mut Context<WorkspaceWindow>,
 ) -> (Vec<AnyElement>, Vec<AnyElement>) {
@@ -57,54 +92,62 @@ pub(super) fn tasks(
         .map(|a| a.font_family.clone());
     let (mut top, mut bottom) = (Vec::new(), Vec::new());
     for (key, label, ids) in sections(&sections::task_sections(ws)) {
-        if ids.is_empty() {
+        if !listed(key, ids) {
             continue;
         }
         let shown = shown(open, key);
-        let out = if folds(key) { &mut bottom } else { &mut top };
-        out.push(if folds(key) {
+        let mut items = vec![if folds(key) {
             header(key.into(), label.into(), ids.len(), shown, c, cx).into_any_element()
         } else {
             top_header(label, ids.len(), c).into_any_element()
-        });
-        if !shown {
-            continue;
+        }];
+        if let Some(text) = empty_shown(key, ids, shown) {
+            items.push(empty_line(key, text, c).into_any_element());
         }
-        for &id in ids {
+        for &id in ids.iter().filter(|_| shown) {
             let Some(tab) = ws.tabs.iter().find(|t| t.id == id) else {
                 continue;
             };
-            let row = sections::task_row(ws, tab, now, home.as_deref());
+            let row = sections::task_row(ws, tab, now, home.as_deref(), keymap);
             // The finished agent whose diff the row opens.
             let done = sections::agent_pane(ws, tab)
                 .filter(|p| p.status.as_ref().is_some_and(|s| s.state == "done"))
                 .map(|p| p.address.clone());
             let selected = ws.selected == Some(id);
-            out.push(task_row(id, row, selected, done, mono.clone(), c, cx).into_any_element());
+            items.push(task_row(id, row, selected, done, mono.clone(), c, cx).into_any_element());
         }
+        let out = if folds(key) { &mut bottom } else { &mut top };
+        out.push(
+            div()
+                .flex_none()
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .children(items)
+                .into_any_element(),
+        );
     }
     (top, bottom)
 }
 
 /// A top section's header: its label and count, always open.
 fn top_header(label: &'static str, count: usize, c: &Chrome) -> impl IntoElement {
-    div()
-        .flex_none()
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(6.))
-        .h(px(26.))
-        .mt(px(4.))
-        .px(px(theme::ROW_INSET))
-        .text_size(px(theme::TEXT_XS))
-        .text_color(c.muted)
-        .child(div().flex_1().child(label))
-        .child(count.to_string())
+    header_row(label, count, c)
 }
 
-/// A task as T3 Code draws a thread: its repository, state and key; its title; where it works,
-/// one fact and whose agent it is.
+/// The muted line under an empty section's header, inset as the header's label.
+fn empty_line(key: &'static str, text: &'static str, c: &Chrome) -> impl IntoElement {
+    div()
+        .debug_selector(move || format!("empty-{key}"))
+        .flex_none()
+        .px(px(HEADER_PAD_X))
+        .text_size(px(theme::TEXT_SM))
+        .text_color(c.muted)
+        .child(text)
+}
+
+/// A task's row: its agent's tile on the left; then its project, state and key; its title; where
+/// it works and one fact.
 fn task_row(
     id: u64,
     row: TaskRow,
@@ -115,9 +158,9 @@ fn task_row(
     cx: &mut Context<WorkspaceWindow>,
 ) -> impl IntoElement {
     let state_color = match row.state_kind {
-        RowState::Waiting => c.status(Some("blocked")),
-        RowState::Done => c.added(),
-        RowState::Failed => c.removed(),
+        RowState::Waiting => c.attention,
+        RowState::Done => c.success,
+        RowState::Failed => c.danger,
         RowState::Quiet => c.muted,
     };
     let hover = c.hover;
@@ -125,43 +168,80 @@ fn task_row(
         .id(("task", id))
         .flex_none()
         .flex()
-        .flex_col()
-        .gap(px(4.))
-        .px(px(10.))
-        .py(px(8.))
-        .rounded(px(theme::RADIUS + 3.))
-        .when(selected, |card| card.bg(c.card_selected))
+        .flex_row()
+        .items_start()
+        .gap(px(ROW_GAP))
+        .px(px(theme::ROW_INSET))
+        .py(px(ROW_PAD_Y))
+        .rounded(px(theme::RADIUS))
+        .when(selected, |card| {
+            card.bg(c.card).shadow(vec![BoxShadow {
+                color: c.shadow,
+                offset: point(px(0.), px(1.)),
+                blur_radius: px(1.),
+                spread_radius: px(0.),
+            }])
+        })
         .when(!selected, |card| card.hover(move |s| s.bg(hover)))
         .cursor_pointer()
         .on_click(cx.listener(move |w, _, window, cx| w.select_tab(id, window, cx)))
-        .child(
-            line()
-                .text_size(px(theme::TEXT_XS))
-                .text_color(c.muted)
-                .child(text(row.repo))
-                .when(!row.state.is_empty(), |l| {
-                    l.child(div().flex_none().text_color(state_color).child(row.state))
-                })
-                .children(done.map(|address| diff_control(address, id, c, cx)))
-                .children(row.key.map(|key| div().flex_none().child(key))),
-        )
+        .child(agent_tile(row.agent_icon, c))
         .child(
             div()
-                .overflow_hidden()
-                .whitespace_nowrap()
-                .text_ellipsis()
-                .text_color(c.text)
-                .font_weight(FontWeight::MEDIUM)
-                .child(row.title),
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(px(LINE_GAP))
+                .child(
+                    line()
+                        .text_size(px(theme::TEXT_SM))
+                        .text_color(c.muted)
+                        .child(
+                            div()
+                                .flex_none()
+                                .size(px(theme::PROJECT_DOT))
+                                .rounded_full()
+                                .bg(c.tint(&row.project_key)),
+                        )
+                        .child(text(row.repo))
+                        .when(!row.state.is_empty(), |l| {
+                            l.child(div().flex_none().text_color(state_color).child(row.state))
+                        })
+                        .children(row.key.map(|key| theme::kbd(&key, KbdSize::Small, c))),
+                )
+                .child(
+                    div()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .text_size(px(theme::TEXT_BODY))
+                        .text_color(c.text)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(row.title),
+                )
+                .child(
+                    line()
+                        .text_size(px(theme::TEXT_XS))
+                        .text_color(c.muted)
+                        .child(place(row.place, mono))
+                        .children(row.fact.map(|fact| div().flex_none().child(fact)))
+                        .children(done.map(|address| diff_control(address, id, c, cx))),
+                ),
         )
-        .child(
-            line()
-                .text_size(px(theme::TEXT_XS))
-                .text_color(c.muted)
-                .child(place(row.place, mono))
-                .children(row.fact.map(|fact| div().flex_none().child(fact)))
-                .children(row.agent.map(|agent| div().flex_none().child(agent))),
-        )
+}
+
+/// The agent's icon on a `raised` tile, a shell's terminal without one.
+fn agent_tile(agent: AgentIcon, c: &Chrome) -> impl IntoElement {
+    div()
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .size(px(TILE))
+        .rounded(px(theme::CHIP_RADIUS))
+        .bg(c.raised)
+        .child(icon(agent.path(), TILE_ICON, agent.color(c)))
 }
 
 /// The branch or folder, in the terminal's font, cut short to leave room for the rest.
@@ -220,7 +300,7 @@ fn text(content: String) -> gpui::Div {
 mod tests {
     use sh1ft_hc::{CoreEvent, Status, TerminalInfo};
 
-    use super::{drawn, folds, sections, shown};
+    use super::{drawn, empty_shown, folds, listed, sections, shown};
     use crate::sections::task_sections;
     use crate::sidebar::{ATTENTION, SETTLED, SHELLS, WORKING, opens_by_default};
     use crate::workspace::{SidebarPrefs, Workspace};
@@ -252,15 +332,26 @@ mod tests {
             terminal("working", Some("working")),
             terminal("blocked", Some("blocked")),
         ]));
+        // The settled agent has run a turn: idle before one, it would still need you.
+        for state in ["working", "idle"] {
+            ws.apply(&CoreEvent::Status {
+                terminal: "settled".into(),
+                status: Some(Status {
+                    state: state.into(),
+                    app: "claude-code".into(),
+                    ..Status::default()
+                }),
+            });
+        }
         ws
     }
 
-    /// The rows `tasks` pushes, walked as it walks them: a section with no task draws nothing, a
+    /// The rows `tasks` pushes, walked as it walks them: a section left out draws nothing, a
     /// folded one only its header.
     fn rendered_rows(ws: &Workspace, open: &SidebarPrefs) -> Vec<u64> {
         let mut rows = Vec::new();
         for (key, _, ids) in sections(&task_sections(ws)) {
-            if ids.is_empty() || !shown(open, key) {
+            if !listed(key, ids) || !shown(open, key) {
                 continue;
             }
             rows.extend(ids.iter().filter(|id| ws.tabs.iter().any(|t| t.id == **id)));
@@ -283,5 +374,63 @@ mod tests {
         let expected = vec![id(3), id(1), id(2), id(0)];
         assert_eq!(drawn(&ws, &open), expected, "settled last once opened");
         assert_eq!(rendered_rows(&ws, &open), expected);
+    }
+
+    /// The sections `tasks` draws and the line each empty one shows, walked as it walks them.
+    fn drawn_sections(
+        ws: &Workspace,
+        open: &SidebarPrefs,
+    ) -> Vec<(&'static str, Option<&'static str>)> {
+        sections(&task_sections(ws))
+            .into_iter()
+            .filter(|(key, _, ids)| listed(key, ids))
+            .map(|(key, _, ids)| (key, empty_shown(key, ids, shown(open, key))))
+            .collect()
+    }
+
+    #[test]
+    fn the_agent_sections_stay_when_empty() {
+        let open = SidebarPrefs::default();
+        assert_eq!(
+            drawn_sections(&Workspace::default(), &open),
+            [
+                (ATTENTION, Some("Nothing needs you")),
+                (WORKING, Some("No agent working")),
+                (SETTLED, None),
+            ],
+            "shells go when empty; settled starts folded, so its header only"
+        );
+        let mut unfolded = SidebarPrefs::default();
+        unfolded.toggle(SETTLED, opens_by_default(SETTLED));
+        assert_eq!(
+            drawn_sections(&Workspace::default(), &unfolded).last(),
+            Some(&(SETTLED, Some("Nothing settled"))),
+            "an open empty settled says so"
+        );
+        let mut folded = SidebarPrefs::default();
+        folded.toggle(WORKING, opens_by_default(WORKING));
+        assert_eq!(
+            drawn_sections(&Workspace::default(), &folded),
+            [
+                (ATTENTION, Some("Nothing needs you")),
+                (WORKING, None),
+                (SETTLED, None)
+            ],
+            "a folded section keeps its header only"
+        );
+    }
+
+    #[test]
+    fn a_section_with_tasks_shows_no_empty_line() {
+        let ws = four_tasks();
+        assert_eq!(
+            drawn_sections(&ws, &SidebarPrefs::default()),
+            [
+                (ATTENTION, None),
+                (SHELLS, None),
+                (WORKING, None),
+                (SETTLED, None),
+            ]
+        );
     }
 }

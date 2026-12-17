@@ -7,6 +7,11 @@ parsed from the terminal stream (`repos/herdr-core/crates/herdr-core/src/status.
 counts a `turn` each time the root record leaves `working`. No status API exists: only the
 program's output counts.
 
+An agent reports `idle` as soon as it starts. sh1ft keeps it in "Needs you" ("Waiting for a
+prompt") until it has reported `working`, `done` or `error` once since its pane appeared or the
+terminal's last status went away (the core drops it when the program ends or clears it); only
+then does `idle` settle (`sections::section`, `Pane::worked`, kept in `ui.json`).
+
 ## Agents
 
 All three report status natively from a known release; sh1ft only checks the installed version
@@ -31,6 +36,32 @@ Sources:
 - Tracker: https://areweosc7501yet.com/
 
 The release pages show no year; 2026 follows from the Codex PR merge date (October 9, 2026).
+
+### Icons
+
+Each sidebar row shows its agent on a tile (`sections::agent_icon`, keyed on the OSC 7501 `app`
+through `sections::agent_name`):
+
+| Agent | Icon | Color |
+| --- | --- | --- |
+| Claude Code | Simple Icons `claude` (`icons/agents/claude.svg`) | `warm` |
+| Codex | Phosphor `brackets-curly`: Simple Icons no longer ships an OpenAI logo | `text` |
+| Vibe | Simple Icons `mistralai` (`icons/agents/mistralai.svg`) | `attention` |
+| Any other agent | Phosphor `robot` | `muted` |
+| A shell (no status) | Phosphor `terminal-window` | `muted` |
+
+A task's row also carries its project's color (the `projects` list of the theme's `ui` block,
+keyed on the repository), shared by the sidebar and the top bar
+([config](config.md#themes)).
+
+### Starting a task from the palette
+
+The launcher's last row, "Start a task: <query>", opens a new task running `claude`, `codex` or
+`vibe` (those found on the login shell's `PATH`) with the query as its prompt, or a plain shell
+when none is installed. `tab` on that row switches agent, `cmd-enter` runs it from anywhere in
+the list. The agent then reports its status through OSC 7501 like any other, and the row takes
+its icon from the table above. How it is launched and which queries are refused is in
+[config](config.md#actions).
 
 ## Agents can call sh1ft
 

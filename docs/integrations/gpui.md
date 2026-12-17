@@ -9,8 +9,9 @@
 | Zed monorepo | the real source, large, with workspace patches that do not apply to dependents |
 | `gpui-ce` | community fork 0.3.0, standalone |
 
-sh1ft uses **`gpui` 0.2.2 from crates.io**: official, no fork, plain Cargo dependency. Its source
-is vendored in `repos/gpui` ([decision 0001](../architecture/decisions/0001-vendor-dependencies.md)).
+sh1ft uses **`gpui` 0.2.2 from crates.io**: official, no fork, plain Cargo dependency. Its
+source is vendored in `repos/gpui`
+([decision 0001](../architecture/decisions/0001-vendor-dependencies.md)).
 Move to the standalone repository once Zed publishes it.
 
 ## Notes
@@ -19,7 +20,8 @@ Move to the standalone repository once Zed publishes it.
   `sum_tree`, `media`, `http_client`) from crates.io; they are not vendored.
 - On macOS it renders with Metal. Shaders compile at build time with `xcrun metal`, which needs
   Xcode and its "Metal Toolchain" component, now installed and used by default; the
-  `runtime_shaders` feature compiles them at app launch instead ([toolchain](../build/toolchain.md)).
+  `runtime_shaders` feature compiles them at app launch instead
+  ([toolchain](../build/toolchain.md)).
 - Start from `repos/gpui/examples` and `repos/gpui/docs`.
 
 ## Terminal rendering (spike 02)
@@ -97,33 +99,109 @@ Not covered yet: IME, grapheme clusters under mode 2027.
 
 - One row per task (`sidebar/tasks.rs`), sorted by what it needs (`sections::task_sections`):
   "Needs you" and "Shells" on top, "Working" and "Settled" docked at the bottom, each folding
-  (Settled folded by default; folding is saved in `ui.json`). A task goes where its most urgent
-  agent goes, a shelved pane included; a task with no agent is a shell. A row has three lines:
-  the repository, the state and the task's `⌘<n>`; the title; the branch or folder, one fact
-  (`N panes`, `MR !N`) and the agent's name. A task keeps its number while it moves between
-  sections. `sidebar::drawn` lists the rows the sidebar draws, for tests: it and the render
-  walk the sections apart, and a unit test holds them together.
+  (Settled folded by default; folding is saved in `ui.json`). "Needs you", "Working" and
+  "Settled" stay with no task: header and count 0, then a muted line ("Nothing needs you", "No
+  agent working", "Nothing settled") while open; "Shells" goes when empty. A task goes where its most urgent
+  agent goes, a shelved pane included; a task with no agent is a shell. On a row's left, a
+  24 × 24 `raised` tile holds the agent's icon (`sections::agent_icon`,
+  [agents](agents.md#icons)). Then three lines: at 12 px, the project's 7 px dot, the
+  repository, the state ("Waiting 4m" or "New" in `attention`, "Done" in
+  `success`, "Failed" in `danger`, else the age) and the key caps of the task's binding (`⌘`
+  `1`, or `⌃` `A` `1` in the prefix mode, as `KeymapView::caps` reads the keymap in force); at
+  13 px semibold, the title; at
+  11 px, the branch or folder in the terminal's font, one fact (`N panes`, `MR !N`) and the
+  "diff" control of a finished agent. Padding 8 10, radius 8, 10 between the tile and the lines,
+  3 between lines; the selected row is `card` with `shadow`. The dot's color is
+  `Chrome::tint(TaskRow::project_key)`: the git folder every worktree of the repository shares
+  (`Project::repo`, read from the `.git` files when a pane's cwd changes, no git run), the folder
+  outside git, else the cwd. The top bar's task pill keys its dot on the same string. "New task"
+  and `+ Add` show their bindings' caps too (`theme::kbd`). A task keeps its number while it moves between sections.
+  `sidebar::drawn` lists the rows the sidebar draws, for tests: it and the render walk the
+  sections apart, and a unit test holds them together.
+- The traffic band (40 px) shows the app's tile (`assets/brand/sh1ft-mark.svg`, the app icon
+  flattened for 20 px: ink ground, cream key cap, hollow Shift arrow, in its own colors), 8 px,
+  then "sh1ft" at 15 px bold in `text`, in a 20 px row 14 px right of the last traffic light and
+  centered on them (`theme::TRAFFIC_LIGHTS_RIGHT`, `TRAFFIC_LIGHTS_MIDDLE`, from the buttons'
+  Accessibility frames on macOS 26: 16 × 16, one every 23 points). The tile sits at whole
+  pixels (left 91, top 14). It is drawn with `img()`, not `svg()`: `svg()` paints an SVG as a
+  mask in one color, `img()` rasterizes it with resvg at twice its size and keeps its colors.
+  GPUI 0.2.2 has no letter spacing, so the name keeps the font's own. The name ends 8 px before
+  the collapse button and truncates there; the tile never shrinks.
+- Collapse: a 28 × 28 button at the band's right end, 12 px in (`SIDEBAR_INSET`), centered on
+  the lights, Phosphor's `sidebar-simple` at 16 px in `muted`, `hover` fill, tooltip "Hide
+  sidebar" with the caps of `toggle_sidebar` (`cmd-b`). Collapsed (`SidebarPrefs::collapsed`,
+  saved in `ui.json` on every toggle), the sidebar is not drawn, the main area takes `MAIN_PAD`
+  on its left too, and the top bar starts with "Show sidebar" (same button) at
+  `TRAFFIC_LIGHTS_RIGHT + 10` from the window's left; its height and top do not move. That button
+  carries a 6 px `attention` dot, ringed 1 px in the window's fill, while the sidebar's Needs you
+  section would list a task (`sections::task_sections`). Showing it again restores the stored
+  width. `WorkspaceWindow::sidebar_width` (0 when collapsed) and `center_origin` (the width, or
+  `MAIN_PAD` collapsed) feed the layout (`center_of`) and the hit tests (`pane_rect`, the divider
+  drag) alike.
+- Width rules (`sidebar/width.rs`): 272 px by default, held between 220 and 420
+  (`theme::SIDEBAR_WIDTH`, `SIDEBAR_MIN`, `SIDEBAR_MAX`) and, while dragging, under what the
+  window leaves for the panes (`clamp_width`). The width is saved in `ui.json` as
+  `sidebar.width`, absent at the default, next to `sidebar.collapsed`; a saved width out of the
+  bounds loads clamped, and collapsing keeps it.
+- Width handle (`sidebar::handle`): 6 px wide, inside the sidebar's right inset (12 px, so it
+  covers no content), 2 px short of the edge so it leaves the focus ring a left pane draws there
+  (`theme::FOCUS_RING`) uncovered, from the band down. It never lies over a card.
+  It is a child of the window's root drawn after the sidebar. `CursorStyle::ResizeLeftRight`, and a 2 px
+  `accent` line along the edge through `group_hover`, kept while held. A press holds the edge
+  (`WorkspaceWindow::sidebar_drag`), remembering how far from the edge it landed so a press
+  alone moves nothing; the root's `on_mouse_move` turns the pointer into `sidebar::drag_to`,
+  capped at the viewport minus `MAIN_PAD` minus `min_pane`'s width times the selected tab's
+  `Layout::columns` (1 when zoomed), and `sidebar_width` returns the live width, so the panes
+  are laid out on every move as the divider drag does. Under 160 px the sidebar draws at 220
+  and the chip by the pointer (`sidebar::width_chip`, 12 px right and below) reads "Hide"
+  instead of "<n> px". Letting go (`on_mouse_up` on the root, or a move with no button) stores
+  the width with `set_width`, or collapses at the stored width, and writes `ui.json` once, only
+  when something changed. A press with `MouseDownEvent::click_count == 2` resets to 272.
+- GPUI's test frames never clear their debug bounds (`Frame::clear` leaves `debug_bounds`), so a
+  window test cannot see an element go away through `debug_bounds`: it checks "not drawn" on a
+  window opened afresh, or on what moved instead.
+- The sidebar's footer holds only "New task".
+- A new agent stays in attention, "New", while it is idle and has never run a
+  turn since its pane appeared (`Pane::worked`, set by a `working`, `done` or `error` status,
+  cleared when the status goes away, saved in `ui.json` as `worked`); once it has, idle
+  settles.
 - An agent done or failed while on another pane stays in attention until its pane is focused
   with the window in front (`Workspace::mark_seen`). While the window is away, macOS gets a
   notification, and the Dock badge counts the agents waiting.
 - Keep Awake (`awake.rs`, `macos::SleepHold`): IOKit power assertions named "sh1ft". Auto holds
   idle system sleep while a pane reports `working`; On also holds the display. macOS drops them
-  when the app ends. The mode is saved in `ui.json`.
+  when the app ends. The mode is saved in `ui.json`. Its control is a cup in the top bar, a
+  30 px square just left of `+ Add`: muted when Off, `text` in Auto with an accent dot while it
+  holds, `accent` when On; a click cycles the mode, the tooltip names it.
 
 ## Panes (`panes.rs`, `panebar.rs`, `topbar.rs`)
 
-- Each pane is a card with its own bar: grip, title, a muted line, the diff's counts and file
-  arrows, then fill, minimize and close. The muted line is the agent's state and age, the diff's
-  base, the file nvim opened, or a shell's folder label (`~` for the home folder, else the
-  folder's name), not the spec's `in this worktree`.
-- A bar never overflows its card (`panes::bar_fit`): the title always shows, cut short but never
-  under 40 px. As the card narrows, the grip goes first, then the diff's counts, then its file
-  arrows (all of them fit from about 170 px for a shell, 280 px for a diff). Under 148 px the bar
-  clips what is left.
+- Each pane is a card with its own bar, 28 px high: grip, title, a muted line right after it,
+  the diff's counts and file arrows, then minimize, fill and close. The muted line is the
+  agent's state and age, the diff's base, the file nvim opened, or a shell's folder label (`~`
+  for the home folder, else the folder's name), not the spec's `in this worktree`.
+- A bar never overflows its card (`panes::bar_fit`): the title always shows, cut short, the
+  title and its muted line together never under 40 px. As the card narrows, the grip goes
+  first, then the diff's counts, then its file arrows. Everything fits from 159 px for a shell,
+  and from 217 px plus the counts for a diff (268 px with `+12` `-3`). Under 138 px the bar
+  clips what is left. Its buttons are 21 px squares with 3 px above, below and right of them,
+  their 7 px corners concentric with the card's 10 px corner.
 - The focused card wears the accent ring only while the task shows more than one card: a lone
-  pane, or one filling the task, has the plain edge.
+  pane, or one filling the task, has the shadow the other cards wear.
+- The ring lies outside the card (`panes::focus_ring`): a sibling of the cards in the panes'
+  layer, not a child of the card, whose bar and body clip. Its box is the card grown by
+  `FOCUS_RING` (2 px) on every side, its radius `PANE_RADIUS + FOCUS_RING`, so its inner edge
+  follows the card's arcs and the card's bar and terminal keep the same place and padding with
+  or without the focus (window test `the_focus_ring_lies_outside_the_card`). The 8 px gap leaves
+  4 px between a ring and the next card. Nothing above the panes clips, so at the main area's
+  edges the ring draws into the 10 px padding, and by the sidebar into its empty right inset.
+  It is drawn after the cards and before the dividers, and has no mouse handler: a press on it
+  reaches the card or the divider grip under it.
+- GPUI clips a card's children to its rectangle, not to its rounded corners: the bar rounds its
+  own top corners (`rounded_t(PANE_RADIUS)`, `panes::bar_frame`), the terminal and the diff view
+  their bottom ones, so nothing paints past the card's arcs.
 - The top bar holds the task's title chip, the shelf's chips (with the other panes while one
-  fills the task) and `+ Add`.
+  fills the task), Keep Awake's cup and `+ Add`.
 
 ## Keyboard modes, palette and modal keys (`crates/sh1ft/src/window.rs`, `keymap.rs`)
 
@@ -139,16 +217,22 @@ Not covered yet: IME, grapheme clusters under mode 2027.
   typing: the palette window tests guard it.
 - The paste dialog takes keys through the same capture listener, but bound keys still run behind
   it (deferred).
+- The launcher's loads (branches, merge requests) are `gpui::Task`s the window keeps while the
+  palette is open: dropping a `Task` cancels it, so closing the palette stops them at their next
+  await. Git and HTTP never run on the UI thread: `cx.background_spawn` for the branches,
+  `smol::unblock` raced against a `smol::Timer` for each merge request lookup.
 
 ## Window look
 
-- `window.set_background_appearance` follows the config: `Opaque`, `Transparent` with
-  `background-opacity` below 1, `Blurred` with `background-blur` as well.
-- Liquid Glass (`macos::GlassLayer`): one `NSGlassEffectView` per terminal card, added below
-  GPUI's `NSView` (`addSubview:positioned:relativeTo:`, from `raw-window-handle`) and moved to the
-  cards' frames on every render. The glass carries the theme background as its tint, so the
-  terminal paints none. An `NSBox` veil over it while the window is inactive keeps text readable,
-  as Ghostty does.
+- The palette draws over a scrim covering the whole window (`#0A090E` at 55% on a dark theme,
+  `text` at 22% on a light one, the side read from the chrome: card darker than text). The
+  launcher shows at most 8 rows and moves that window with the selection
+  (`palette/view.rs`, `lines`), so it needs no scroll handle; a group's header shows above its
+  first row in view and never counts as a row, so the highlighted row is the one `enter` runs.
+  GPUI does not clip children to a rounded parent: the footer rounds its own bottom corners.
+
+- The window background is always `WindowBackgroundAppearance::Opaque` and each terminal paints
+  its own opaque background: no transparency, blur or Liquid Glass behind the terminals.
 - The sidebar rows' ages move on a `background_executor().timer` loop (`AGE_TICK`) that runs
   only while the window is active; no GPUI animation element is used.
 - Hiding the pointer while typing is not done: GPUI 0.2.2 has `CursorStyle::None`

@@ -1,18 +1,36 @@
 //! The task list: a native GPUI column on the window's fill, one row per task, sorted by what
 //! the task needs from you.
 
-use gpui::{Context, Hsla, IntoElement, ParentElement, SharedString, Styled, div, prelude::*, px};
+use gpui::{
+    Context, CursorStyle, FontWeight, Hsla, IntoElement, MouseButton, MouseDownEvent,
+    ParentElement, Pixels, Point, SharedString, Styled, div, prelude::*, px,
+};
 
-use crate::awake::Mode;
-use crate::theme::{self, Chrome};
+use crate::keymap::KeymapView;
+use crate::theme::{self, Chrome, KbdSize};
+use crate::topbar::{SIDEBAR_BUTTON, sidebar_button};
 use crate::window::WorkspaceWindow;
 use crate::workspace::{SidebarPrefs, Workspace};
 
 mod tasks;
+mod width;
+
+pub(crate) use width::{Drag, clamp_width, drag_to};
 
 pub(crate) use tasks::drawn;
 
-pub(crate) const WIDTH: f32 = 220.;
+/// The content's padding at the top, under the traffic lights' band.
+const PAD_TOP: f32 = 14.;
+/// The space between two sections.
+const SECTION_GAP: f32 = 16.;
+/// A section header's padding: on its sides, and under its label.
+const HEADER_PAD_X: f32 = 8.;
+/// A header's padding above and below its words: equal, so a hovered header's highlight holds
+/// them in its middle.
+const HEADER_PAD_Y: f32 = 3.;
+/// The bottom dock: room above its content, under its hairline, and between its parts.
+const DOCK_PAD_TOP: f32 = 8.;
+const DOCK_GAP: f32 = 4.;
 
 /// Order of urgency, most first.
 pub(crate) const URGENCY: [&str; 5] = ["blocked", "error", "working", "done", "idle"];
@@ -32,8 +50,10 @@ pub(crate) struct SidebarInput<'a> {
     pub workspace: &'a Workspace,
     pub open: &'a SidebarPrefs,
     pub notice: Option<(SharedString, bool)>,
-    /// Keep Awake's mode, and whether it holds sleep off now.
-    pub awake: (Mode, bool),
+    /// The keys the rows and "New task" show.
+    pub keymap: &'a KeymapView,
+    /// The width it draws at.
+    pub width: f32,
 }
 
 /// Whether a section or folder is open: as last toggled, else `default`.
@@ -53,8 +73,6 @@ const SETTLED: &str = "section:settled";
 
 /// Every row's height.
 const ROW: f32 = 32.;
-/// An icon's size in the footer.
-const ICON: f32 = 14.;
 
 pub(crate) fn sidebar(input: SidebarInput, cx: &mut Context<WorkspaceWindow>) -> impl IntoElement {
     let c = theme::current(cx);
@@ -62,18 +80,19 @@ pub(crate) fn sidebar(input: SidebarInput, cx: &mut Context<WorkspaceWindow>) ->
         workspace,
         open,
         notice,
-        awake,
+        keymap,
+        width,
     } = input;
-    let (top, bottom) = tasks::tasks(workspace, open, &c, cx);
+    let (top, bottom) = tasks::tasks(workspace, open, keymap, &c, cx);
     let docked = !bottom.is_empty();
     // What needs you and the shells scroll at the top; what works and has settled is docked at
-    // the bottom, above a hairline, and scrolls on its own when it grows.
+    // the bottom, under a hairline above "New task", and scrolls on its own when it grows.
     let top = list("list", top).flex_shrink();
     let bottom = list("docked", bottom).flex_shrink();
     let notice = notice.map(|(text, problems)| {
         div()
             .id("notice")
-            .mx(px(theme::SIDEBAR_INSET))
+            .flex_none()
             .px(px(theme::ROW_INSET))
             .py(px(6.))
             .rounded(px(theme::RADIUS))
@@ -89,42 +108,213 @@ pub(crate) fn sidebar(input: SidebarInput, cx: &mut Context<WorkspaceWindow>) ->
     // Flush on the window's fill, as shadcn's inset variant: no panel of its own.
     div()
         .id("sidebar")
+        .debug_selector(|| "sidebar".into())
         .flex_none()
-        .w(px(WIDTH))
+        .w(px(width))
         .h_full()
         .flex()
         .flex_col()
         .text_size(px(theme::TEXT_BODY))
-        // The traffic lights sit in this band; the window drags from it.
-        .child(div().flex_none().h(px(theme::TRAFFIC_BAND)))
-        .child(top)
-        .child(div().flex_1())
-        .when(docked, |s| {
-            s.child(
-                div()
-                    .flex_none()
-                    .h(px(1.))
-                    .mx(px(theme::SIDEBAR_INSET))
-                    .bg(c.hairline),
-            )
-            .child(bottom)
-        })
-        .children(notice)
-        .child(footer(awake, &c, cx))
+        // The traffic lights sit in this band, the app's name right of them and the collapse
+        // button at its end; the window drags from it.
+        .child(
+            div()
+                .relative()
+                .flex_none()
+                .h(px(theme::TRAFFIC_BAND))
+                .child(brand(&c))
+                .child(collapse_button(
+                    keymap.action_caps("toggle_sidebar"),
+                    &c,
+                    cx,
+                )),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .pt(px(PAD_TOP))
+                .px(px(theme::SIDEBAR_INSET))
+                .pb(px(theme::SIDEBAR_INSET))
+                .child(top)
+                .child(div().flex_1())
+                .child(
+                    div()
+                        .flex_shrink()
+                        .min_h_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(DOCK_GAP))
+                        .pt(px(DOCK_PAD_TOP))
+                        .border_t_1()
+                        .border_color(c.hairline)
+                        .when(docked, |dock| dock.child(bottom))
+                        .children(notice)
+                        .child(new_tab(keymap.action_caps("new_tab"), &c, cx)),
+                ),
+        )
 }
 
-/// A column of headers and rows that scrolls when it runs out of room.
+/// The drag handle's width: it sits inside the sidebar's right inset, clear of the focus ring a
+/// left pane draws over the sidebar's edge, never over the main area.
+const HANDLE: f32 = 6.;
+/// The accent line the handle shows, hovered or held: centered in it, so a gap keeps it apart
+/// from the focus ring.
+const HANDLE_LINE: f32 = 2.;
+/// Where the width chip sits from the pointer: right of it and below.
+const CHIP_OFFSET: f32 = 12.;
+
+/// The handle along the sidebar's right edge, under the band: drag to resize, double-click for the
+/// default width. `held` keeps its line shown while dragging.
+pub(crate) fn handle(
+    width: f32,
+    held: bool,
+    c: &Chrome,
+    cx: &mut Context<WorkspaceWindow>,
+) -> impl IntoElement {
+    let accent = c.accent;
+    div()
+        .id("sidebar-handle")
+        .debug_selector(|| "sidebar-handle".into())
+        .group("sidebar-handle")
+        .absolute()
+        .left(px(width - theme::FOCUS_RING - HANDLE))
+        .top(px(theme::TRAFFIC_BAND))
+        .bottom_0()
+        .w(px(HANDLE))
+        .cursor(CursorStyle::ResizeLeftRight)
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|w, e: &MouseDownEvent, _, cx| {
+                w.start_sidebar_drag(e.position, e.click_count, cx);
+                cx.stop_propagation();
+            }),
+        )
+        .child(
+            div()
+                .absolute()
+                .left(px((HANDLE - HANDLE_LINE) / 2.))
+                .top_0()
+                .bottom_0()
+                .w(px(HANDLE_LINE))
+                .when(held, |line| line.bg(accent))
+                .group_hover("sidebar-handle", |s| s.bg(accent)),
+        )
+}
+
+/// The width a drag would leave, next to the pointer: "<n> px", or "Hide" past the threshold.
+pub(crate) fn width_chip(drag: Drag, at: Point<Pixels>, c: &Chrome) -> impl IntoElement {
+    let text = match drag {
+        Drag::Width(width) => format!("{} px", width.round()),
+        Drag::Hide => "Hide".to_owned(),
+    };
+    div()
+        .debug_selector(|| "sidebar-width-chip".into())
+        .absolute()
+        .left(at.x + px(CHIP_OFFSET))
+        .top(at.y + px(CHIP_OFFSET))
+        .rounded(px(theme::CHIP_RADIUS))
+        .bg(c.raised)
+        .border_1()
+        .border_color(c.hairline)
+        .child(theme::chip(text, c.accent))
+}
+
+/// The room the collapse button leaves at the band's right end, with a gap before it.
+const COLLAPSE_ROOM: f32 = theme::SIDEBAR_INSET + SIDEBAR_BUTTON + theme::BRAND_NAME_GAP;
+
+/// The app's tile, in its own colors, then "sh1ft", right of the traffic lights and centered
+/// on them. The tile is an image, not an `svg()`: `svg()` would tint it with one color. The
+/// name truncates before the collapse button; the tile never shrinks.
+fn brand(c: &Chrome) -> impl IntoElement {
+    div()
+        .absolute()
+        .left(px(theme::TRAFFIC_LIGHTS_RIGHT + theme::BRAND_GAP))
+        .right(px(COLLAPSE_ROOM))
+        .top(px(theme::TRAFFIC_LIGHTS_MIDDLE - theme::BRAND_TILE / 2.))
+        .h(px(theme::BRAND_TILE))
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(theme::BRAND_NAME_GAP))
+        .child(
+            gpui::img(crate::assets::MARK)
+                .debug_selector(|| "brand-mark".into())
+                .flex_none()
+                .size(px(theme::BRAND_TILE)),
+        )
+        .child(
+            div()
+                .debug_selector(|| "brand-name".into())
+                .min_w_0()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis()
+                .text_size(px(theme::BRAND_NAME))
+                .line_height(px(theme::BRAND_TILE))
+                .font_weight(FontWeight::BOLD)
+                .text_color(c.text)
+                .child("sh1ft"),
+        )
+}
+
+/// "Hide sidebar", at the band's right end, centered on the traffic lights.
+fn collapse_button(
+    caps: Option<Vec<String>>,
+    c: &Chrome,
+    cx: &mut Context<WorkspaceWindow>,
+) -> impl IntoElement {
+    sidebar_button("sidebar-collapse", "Hide sidebar", caps, c)
+        .debug_selector(|| "sidebar-collapse".into())
+        .absolute()
+        .right(px(theme::SIDEBAR_INSET))
+        .top(px(theme::TRAFFIC_LIGHTS_MIDDLE - SIDEBAR_BUTTON / 2.))
+        .on_click(cx.listener(|w, _, _, cx| w.toggle_sidebar(cx)))
+}
+
+/// A column of sections that scrolls when it runs out of room.
 fn list(id: &'static str, items: Vec<gpui::AnyElement>) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
         .min_h_0()
         .flex()
         .flex_col()
-        .gap(px(2.))
-        .px(px(theme::SIDEBAR_INSET))
-        .pb(px(theme::SIDEBAR_INSET))
+        .gap(px(SECTION_GAP))
         .overflow_y_scroll()
         .children(items)
+}
+
+/// A section header's frame: padding 0 8 6, 12 px semibold label, the count right-aligned in
+/// `muted` after it.
+pub(super) fn header_row(label: impl Into<SharedString>, count: usize, c: &Chrome) -> gpui::Div {
+    div()
+        .flex_none()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(6.))
+        .px(px(HEADER_PAD_X))
+        .py(px(HEADER_PAD_Y))
+        .text_size(px(theme::TEXT_SM))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(c.text)
+                .child(label.into()),
+        )
+        .child(
+            div()
+                .flex_none()
+                .text_color(c.muted)
+                .child(count.to_string()),
+        )
 }
 
 /// A foldable header: label, count, chevron.
@@ -137,35 +327,17 @@ pub(super) fn header(
     cx: &mut Context<WorkspaceWindow>,
 ) -> impl IntoElement {
     let toggle = key.clone();
-    div()
+    let hover = c.hover;
+    header_row(label, count, c)
         .id(SharedString::from(key))
-        .flex_none()
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(6.))
-        .h(px(26.))
-        .mt(px(4.))
-        .px(px(theme::ROW_INSET))
         .rounded(px(theme::RADIUS))
-        .text_size(px(theme::TEXT_XS))
-        .text_color(c.muted)
         .cursor_pointer()
-        .hover(|s| s.text_color(c.text))
+        .hover(move |s| s.bg(hover))
         .on_click(cx.listener(move |w, _, _, cx| w.toggle_section(&toggle, cx)))
-        .child(
-            div()
-                .flex_1()
-                .overflow_hidden()
-                .whitespace_nowrap()
-                .text_ellipsis()
-                .child(label),
-        )
-        .child(count.to_string())
         .child(chevron(open, c.muted))
 }
 
-/// A Lucide icon from the app's assets, in `color`.
+/// A Phosphor icon from the app's assets, in `color`.
 pub(super) fn icon(name: &'static str, size: f32, color: Hsla) -> impl IntoElement {
     gpui::svg()
         .path(name)
@@ -177,102 +349,37 @@ pub(super) fn icon(name: &'static str, size: f32, color: Hsla) -> impl IntoEleme
 pub(super) fn chevron(open: bool, color: Hsla) -> impl IntoElement {
     icon(
         if open {
-            "icons/chevron-down.svg"
+            "icons/caret-down.svg"
         } else {
-            "icons/chevron-right.svg"
+            "icons/caret-right.svg"
         },
         12.,
         color,
     )
 }
 
-/// The new task button, as Dia's: an icon and a label, flush left.
-fn footer(awake: (Mode, bool), c: &Chrome, cx: &mut Context<WorkspaceWindow>) -> impl IntoElement {
-    div()
-        .flex_none()
-        .p(px(theme::SIDEBAR_INSET))
-        .flex()
-        .flex_row()
-        .gap(px(2.))
-        .child(new_tab(c, cx))
-        .child(keep_awake(awake, c, cx))
-}
-
-/// A cup: muted when Off, plain in Auto with a dot while it holds, accent when On.
-fn keep_awake(
-    (mode, holding): (Mode, bool),
+/// "New task", as Dia's: a label flush left, with the caps of the key that runs it.
+fn new_tab(
+    caps: Option<Vec<String>>,
     c: &Chrome,
     cx: &mut Context<WorkspaceWindow>,
 ) -> impl IntoElement {
-    let color = match mode {
-        Mode::Off => c.muted,
-        Mode::Auto => c.text,
-        Mode::On => c.accent,
-    };
-    let label = mode.label();
     div()
-        .id("keep-awake")
-        .relative()
+        .id("new-tab")
         .flex_none()
-        .size(px(ROW))
+        .h(px(ROW))
         .flex()
+        .flex_row()
         .items_center()
-        .justify_center()
+        .gap(px(8.))
+        .px(px(theme::ROW_INSET))
         .rounded(px(theme::RADIUS))
-        .hover(|s| s.bg(c.hover))
+        .text_color(c.muted)
+        .hover(|s| s.bg(c.hover).text_color(c.text))
         .cursor_pointer()
-        .tooltip(move |_, cx| cx.new(|_| Tooltip(label)).into())
-        .on_click(cx.listener(|w, _, window, cx| w.cycle_awake(window, cx)))
-        .child(icon("icons/coffee.svg", ICON, color))
-        .when(mode == Mode::Auto && holding, |b| {
-            b.child(
-                div()
-                    .absolute()
-                    .top(px(6.))
-                    .right(px(6.))
-                    .size(px(5.))
-                    .rounded_full()
-                    .bg(c.accent),
-            )
-        })
-}
-
-/// The text a hovered control shows.
-struct Tooltip(&'static str);
-
-impl gpui::Render for Tooltip {
-    fn render(&mut self, _: &mut gpui::Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let c = theme::current(cx);
-        div()
-            .px(px(8.))
-            .py(px(4.))
-            .rounded(px(theme::RADIUS))
-            .bg(c.surface)
-            .border_1()
-            .border_color(c.hairline)
-            .text_size(px(theme::TEXT_XS))
-            .text_color(c.text)
-            .child(self.0)
-    }
-}
-
-fn new_tab(c: &Chrome, cx: &mut Context<WorkspaceWindow>) -> impl IntoElement {
-    div().flex_1().child(
-        div()
-            .id("new-tab")
-            .h(px(ROW))
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(8.))
-            .px(px(theme::ROW_INSET))
-            .rounded(px(theme::RADIUS))
-            .text_color(c.muted)
-            .hover(|s| s.bg(c.hover).text_color(c.text))
-            .cursor_pointer()
-            .on_click(cx.listener(|w, _, window, cx| w.run_shell(None, window, cx)))
-            .child("+ New task"),
-    )
+        .on_click(cx.listener(|w, _, window, cx| w.run_shell(None, window, cx)))
+        .child(div().flex_1().child("+ New task"))
+        .children(caps.map(|caps| theme::kbd(&caps, KbdSize::Small, c)))
 }
 
 #[cfg(test)]

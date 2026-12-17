@@ -1,6 +1,9 @@
 //! A tab's body: each pane's view at its place in the layout, and the dividers between them.
 
-use gpui::{Context, Div, ElementId, MouseButton, Stateful, div, prelude::*, px};
+use gpui::{
+    BoxShadow, Context, Div, ElementId, FontWeight, MouseButton, Stateful, div, point, prelude::*,
+    px,
+};
 
 use crate::diff::diff_target;
 use crate::layout::{Dir, Rect};
@@ -29,23 +32,25 @@ impl DividerDrag {
     }
 }
 
-/// Width of the focused card's ring.
-const FOCUS_RING: f32 = 1.5;
-/// A bar icon's size, and its button's.
-const BAR_ICON: f32 = 14.;
-const BAR_BUTTON: f32 = 24.;
+/// A bar icon's size, and its button's: the bar's 27 px under its divider leave 3 px above and
+/// below a button, and a button leaves 4 px around its icon, whole pixels at 1x.
+const BAR_ICON: f32 = 13.;
+const BAR_BUTTON: f32 = 21.;
+/// The card's corner radius less the button's inset, so close sits concentric in the corner.
+const BAR_BUTTON_RADIUS: f32 = theme::PANE_RADIUS - BAR_PAD_RIGHT;
 
 /// The bar's spacing: between its parts, and inside its ends.
-const BAR_GAP: f32 = 6.;
+const BAR_GAP: f32 = 8.;
 const BAR_PAD_LEFT: f32 = 8.;
-const BAR_PAD_RIGHT: f32 = 4.;
-/// The room a title cut short keeps.
+/// The same as the room above and below a button.
+const BAR_PAD_RIGHT: f32 = 3.;
+/// The room the title and its muted line keep together when cut short.
 const TITLE_MIN: f32 = 40.;
 /// A glyph of the diff's counts, at the bar's small size, rounded up.
 const COUNT_GLYPH: f32 = 7.;
-/// What every bar holds: its ends, a short title, the muted line (empty at worst), fill,
-/// minimize and close, and the gaps between them.
-const BAR_BASE: f32 = BAR_PAD_LEFT + BAR_PAD_RIGHT + TITLE_MIN + 3. * BAR_BUTTON + 4. * BAR_GAP;
+/// What every bar holds: its ends, the title and muted line cut short, minimize, fill and close,
+/// and the gaps between them.
+const BAR_BASE: f32 = BAR_PAD_LEFT + BAR_PAD_RIGHT + TITLE_MIN + 3. * BAR_BUTTON + 3. * BAR_GAP;
 /// The grip and its gap.
 const GRIP_ROOM: f32 = BAR_ICON + BAR_GAP;
 /// The diff's two file arrows and their gaps.
@@ -150,15 +155,18 @@ pub(crate) fn body(
     } else {
         tab.layout.rects(area)
     };
-    // With more than one card on screen, the focused one wears the accent ring.
+    // With more than one card on screen, the focused one wears the accent ring; the others, and
+    // a card alone, a shadow.
     let split = rects.len() > 1;
     let last = tab.visible().len() <= 1;
     let now = crate::workspace::now_ms();
-    let mut edge = c.text;
-    edge.a = 0.07;
+    let mut ring = None;
     let panes = rects.into_iter().map(|(address, r)| {
         let r = card(r);
         let focused = split && address == tab.focused;
+        if focused {
+            ring = Some(focus_ring(r, c));
+        }
         let bar = bar(
             w,
             &address,
@@ -171,28 +179,15 @@ pub(crate) fn body(
             c,
             cx,
         );
-        let content = div().flex_1().min_h_0().children(w.leaf_view(&address));
-        let ring = div()
-            .absolute()
-            .inset_0()
-            .rounded(px(theme::PANE_RADIUS))
-            .map(|mut ring| {
-                let width = if focused { FOCUS_RING } else { 1. };
-                let edges = &mut ring.style().border_widths;
-                for side in [
-                    &mut edges.top,
-                    &mut edges.right,
-                    &mut edges.bottom,
-                    &mut edges.left,
-                ] {
-                    *side = Some(px(width).into());
-                }
-                ring
-            })
-            .border_color(if focused { c.accent } else { edge });
+        let content = div()
+            .debug_selector(|| format!("pane-body:{address}"))
+            .flex_1()
+            .min_h_0()
+            .children(w.leaf_view(&address));
         div()
             // Named by its pane: its buttons' ids stay its own when the layout changes.
             .id(ElementId::Name(address.clone().into()))
+            .debug_selector(|| "pane-card".into())
             .absolute()
             .left(px(r.x))
             .top(px(r.y))
@@ -201,6 +196,14 @@ pub(crate) fn body(
             .flex()
             .flex_col()
             .rounded(px(theme::PANE_RADIUS))
+            .when(!focused, |card| {
+                card.shadow(vec![BoxShadow {
+                    color: c.shadow,
+                    offset: point(px(0.), px(1.)),
+                    blur_radius: px(1.),
+                    spread_radius: px(0.),
+                }])
+            })
             .overflow_hidden()
             // A click in a pane gives it the focus.
             .on_any_mouse_down(cx.listener(move |w, _, window, cx| {
@@ -210,9 +213,6 @@ pub(crate) fn body(
             }))
             .child(bar)
             .child(content)
-            // The ring sits over the terminal: under a border of its own, the desktop would show
-            // through the border's ring.
-            .child(ring)
     });
     let panes: Vec<_> = panes.collect();
     let dividers = if tab.zoomed {
@@ -258,10 +258,13 @@ pub(crate) fn body(
         .flex_1()
         .min_h_0()
         .children(panes)
+        // Over the cards, so a neighbor's shadow stays under it; under the dividers, which keep
+        // their grip on the gap.
+        .children(ring)
         .children(dividers)
 }
 
-/// A pane's bar: grip, title, muted line, then the diff's file arrows, fill, minimize, close.
+/// A pane's bar: grip, title, muted line, then the diff's file arrows, minimize, fill, close.
 /// A card too narrow for all of it drops the grip, then the counts, then the arrows
 /// ([`bar_fit`]).
 fn bar(
@@ -308,29 +311,42 @@ fn bar(
         })
     });
     let fill_icon = if buttons.filled {
-        "icons/copy.svg"
+        "icons/corners-in.svg"
     } else {
-        "icons/square.svg"
+        "icons/corners-out.svg"
     };
-    let fill = if buttons.fill_acts() {
+    let controls = bar_button_ids().map(|id| {
         let leaf = leaf.to_owned();
-        bar_button("fill", icon(fill_icon, BAR_ICON, c.muted), c)
-            .on_click(cx.listener(move |w, _, window, cx| w.fill_leaf(&leaf, window, cx)))
-    } else {
-        inert_button("fill", fill_icon, c)
-    };
-    let minimize = if buttons.minimize_acts() {
-        let leaf = leaf.to_owned();
-        bar_button("minimize", icon("icons/minus.svg", BAR_ICON, c.muted), c)
-            .on_click(cx.listener(move |w, _, window, cx| w.minimize_leaf(&leaf, window, cx)))
-    } else {
-        inert_button("minimize", "icons/minus.svg", c)
-    };
-    let close = {
-        let leaf = leaf.to_owned();
-        bar_button("close", icon("icons/x.svg", BAR_ICON, c.muted), c)
-            .on_click(cx.listener(move |w, _, window, cx| w.close_from_bar(&leaf, window, cx)))
-    };
+        match id {
+            // Filled, the button stays lit: it gives the room back.
+            "fill" if buttons.fill_acts() => bar_button(id, icon(fill_icon, BAR_ICON, c.muted), c)
+                .when(buttons.filled, |b| b.bg(c.raised))
+                .on_click(cx.listener(move |w, _, window, cx| w.fill_leaf(&leaf, window, cx))),
+            "fill" => inert_button(id, fill_icon, c),
+            "minimize" if buttons.minimize_acts() => {
+                bar_button(id, icon("icons/minus.svg", BAR_ICON, c.muted), c).on_click(
+                    cx.listener(move |w, _, window, cx| w.minimize_leaf(&leaf, window, cx)),
+                )
+            }
+            "minimize" => inert_button(id, "icons/minus.svg", c),
+            _ => bar_button(id, icon("icons/x.svg", BAR_ICON, c.muted), c)
+                .on_click(cx.listener(move |w, _, window, cx| w.close_from_bar(&leaf, window, cx))),
+        }
+    });
+    bar_frame(c)
+        .when(fit.grip, |bar| {
+            bar.child(icon("icons/dots-six-vertical.svg", BAR_ICON, c.muted))
+        })
+        .child(title_block(text.title, text.sub, c))
+        .children(counts)
+        .children(arrows.into_iter().flatten())
+        .children(controls)
+}
+
+/// The bar's own box: 28 px high, the card's color, its top corners rounded as the card's. GPUI
+/// clips a card's children to its rectangle, not to its rounded corners: a square bar would
+/// paint past the card's arc.
+fn bar_frame(c: &Chrome) -> Div {
     div()
         .flex_none()
         .flex()
@@ -342,41 +358,81 @@ fn bar(
         .gap(px(BAR_GAP))
         .pl(px(BAR_PAD_LEFT))
         .pr(px(BAR_PAD_RIGHT))
-        .bg(c.glass)
+        .rounded_t(px(theme::PANE_RADIUS))
+        .bg(c.card)
         .border_b_1()
-        .border_color(c.hairline)
-        .text_size(px(theme::TEXT_BODY))
-        .when(fit.grip, |bar| {
-            bar.child(icon("icons/grip-vertical.svg", BAR_ICON, c.muted))
+        .border_color(c.divider)
+        .text_size(px(theme::TEXT_SM))
+}
+
+/// The focused card's accent ring: outside the card, a sibling of it in the panes' layer, so the
+/// card's bar and body keep their place and padding with or without the focus. Its box is the
+/// card grown by the ring on every side and its radius the card's plus the ring, so its inner
+/// edge follows the card's arcs. It takes no mouse events: a click goes to the card or the
+/// divider under it.
+fn focus_ring(card: Rect, c: &Chrome) -> Div {
+    div()
+        .debug_selector(|| "focus-ring".into())
+        .absolute()
+        .left(px(card.x - theme::FOCUS_RING))
+        .top(px(card.y - theme::FOCUS_RING))
+        .w(px(card.w + 2. * theme::FOCUS_RING))
+        .h(px(card.h + 2. * theme::FOCUS_RING))
+        .rounded(px(theme::PANE_RADIUS + theme::FOCUS_RING))
+        .map(|mut ring| {
+            let edges = &mut ring.style().border_widths;
+            for side in [
+                &mut edges.top,
+                &mut edges.right,
+                &mut edges.bottom,
+                &mut edges.left,
+            ] {
+                *side = Some(px(theme::FOCUS_RING).into());
+            }
+            ring
         })
-        // The title gives way last, never under `TITLE_MIN`: the muted line, flex from nothing,
-        // empties first.
+        .border_color(c.accent)
+}
+
+/// The bar's buttons, in drawn order.
+fn bar_button_ids() -> [&'static str; 3] {
+    ["minimize", "fill", "close"]
+}
+
+/// The title, then the muted line right after it. Together they never go under `TITLE_MIN`; inside,
+/// the muted line, flex from nothing, empties first and the title gives way last.
+fn title_block(title: String, sub: String, c: &Chrome) -> Div {
+    div()
+        .flex_1()
+        .min_w(px(TITLE_MIN))
+        .overflow_hidden()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(BAR_GAP))
         .child(
             div()
+                .debug_selector(|| "pane-title".into())
                 .flex_shrink()
-                .min_w(px(TITLE_MIN))
+                .min_w_0()
                 .overflow_hidden()
                 .whitespace_nowrap()
                 .text_ellipsis()
+                .font_weight(FontWeight::SEMIBOLD)
                 .text_color(c.text)
-                .child(text.title),
+                .child(title),
         )
         .child(
             div()
+                .debug_selector(|| "pane-sub".into())
                 .flex_1()
                 .min_w_0()
                 .overflow_hidden()
                 .whitespace_nowrap()
                 .text_ellipsis()
-                .text_size(px(theme::TEXT_XS))
                 .text_color(c.muted)
-                .child(text.sub),
+                .child(sub),
         )
-        .children(counts)
-        .children(arrows.into_iter().flatten())
-        .child(fill)
-        .child(minimize)
-        .child(close)
 }
 
 /// A bar button that cannot act here: its icon dimmed, no pointer, no handler.
@@ -402,7 +458,7 @@ fn bar_button(id: impl Into<ElementId>, content: impl IntoElement, c: &Chrome) -
         .items_center()
         .justify_center()
         .size(px(BAR_BUTTON))
-        .rounded(px(theme::CHIP_RADIUS))
+        .rounded(px(BAR_BUTTON_RADIUS))
         .text_color(c.muted)
         .hover(|b| b.bg(c.hover))
         .cursor_pointer()
@@ -413,7 +469,90 @@ fn bar_button(id: impl Into<ElementId>, content: impl IntoElement, c: &Chrome) -
 
 #[cfg(test)]
 mod tests {
+    use gpui::{Bounds, Pixels, Render, TestAppContext, Window};
+
     use super::*;
+
+    #[test]
+    fn bar_buttons_read_minimize_fill_close() {
+        assert_eq!(bar_button_ids(), ["minimize", "fill", "close"]);
+    }
+
+    /// A card 400 px wide: the title block between the grip and the three buttons.
+    struct TitleProbe(&'static str);
+
+    impl Render for TitleProbe {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let c = theme::current(cx);
+            div()
+                .w(px(400.))
+                .h(px(theme::PANE_BAR))
+                .text_size(px(theme::TEXT_SM))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(BAR_GAP))
+                .child(title_block(self.0.into(), "marnegrise-site".into(), &c))
+                .child(div().flex_none().w(px(3. * BAR_BUTTON + 2. * BAR_GAP)))
+        }
+    }
+
+    /// The title's box, its text's width as drawn, and the subtitle's box.
+    fn title_and_sub(
+        title: &'static str,
+        cx: &mut TestAppContext,
+    ) -> (Bounds<Pixels>, Pixels, Bounds<Pixels>) {
+        let (_, cx) = cx.add_window_view(|_, _| TitleProbe(title));
+        cx.run_until_parked();
+        let title_box = cx.debug_bounds("pane-title").expect("a title");
+        let sub = cx.debug_bounds("pane-sub").expect("a subtitle");
+        let text = cx.update(|window, _| {
+            // Shaped as `title_block` draws it: semibold.
+            let mut run = window.text_style().to_run(title.len());
+            run.font.weight = FontWeight::SEMIBOLD;
+            window
+                .text_system()
+                .shape_line(title.into(), px(theme::TEXT_SM), &[run], None)
+                .width
+        });
+        (title_box, text, sub)
+    }
+
+    #[gpui::test]
+    fn a_short_title_keeps_its_subtitle_beside_it(cx: &mut TestAppContext) {
+        let (title, text, sub) = title_and_sub("zsh", cx);
+        // The title's box hugs its text (layout rounds to the pixel)...
+        assert!(
+            title.size.width >= text && title.size.width - text < px(1.),
+            "title box {title:?}, text {text:?}"
+        );
+        // ...and the subtitle starts one gap after it.
+        assert_eq!(sub.left() - title.right(), px(BAR_GAP), "{title:?} {sub:?}");
+        assert!(sub.size.width > px(0.), "the subtitle shows");
+    }
+
+    /// The corners a box asks for: top left, top right, bottom right, bottom left.
+    fn corners(mut d: Div) -> [Option<gpui::AbsoluteLength>; 4] {
+        let r = &d.style().corner_radii;
+        [r.top_left, r.top_right, r.bottom_right, r.bottom_left]
+    }
+
+    #[test]
+    fn the_bar_rounds_its_top_as_the_card_and_the_ring_around_it() {
+        let c = theme::chrome(&sh1ft_term::Appearance::default(), &Default::default());
+        let radius = Some(gpui::AbsoluteLength::Pixels(px(theme::PANE_RADIUS)));
+        assert_eq!(corners(bar_frame(&c)), [radius, radius, None, None]);
+        let card = Rect {
+            x: 4.,
+            y: 4.,
+            w: 200.,
+            h: 100.,
+        };
+        let outer = Some(gpui::AbsoluteLength::Pixels(px(
+            theme::PANE_RADIUS + theme::FOCUS_RING
+        )));
+        assert_eq!(corners(focus_ring(card, &c)), [outer; 4]);
+    }
 
     #[test]
     fn a_lone_pane_can_neither_fill_nor_minimize() {
@@ -427,6 +566,16 @@ mod tests {
             last: false,
         };
         assert!(split.fill_acts() && split.minimize_acts());
+    }
+
+    /// 8 + 3 padding, the 40 px title floor, three 21 px buttons and three 8 px gaps; the grip is
+    /// a 13 px icon and a gap; the arrows, two buttons and their gaps.
+    #[test]
+    fn the_bar_widths_follow_its_measurements() {
+        assert_eq!(BAR_BASE, 138.);
+        assert_eq!(GRIP_ROOM, 21.);
+        assert_eq!(ARROWS_ROOM, 58.);
+        assert_eq!(BAR_BUTTON_RADIUS, 7.);
     }
 
     #[test]

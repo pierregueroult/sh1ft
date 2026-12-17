@@ -4,10 +4,9 @@ use std::collections::BTreeMap;
 
 use schemars::JsonSchema;
 use serde::Deserialize;
+use serde_json_lenient::Value;
 
-use crate::{
-    CellAdjust, Config, CopyOnSelect, CursorStyle, Glass, KeymapMode, ThemeChoice, Trigger,
-};
+use crate::{CellAdjust, Config, CopyOnSelect, CursorStyle, KeymapMode, ThemeChoice, Trigger};
 
 /// sh1ft's settings. Every key is optional: a missing one keeps its default.
 #[derive(Debug, Default, Deserialize, JsonSchema)]
@@ -107,25 +106,8 @@ pub struct ColorOverrides {
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct Window {
-    /// The terminals' background opacity, 0 to 1. Default 1.
-    pub opacity: Option<f32>,
-    /// What shows through a translucent background (opacity below 1). Default "opaque".
-    pub background: Option<Background>,
     /// Points around the grid, [horizontal, vertical], 0 to 200. Default [8, 6].
     pub padding: Option<[f32; 2]>,
-}
-
-#[derive(Debug, Clone, Copy, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum Background {
-    /// The desktop, sharp.
-    Opaque,
-    /// The desktop, blurred.
-    Blur,
-    /// Liquid Glass under each terminal (macOS 26).
-    Glass,
-    /// The more transparent Liquid Glass (macOS 26).
-    GlassClear,
 }
 
 #[derive(Debug, Default, Deserialize, JsonSchema)]
@@ -176,6 +158,26 @@ pub enum KeymapModeSetting {
     Prefix,
 }
 
+/// Keys sh1ft once read and no longer does, with why: each is dropped with its own message
+/// instead of the generic unknown-field one.
+const RETIRED: [(&str, &str, &str); 2] = [
+    ("window", "opacity", "terminals are always opaque"),
+    ("window", "background", "terminals are always opaque"),
+];
+
+/// Takes the retired keys out of the raw settings, one message each.
+pub(crate) fn drop_retired(value: &mut Value, problems: &mut Vec<String>) {
+    for (group, key, reason) in RETIRED {
+        let removed = value
+            .get_mut(group)
+            .and_then(Value::as_object_mut)
+            .and_then(|map| map.remove(key));
+        if removed.is_some() {
+            problems.push(format!("{group}.{key} is no longer supported: {reason}"));
+        }
+    }
+}
+
 /// Puts the settings in `config`; a value out of its range is a message and keeps the default.
 pub(crate) fn apply(settings: Settings, config: &mut Config, problems: &mut Vec<String>) {
     let font = settings.font;
@@ -189,12 +191,6 @@ pub(crate) fn apply(settings: Settings, config: &mut Config, problems: &mut Vec<
         config.font_size = size;
     }
     let window = settings.window;
-    if let Some(opacity) = window
-        .opacity
-        .and_then(|o| in_range(problems, "window.opacity", o, 0., 1.))
-    {
-        config.background_opacity = opacity;
-    }
     if let Some([x, y]) = window.padding
         && let (Some(x), Some(y)) = (
             in_range(problems, "window.padding", x, 0., 200.),
@@ -234,14 +230,6 @@ pub(crate) fn apply(settings: Settings, config: &mut Config, problems: &mut Vec<
         config.theme = theme_choice(theme);
     }
     crate::theme::apply_overrides(&settings.colors, &mut config.overrides, problems);
-    if let Some(background) = window.background {
-        (config.blur, config.glass) = match background {
-            Background::Opaque => (false, None),
-            Background::Blur => (true, None),
-            Background::Glass => (true, Some(Glass::Regular)),
-            Background::GlassClear => (true, Some(Glass::Clear)),
-        };
-    }
     if let Some(style) = cursor.style {
         config.cursor.style = match style {
             CursorShape::Block => CursorStyle::Block,

@@ -3,30 +3,45 @@
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
+use gpui::Hsla;
 use sh1ft_hc::Status;
 
+use crate::keymap::KeymapView;
 use crate::sidebar::URGENCY;
 use crate::tab::Tab;
+use crate::theme::Chrome;
 use crate::workspace::{Pane, Workspace, display_title};
 
 /// Where an agent goes in the agents view.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum Section {
-    /// Blocked on you, or done or failed since you last looked.
+    /// Blocked on you, done or failed since you last looked, or idle before its first turn.
     Attention,
     Working,
-    /// Done and seen, or idle.
+    /// Done and seen, or idle once it has worked.
     Settled,
 }
 
-/// None: no status, not an agent; the agents view hides it.
-pub(crate) fn section(status: Option<&Status>, unseen: bool) -> Option<Section> {
+/// None: no status, not an agent; the agents view hides it. `worked`: the agent has run a turn
+/// since its pane appeared ([`Pane::worked`]); idle before that, it waits for its first prompt.
+pub(crate) fn section(status: Option<&Status>, unseen: bool, worked: bool) -> Option<Section> {
     Some(match status?.state.as_str() {
         "blocked" => Section::Attention,
         "done" | "error" if unseen => Section::Attention,
         "working" => Section::Working,
+        "idle" if !worked => Section::Attention,
         _ => Section::Settled,
     })
+}
+
+/// Where a pane's agent goes, from its status and what the pane remembers.
+pub(crate) fn pane_section(pane: &Pane) -> Option<Section> {
+    section(pane.status.as_ref(), pane.unseen, pane.worked)
+}
+
+/// An agent idle since its pane appeared: started, never given anything to do.
+pub(crate) fn awaits_first_prompt(pane: &Pane) -> bool {
+    !pane.worked && pane.status.as_ref().is_some_and(|s| s.state == "idle")
 }
 
 /// The next pane that waits for the user after the focused one, in tab order, round again
@@ -39,7 +54,7 @@ pub(crate) fn next_waiting(ws: &Workspace) -> Option<String> {
         .map_or(0, |at| at + 1);
     let waits = |address: &&&str| {
         ws.pane(address)
-            .is_some_and(|p| section(p.status.as_ref(), p.unseen) == Some(Section::Attention))
+            .is_some_and(|p| pane_section(p) == Some(Section::Attention))
     };
     order[start..]
         .iter()
@@ -53,7 +68,7 @@ pub(crate) fn next_waiting(ws: &Workspace) -> Option<String> {
 pub(crate) fn waiting_in(ws: &Workspace, id: u64) -> Option<String> {
     let tab = ws.tabs.iter().find(|t| t.id == id)?;
     agent_pane(ws, tab)
-        .filter(|p| section(p.status.as_ref(), p.unseen) == Some(Section::Attention))
+        .filter(|p| pane_section(p) == Some(Section::Attention))
         .map(|p| p.address.clone())
 }
 
@@ -67,7 +82,7 @@ pub(crate) fn agent_sections(ws: &Workspace) -> Vec<(Section, Vec<&Pane>)> {
         .flat_map(|t| t.leaves())
         .filter_map(|a| ws.pane(a));
     for pane in panes {
-        if let Some(found) = section(pane.status.as_ref(), pane.unseen) {
+        if let Some(found) = pane_section(pane) {
             sections
                 .iter_mut()
                 .find(|(s, _)| *s == found)
@@ -89,11 +104,21 @@ pub(crate) struct TaskSections {
     pub settled: Vec<u64>,
 }
 
+impl TaskSections {
+    /// Every task, in the sidebar's order: needs you, shells, working, settled.
+    pub(crate) fn ordered(&self) -> impl Iterator<Item = u64> + '_ {
+        [&self.attention, &self.shells, &self.working, &self.settled]
+            .into_iter()
+            .flatten()
+            .copied()
+    }
+}
+
 /// Each task goes where its most urgent agent goes; a task without one is a shell.
 pub(crate) fn task_sections(ws: &Workspace) -> TaskSections {
     let mut out = TaskSections::default();
     for tab in &ws.tabs {
-        let list = match agent_pane(ws, tab).and_then(|p| section(p.status.as_ref(), p.unseen)) {
+        let list = match agent_pane(ws, tab).and_then(pane_section) {
             Some(Section::Attention) => &mut out.attention,
             Some(Section::Working) => &mut out.working,
             Some(Section::Settled) => &mut out.settled,
@@ -112,7 +137,7 @@ pub(crate) fn agent_pane<'a>(ws: &'a Workspace, tab: &Tab) -> Option<&'a Pane> {
         .into_iter()
         .filter_map(|a| ws.pane(a))
         .filter_map(|pane| {
-            let found = section(pane.status.as_ref(), pane.unseen)?;
+            let found = pane_section(pane)?;
             let section_rank = SECTIONS.iter().position(|s| *s == found)?;
             let state = pane.status.as_ref().map(|s| s.state.as_str());
             let state_rank = URGENCY
@@ -139,11 +164,13 @@ pub(crate) enum RowState {
 pub(crate) struct TaskRow {
     /// The repository folder's name, `No project` without one.
     pub repo: String,
-    /// `Waiting <age>`, `Done`, `Failed`, else the agent's age; empty for a shell.
+    /// `Waiting <age>`, `New` (an agent waiting for its first prompt), `Done`, `Failed`, else the agent's age; empty for
+    /// a shell.
     pub state: String,
     pub state_kind: RowState,
-    /// `⌘<n>` for a task numbered 1 to 9.
-    pub key: Option<String>,
+    /// The caps of the key that goes to a task numbered 1 to 9: `⌘` `1`, or `⌃` `A` `1` in the
+    /// prefix mode.
+    pub key: Option<Vec<String>>,
     pub title: String,
     /// The branch, else the checkout's folder.
     pub place: String,
@@ -151,20 +178,28 @@ pub(crate) struct TaskRow {
     pub fact: Option<String>,
     /// The agent's name, as [`agent_name`] spells it.
     pub agent: Option<String>,
+    pub agent_icon: AgentIcon,
+    /// What the project's color keys on, the same in the sidebar and the top bar: the git folder
+    /// every worktree of the repository shares, the folder outside git, the cwd without a
+    /// project, else empty. Read from [`Project::repo`], found when the cwd changes: no disk, no
+    /// git here.
+    pub project_key: String,
 }
 
-pub(crate) fn task_row(ws: &Workspace, tab: &Tab, now_ms: u64, home: Option<&Path>) -> TaskRow {
+pub(crate) fn task_row(
+    ws: &Workspace,
+    tab: &Tab,
+    now_ms: u64,
+    home: Option<&Path>,
+    keymap: &KeymapView,
+) -> TaskRow {
     let agent = agent_pane(ws, tab);
     let pane = agent.or_else(|| focused_terminal(ws, tab));
     let project = pane.and_then(|p| p.project.as_ref());
     let (state, state_kind) =
         agent.map_or((String::new(), RowState::Quiet), |p| row_state(p, now_ms));
     let status = agent.and_then(|p| p.status.as_ref());
-    let title = status
-        .map(|s| s.title.clone())
-        .filter(|t| !t.is_empty())
-        .or_else(|| pane.map(|p| display_title(p, None)))
-        .unwrap_or_default();
+    let title = title_of(agent, pane);
     let place = project.and_then(|p| p.branch.clone()).unwrap_or_else(|| {
         let folder = project
             .map(|p| p.checkout.as_path())
@@ -172,36 +207,64 @@ pub(crate) fn task_row(ws: &Workspace, tab: &Tab, now_ms: u64, home: Option<&Pat
         folder_label(folder, home)
     });
     let leaves = tab.leaves().len();
-    let fact = project
-        .and_then(|p| ws.mrs.get(&(p.checkout.clone(), p.branch.clone()?)))
+    let fact = recorded_mr(ws, tab)
         .map(|iid| format!("MR !{iid}"))
         .or_else(|| (leaves > 1).then(|| format!("{leaves} panes")));
     TaskRow {
         repo: project.map_or_else(|| "No project".into(), |p| repo_name(&p.repo, home)),
         state,
         state_kind,
-        key: (1..=9)
-            .contains(&tab.number)
-            .then(|| format!("⌘{}", tab.number)),
+        key: keymap.task_caps(tab.number),
         title,
         place,
         fact,
         agent: status
             .map(|s| agent_name(&s.app))
             .filter(|name| !name.is_empty()),
+        agent_icon: agent_icon(status.map(|s| s.app.as_str())),
+        project_key: project
+            .map(|p| p.repo.as_path())
+            .or_else(|| pane.and_then(|p| p.cwd.as_deref()))
+            .map(|key| key.display().to_string())
+            .unwrap_or_default(),
     }
+}
+
+/// The merge request recorded this session for the checkout and branch of the terminal a
+/// task's row speaks for, by its number.
+pub(crate) fn recorded_mr(ws: &Workspace, tab: &Tab) -> Option<u64> {
+    let pane = agent_pane(ws, tab).or_else(|| focused_terminal(ws, tab))?;
+    let project = pane.project.as_ref()?;
+    ws.mrs
+        .get(&(project.checkout.clone(), project.branch.clone()?))
+        .copied()
+}
+
+/// A task's title as its row shows it: what its agent works on, else its terminal's title.
+pub(crate) fn task_title(ws: &Workspace, tab: &Tab) -> String {
+    let agent = agent_pane(ws, tab);
+    title_of(agent, agent.or_else(|| focused_terminal(ws, tab)))
+}
+
+fn title_of(agent: Option<&Pane>, pane: Option<&Pane>) -> String {
+    agent
+        .and_then(|p| p.status.as_ref())
+        .map(|s| s.title.clone())
+        .filter(|t| !t.is_empty())
+        .or_else(|| pane.map(|p| display_title(p, None)))
+        .unwrap_or_default()
 }
 
 /// The terminal a task's row speaks for without an agent: the focused one; for a focused diff
 /// pane, the terminal it follows; else the task's first terminal.
-fn focused_terminal<'a>(ws: &'a Workspace, tab: &Tab) -> Option<&'a Pane> {
+pub(crate) fn focused_terminal<'a>(ws: &'a Workspace, tab: &Tab) -> Option<&'a Pane> {
     ws.pane(&tab.focused)
         .or_else(|| crate::diff::diff_target(&tab.focused).and_then(|t| ws.pane(t)))
         .or_else(|| tab.leaves().into_iter().find_map(|leaf| ws.pane(leaf)))
 }
 
 /// A repository's name: its folder's, even at home; [`folder_label`] for a folder without one.
-fn repo_name(repo: &Path, home: Option<&Path>) -> String {
+pub(crate) fn repo_name(repo: &Path, home: Option<&Path>) -> String {
     let folder = repo_folder(repo);
     folder.file_name().map_or_else(
         || folder_label(Some(&folder), home),
@@ -209,7 +272,8 @@ fn repo_name(repo: &Path, home: Option<&Path>) -> String {
     )
 }
 
-/// A pane's state as its row says it: blocked waits, an unseen ending shows, else its age.
+/// A pane's state as its row says it: blocked waits, an agent before its first prompt waits for
+/// one, an unseen ending shows, else its age.
 fn row_state(pane: &Pane, now_ms: u64) -> (String, RowState) {
     let ago = pane
         .since
@@ -219,6 +283,7 @@ fn row_state(pane: &Pane, now_ms: u64) -> (String, RowState) {
             ago.map_or_else(|| "Waiting".into(), |ago| format!("Waiting {ago}")),
             RowState::Waiting,
         ),
+        Some("idle") if awaits_first_prompt(pane) => ("New".into(), RowState::Waiting),
         Some("done") if pane.unseen => ("Done".into(), RowState::Done),
         Some("error") if pane.unseen => ("Failed".into(), RowState::Failed),
         _ => (ago.unwrap_or_default(), RowState::Quiet),
@@ -235,6 +300,54 @@ pub(crate) fn agent_name(app: &str) -> String {
         "Vibe".into()
     } else {
         app.into()
+    }
+}
+
+/// The icon on the left of a task's row: whose agent works in it, or a shell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AgentIcon {
+    Claude,
+    Codex,
+    Vibe,
+    /// An agent sh1ft has no logo for.
+    Other,
+    /// No agent: a plain terminal.
+    Shell,
+}
+
+impl AgentIcon {
+    /// The icon's asset. Simple Icons ships no OpenAI logo any more: Codex gets Phosphor's
+    /// curly brackets.
+    pub(crate) fn path(self) -> &'static str {
+        match self {
+            Self::Claude => "icons/agents/claude.svg",
+            Self::Codex => "icons/brackets-curly.svg",
+            Self::Vibe => "icons/agents/mistralai.svg",
+            Self::Other => "icons/robot.svg",
+            Self::Shell => "icons/terminal-window.svg",
+        }
+    }
+
+    pub(crate) fn color(self, c: &Chrome) -> Hsla {
+        match self {
+            Self::Claude => c.warm,
+            Self::Codex => c.text,
+            Self::Vibe => c.attention,
+            Self::Other | Self::Shell => c.muted,
+        }
+    }
+}
+
+/// The icon for an agent's OSC 7501 `app`, through [`agent_name`]; None is a shell.
+pub(crate) fn agent_icon(app: Option<&str>) -> AgentIcon {
+    let Some(app) = app else {
+        return AgentIcon::Shell;
+    };
+    match agent_name(app).as_str() {
+        "Claude Code" => AgentIcon::Claude,
+        "Codex" => AgentIcon::Codex,
+        "Vibe" => AgentIcon::Vibe,
+        _ => AgentIcon::Other,
     }
 }
 
@@ -392,15 +505,15 @@ mod tests {
     #[test]
     fn agents_needing_you_go_to_attention() {
         assert_eq!(
-            section(Some(&status("blocked")), false),
+            section(Some(&status("blocked")), false, true),
             Some(Section::Attention)
         );
         assert_eq!(
-            section(Some(&status("done")), true),
+            section(Some(&status("done")), true, true),
             Some(Section::Attention)
         );
         assert_eq!(
-            section(Some(&status("error")), true),
+            section(Some(&status("error")), true, true),
             Some(Section::Attention)
         );
     }
@@ -408,19 +521,19 @@ mod tests {
     #[test]
     fn seen_or_idle_agents_settle() {
         assert_eq!(
-            section(Some(&status("done")), false),
+            section(Some(&status("done")), false, true),
             Some(Section::Settled)
         );
         assert_eq!(
-            section(Some(&status("error")), false),
+            section(Some(&status("error")), false, true),
             Some(Section::Settled)
         );
         assert_eq!(
-            section(Some(&status("idle")), false),
+            section(Some(&status("idle")), false, true),
             Some(Section::Settled)
         );
         assert_eq!(
-            section(Some(&status("whatever")), false),
+            section(Some(&status("whatever")), false, true),
             Some(Section::Settled)
         );
     }
@@ -428,10 +541,10 @@ mod tests {
     #[test]
     fn working_agents_work_and_plain_shells_hide() {
         assert_eq!(
-            section(Some(&status("working")), true),
+            section(Some(&status("working")), true, true),
             Some(Section::Working)
         );
-        assert_eq!(section(None, false), None);
+        assert_eq!(section(None, false, true), None);
     }
 
     /// A repository at `main` with a worktree at `tree`, as `git worktree add` lays them out.
@@ -530,6 +643,98 @@ mod tests {
         }
     }
 
+    /// `address`'s agent runs a turn, then goes idle: it has worked.
+    fn work_then_idle(ws: &mut Workspace, address: &str) {
+        for state in ["working", "idle"] {
+            ws.apply(&CoreEvent::Status {
+                terminal: address.into(),
+                status: Some(status(state)),
+            });
+        }
+    }
+
+    #[test]
+    fn a_new_agent_needs_you_until_its_first_turn() {
+        assert_eq!(
+            section(Some(&status("idle")), false, false),
+            Some(Section::Attention)
+        );
+        assert_eq!(
+            section(Some(&status("working")), false, false),
+            Some(Section::Working)
+        );
+        assert_eq!(
+            section(Some(&status("blocked")), false, false),
+            Some(Section::Attention)
+        );
+
+        let mut ws = Workspace::default();
+        ws.apply(&CoreEvent::Snapshot(vec![terminal(
+            "a",
+            None,
+            Some("idle"),
+        )]));
+        let pane = ws.pane("a").unwrap();
+        assert!(!pane.worked);
+        assert_eq!(pane_section(pane), Some(Section::Attention));
+        let row = task_row(&ws, &ws.tabs[0], 0, None, &keys());
+        assert_eq!(row.state, "New");
+        assert_eq!(row.state_kind, RowState::Waiting);
+        assert_eq!(next_waiting(&ws).as_deref(), Some("a"));
+        assert_eq!(waiting_in(&ws, ws.tabs[0].id).as_deref(), Some("a"));
+
+        work_then_idle(&mut ws, "a");
+        let pane = ws.pane("a").unwrap();
+        assert!(pane.worked);
+        assert_eq!(pane_section(pane), Some(Section::Settled));
+        let row = task_row(&ws, &ws.tabs[0], 0, None, &keys());
+        assert_eq!(row.state_kind, RowState::Quiet);
+        assert_ne!(row.state, "New");
+        assert_eq!(next_waiting(&ws), None);
+        assert_eq!(waiting_in(&ws, ws.tabs[0].id), None);
+
+        // The agent ends: the next one in this terminal is new again.
+        ws.apply(&CoreEvent::Status {
+            terminal: "a".into(),
+            status: None,
+        });
+        ws.apply(&CoreEvent::Status {
+            terminal: "a".into(),
+            status: Some(status("idle")),
+        });
+        assert_eq!(
+            pane_section(ws.pane("a").unwrap()),
+            Some(Section::Attention)
+        );
+    }
+
+    #[test]
+    fn an_unseen_ending_needs_you_whether_or_not_it_worked() {
+        for worked in [false, true] {
+            assert_eq!(
+                section(Some(&status("done")), true, worked),
+                Some(Section::Attention)
+            );
+            assert_eq!(
+                section(Some(&status("error")), true, worked),
+                Some(Section::Attention)
+            );
+        }
+        let mut ws = Workspace::default();
+        ws.apply(&CoreEvent::Snapshot(vec![
+            terminal("a", None, None),
+            terminal("b", None, None),
+        ]));
+        ws.focus("a");
+        ws.apply(&CoreEvent::Status {
+            terminal: "b".into(),
+            status: Some(status("done")),
+        });
+        let b = ws.pane("b").unwrap();
+        assert!(b.unseen && b.worked, "{b:?}");
+        assert_eq!(pane_section(b), Some(Section::Attention));
+    }
+
     #[test]
     fn the_next_agent_waiting_comes_round() {
         let mut ws = Workspace::default();
@@ -565,7 +770,17 @@ mod tests {
         ws.apply(&CoreEvent::Created(terminal("c", None, Some("blocked"))));
         let (one, two) = (ws.tabs[0].id, ws.tabs[1].id);
         assert_eq!(waiting_in(&ws, one).as_deref(), Some("c"));
-        assert_eq!(waiting_in(&ws, two), None, "idle waits for nobody");
+        assert_eq!(
+            waiting_in(&ws, two).as_deref(),
+            Some("b"),
+            "a new agent waits for its first prompt"
+        );
+        work_then_idle(&mut ws, "b");
+        assert_eq!(
+            waiting_in(&ws, two),
+            None,
+            "idle once worked waits for nobody"
+        );
         assert_eq!(waiting_in(&ws, 999), None);
     }
 
@@ -579,6 +794,7 @@ mod tests {
             terminal("c", None, Some("idle")),
             terminal("d", None, Some("working")),
         ]));
+        work_then_idle(&mut ws, "c");
         let names =
             |panes: &Vec<&Pane>| panes.iter().map(|p| p.address.clone()).collect::<Vec<_>>();
         let sections: Vec<(Section, Vec<String>)> = agent_sections(&ws)
@@ -601,6 +817,29 @@ mod tests {
         for leaf in others {
             assert!(ws.move_leaf(leaf, to), "{leaf} joins");
         }
+    }
+
+    fn keys() -> KeymapView {
+        KeymapView::from_config(&sh1ft_config::Config::default())
+    }
+
+    fn caps(parts: &[&str]) -> Vec<String> {
+        parts.iter().map(|p| (*p).to_owned()).collect()
+    }
+
+    /// The row's caps are the task's binding in the keyboard mode in force.
+    #[test]
+    fn a_row_shows_its_task_binding_as_caps() {
+        let mut ws = Workspace::default();
+        ws.apply(&CoreEvent::Snapshot(vec![terminal("a", None, None)]));
+        let prefix = KeymapView::from_config(&sh1ft_config::Config {
+            keymap: sh1ft_config::KeymapMode::Prefix,
+            ..sh1ft_config::Config::default()
+        });
+        assert_eq!(
+            task_row(&ws, &ws.tabs[0], 0, None, &prefix).key,
+            Some(caps(&["⌃", "A", "1"]))
+        );
     }
 
     fn sorted(ws: &Workspace) -> [Vec<u64>; 4] {
@@ -628,9 +867,10 @@ mod tests {
             terminal("a", None, None),
             terminal("b", None, Some("idle")),
         ]));
+        work_then_idle(&mut ws, "b");
         let (first, second) = (ws.tabs[0].id, ws.tabs[1].id);
         assert_eq!(sorted(&ws), [vec![], vec![first], vec![], vec![second]]);
-        let row = task_row(&ws, &ws.tabs[0], 0, None);
+        let row = task_row(&ws, &ws.tabs[0], 0, None, &keys());
         assert_eq!(row.state, "");
         assert_eq!(row.state_kind, RowState::Quiet);
         assert_eq!(row.agent, None);
@@ -652,10 +892,10 @@ mod tests {
             ..terminal("a", None, None)
         }]));
         ws.tabs[0].number = 2;
-        let row = task_row(&ws, &ws.tabs[0], now, None);
+        let row = task_row(&ws, &ws.tabs[0], now, None, &keys());
         assert_eq!(row.state, "Waiting 4m");
         assert_eq!(row.state_kind, RowState::Waiting);
-        assert_eq!(row.key.as_deref(), Some("⌘2"));
+        assert_eq!(row.key, Some(caps(&["⌘", "2"])));
         assert_eq!(row.title, "Fix the login");
         assert_eq!(row.agent.as_deref(), Some("Claude Code"));
     }
@@ -677,12 +917,12 @@ mod tests {
                 terminal: "b".into(),
                 status: Some(status(state)),
             });
-            let row = task_row(&ws, &ws.tabs[1], now, None);
+            let row = task_row(&ws, &ws.tabs[1], now, None, &keys());
             assert_eq!((row.state.as_str(), row.state_kind), (label, kind));
         }
         ws.panes[1].since = Some(now - 2 * 3_600_000);
         ws.panes[1].unseen = false;
-        let row = task_row(&ws, &ws.tabs[1], now, None);
+        let row = task_row(&ws, &ws.tabs[1], now, None, &keys());
         assert_eq!(
             (row.state.as_str(), row.state_kind),
             ("2h", RowState::Quiet)
@@ -702,12 +942,15 @@ mod tests {
         assert!(ws.minimize_focused());
         assert_eq!(ws.tabs[0].shelf.len(), 1);
         assert_eq!(
-            task_row(&ws, &ws.tabs[0], 0, None).fact.as_deref(),
+            task_row(&ws, &ws.tabs[0], 0, None, &keys()).fact.as_deref(),
             Some("3 panes")
         );
         let mut alone = Workspace::default();
         alone.apply(&CoreEvent::Snapshot(vec![terminal("a", None, None)]));
-        assert_eq!(task_row(&alone, &alone.tabs[0], 0, None).fact, None);
+        assert_eq!(
+            task_row(&alone, &alone.tabs[0], 0, None, &keys()).fact,
+            None
+        );
     }
 
     fn with_project(ws: &mut Workspace, address: &str, project: Project) {
@@ -733,12 +976,12 @@ mod tests {
             },
         );
         assert_eq!(
-            task_row(&ws, &ws.tabs[0], 0, None).fact.as_deref(),
+            task_row(&ws, &ws.tabs[0], 0, None, &keys()).fact.as_deref(),
             Some("2 panes")
         );
         ws.mrs
             .insert(("/w/vaulnaire-feat".into(), "feat/rooms".into()), 14);
-        let row = task_row(&ws, &ws.tabs[0], 0, None);
+        let row = task_row(&ws, &ws.tabs[0], 0, None, &keys());
         assert_eq!(row.fact.as_deref(), Some("MR !14"));
         assert_eq!(row.repo, "vaulnaire");
         assert_eq!(row.place, "feat/rooms");
@@ -751,7 +994,7 @@ mod tests {
                 branch: None,
             },
         );
-        let row = task_row(&ws, &ws.tabs[0], 0, None);
+        let row = task_row(&ws, &ws.tabs[0], 0, None, &keys());
         assert_eq!(row.place, "plain", "no branch: the checkout's folder");
     }
 
@@ -768,7 +1011,7 @@ mod tests {
                 branch: Some("main".into()),
             },
         );
-        let row = task_row(&ws, &ws.tabs[0], 0, Some(Path::new("/Users/me")));
+        let row = task_row(&ws, &ws.tabs[0], 0, Some(Path::new("/Users/me")), &keys());
         assert_eq!(row.repo, "me");
     }
 
@@ -785,24 +1028,28 @@ mod tests {
         ws.mrs
             .insert(("/w/vaulnaire".into(), "feat/rooms".into()), 14);
         assert_eq!(
-            task_row(&ws, &ws.tabs[0], 0, None).fact.as_deref(),
+            task_row(&ws, &ws.tabs[0], 0, None, &keys()).fact.as_deref(),
             Some("MR !14")
         );
         with_project(&mut ws, "a", on("fix/spa"));
-        assert_eq!(task_row(&ws, &ws.tabs[0], 0, None).fact, None);
+        assert_eq!(task_row(&ws, &ws.tabs[0], 0, None, &keys()).fact, None);
     }
 
     #[test]
     fn a_row_without_a_project_says_so() {
         let mut ws = Workspace::default();
         ws.apply(&CoreEvent::Snapshot(vec![terminal("a", None, None)]));
-        let row = task_row(&ws, &ws.tabs[0], 0, None);
+        let row = task_row(&ws, &ws.tabs[0], 0, None, &keys());
         assert_eq!(row.repo, "No project");
         assert_eq!(row.place, folder_label(None, None));
-        assert_eq!(row.key.as_deref(), Some("⌘1"), "numbered on arrival");
+        assert_eq!(row.key, Some(caps(&["⌘", "1"])), "numbered on arrival");
         for number in [0, 10] {
             ws.tabs[0].number = number;
-            assert_eq!(task_row(&ws, &ws.tabs[0], 0, None).key, None, "{number}");
+            assert_eq!(
+                task_row(&ws, &ws.tabs[0], 0, None, &keys()).key,
+                None,
+                "{number}"
+            );
         }
     }
 
@@ -826,7 +1073,7 @@ mod tests {
             crate::diff::diff_leaf("a"),
             "the diff has the focus"
         );
-        let row = task_row(&ws, &ws.tabs[0], 0, None);
+        let row = task_row(&ws, &ws.tabs[0], 0, None, &keys());
         assert_eq!(row.repo, "proj");
         assert_eq!(row.title, "a");
         assert_eq!(row.place, "feat");
@@ -841,6 +1088,139 @@ mod tests {
         assert_eq!(agent_name("vibe"), "Vibe");
         assert_eq!(agent_name("mistral-vibe"), "Vibe");
         assert_eq!(agent_name("aider"), "aider");
+    }
+
+    #[test]
+    fn agents_get_their_icons() {
+        assert_eq!(agent_icon(Some("claude-code")), AgentIcon::Claude);
+        assert_eq!(agent_icon(Some("codex")), AgentIcon::Codex);
+        assert_eq!(agent_icon(Some("vibe")), AgentIcon::Vibe);
+        assert_eq!(agent_icon(Some("mistral-vibe")), AgentIcon::Vibe);
+        assert_eq!(agent_icon(Some("aider")), AgentIcon::Other);
+        assert_eq!(
+            agent_icon(Some("")),
+            AgentIcon::Other,
+            "an agent all the same"
+        );
+        assert_eq!(agent_icon(None), AgentIcon::Shell);
+    }
+
+    #[test]
+    fn every_agent_icon_is_a_built_in_asset() {
+        use gpui::AssetSource;
+        for icon in [
+            AgentIcon::Claude,
+            AgentIcon::Codex,
+            AgentIcon::Vibe,
+            AgentIcon::Other,
+            AgentIcon::Shell,
+        ] {
+            assert!(
+                crate::assets::Assets.load(icon.path()).unwrap().is_some(),
+                "{icon:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_row_carries_its_agents_icon() {
+        let mut ws = Workspace::default();
+        ws.apply(&CoreEvent::Snapshot(vec![
+            TerminalInfo {
+                status: Some(Status {
+                    state: "working".into(),
+                    app: "codex".into(),
+                    ..Status::default()
+                }),
+                ..terminal("a", None, None)
+            },
+            terminal("b", None, None),
+        ]));
+        let row = |i: usize| task_row(&ws, &ws.tabs[i], 0, None, &keys()).agent_icon;
+        assert_eq!(row(0), AgentIcon::Codex);
+        assert_eq!(row(1), AgentIcon::Shell);
+    }
+
+    /// Runs git in `dir`, away from the owner's config and any repository the tests run in.
+    fn git(dir: &Path, args: &[&str]) {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args([
+                "-c",
+                "user.name=Hôtel Brumelonde",
+                "-c",
+                "user.email=brumelonde@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_INDEX_FILE")
+            .env_remove("GIT_WORK_TREE")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    fn two_worktrees_of_one_repo_share_a_project_color() {
+        let dir = tempfile::tempdir().unwrap();
+        let main = dir.path().join("brumelonde-api");
+        std::fs::create_dir(&main).unwrap();
+        git(&main, &["init", "-q", "-b", "main"]);
+        std::fs::write(main.join("rooms.txt"), "Chambre 11\n").unwrap();
+        git(&main, &["add", "-A"]);
+        git(&main, &["commit", "-q", "-m", "list the rooms"]);
+        let tree = dir.path().join("brumelonde-api-spa");
+        git(
+            &main,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "feat/spa",
+                tree.to_str().unwrap(),
+            ],
+        );
+        let other = dir.path().join("marnegrise-site");
+        std::fs::create_dir(&other).unwrap();
+        git(&other, &["init", "-q", "-b", "main"]);
+
+        let mut ws = Workspace::default();
+        ws.apply(&CoreEvent::Snapshot(vec![
+            terminal("a", Some(&main), None),
+            terminal("b", Some(&tree), None),
+            terminal("c", Some(&other), None),
+            terminal("d", None, None),
+        ]));
+        let key = |i: usize| task_row(&ws, &ws.tabs[i], 0, None, &keys()).project_key;
+        assert_eq!(key(0), key(1), "two worktrees, one project");
+        assert_ne!(key(0), key(2), "another repository");
+        // The key is the repository's shared git folder, as git itself names it.
+        let common = sh1ft_git::common_dir(&tree).unwrap();
+        assert_eq!(key(1), common.display().to_string());
+        // Outside git, the folder; with no folder at all, still a key.
+        let plain = dir.path().join("plain");
+        std::fs::create_dir(&plain).unwrap();
+        let mut outside = Workspace::default();
+        outside.apply(&CoreEvent::Snapshot(vec![terminal(
+            "p",
+            Some(&plain),
+            None,
+        )]));
+        assert_eq!(
+            task_row(&outside, &outside.tabs[0], 0, None, &keys()).project_key,
+            plain.display().to_string()
+        );
+        assert_eq!(key(3), "");
     }
 
     #[test]

@@ -788,3 +788,68 @@ fn pushed_until_a_new_commit() {
         vec!["add b", "add c"]
     );
 }
+
+#[test]
+fn local_branches_lists_heads() {
+    let repo = Repo::new(&[("a.txt", "a\n")]);
+    repo.git(&["branch", "fix/date-picker"]);
+    let branches = sh1ft_git::local_branches(&repo.task()).unwrap();
+    assert_eq!(branches, ["fix/date-picker", "main"]);
+}
+
+#[test]
+fn a_branch_name_with_shell_characters_is_listed_verbatim() {
+    let repo = Repo::new(&[("a.txt", "a\n")]);
+    repo.git(&["branch", "a$b;c"]);
+    let branches = sh1ft_git::local_branches(&repo.task()).unwrap();
+    assert!(branches.iter().any(|b| b == "a$b;c"), "{branches:?}");
+}
+
+#[test]
+fn switching_refuses_an_option_like_name() {
+    let repo = Repo::new(&[("a.txt", "a\n")]);
+    repo.git(&["branch", "fix/date-picker"]);
+    let task = repo.task();
+    assert!(sh1ft_git::switch_branch(&task, "-f").is_err());
+    assert!(sh1ft_git::switch_branch(&task, "").is_err());
+    assert_eq!(repo.git(&["branch", "--show-current"]), "main");
+    sh1ft_git::switch_branch(&task, "fix/date-picker").unwrap();
+    assert_eq!(repo.git(&["branch", "--show-current"]), "fix/date-picker");
+}
+
+#[test]
+fn switching_keeps_local_changes_and_reports_git() {
+    let repo = Repo::new(&[("a.txt", "a\n")]);
+    repo.git(&["switch", "-q", "-c", "fix/date-picker"]);
+    repo.write("a.txt", "changed on the branch\n");
+    repo.commit_all("change a");
+    repo.git(&["switch", "-q", "main"]);
+    repo.write("a.txt", "local edit\n");
+    let error = sh1ft_git::switch_branch(&repo.task(), "fix/date-picker").unwrap_err();
+    assert!(matches!(error, GitError::Failed(_)), "{error:?}");
+    assert_eq!(repo.git(&["branch", "--show-current"]), "main");
+    assert_eq!(
+        std::fs::read_to_string(repo.path.join("a.txt")).unwrap(),
+        "local edit\n",
+        "nothing discarded"
+    );
+}
+
+#[test]
+fn switching_never_creates_a_branch_from_a_remote() {
+    let repo = Repo::new(&[("a.txt", "a\n")]);
+    repo.bare_origin();
+    repo.git(&["push", "-q", "origin", "main:refs/heads/feat/remote-only"]);
+    repo.git(&["fetch", "-q", "origin"]);
+    assert!(sh1ft_git::switch_branch(&repo.task(), "feat/remote-only").is_err());
+    assert_eq!(repo.git(&["branch", "--show-current"]), "main");
+}
+
+#[test]
+fn a_branch_shadowed_by_a_tag_keeps_its_name() {
+    let repo = Repo::new(&[("a.txt", "a\n")]);
+    repo.git(&["branch", "release"]);
+    repo.git(&["tag", "release"]);
+    let branches = sh1ft_git::local_branches(&repo.task()).unwrap();
+    assert_eq!(branches, ["main", "release"]);
+}

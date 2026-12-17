@@ -133,6 +133,17 @@ impl Layout {
         }
     }
 
+    /// The most panes side by side across the layout: the columns its narrowest width holds.
+    pub fn columns(&self) -> usize {
+        match self {
+            Layout::Leaf(_) => 1,
+            Layout::Split { dir, a, b, .. } => match dir {
+                Dir::Row => a.columns() + b.columns(),
+                Dir::Column => a.columns().max(b.columns()),
+            },
+        }
+    }
+
     pub fn contains(&self, address: &str) -> bool {
         match self {
             Layout::Leaf(leaf) => leaf == address,
@@ -450,6 +461,15 @@ mod tests {
         w: 1000.,
         h: 600.,
     };
+
+    #[test]
+    fn columns_count_the_panes_side_by_side() {
+        assert_eq!(leaf("a").columns(), 1);
+        assert_eq!(three().columns(), 2, "{:?}", three());
+        assert_eq!(grid().columns(), 2, "{:?}", grid());
+        let wide = split(Dir::Row, leaf("a"), split(Dir::Row, leaf("b"), leaf("c")));
+        assert_eq!(wide.columns(), 3);
+    }
 
     #[test]
     fn split_then_leaves_in_order() {

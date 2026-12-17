@@ -24,6 +24,7 @@ The end user installs only the sh1ft `.dmg`. Everything the app runs ships insid
   sh1ft.app/Contents/
     Info.plist                       dev.sh1ft.app
     MacOS/sh1ft                      release client
+    Resources/AppIcon.icns           the app icon (`CFBundleIconFile`)
     Helpers/bin/sh1ft-cli            the `sh1ft` command, linked into each pane's PATH
     Helpers/Herdr Core.app/Contents/
       Info.plist                     dev.sh1ft.herdr-core, LSUIElement: no Dock icon

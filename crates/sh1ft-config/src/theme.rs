@@ -1,4 +1,5 @@
-//! Themes: `themes/<name>.json` files, then the built-in ones. Terminal colors only.
+//! Themes: `themes/<name>.json` files, then the built-in ones. Terminal colors, and optionally
+//! the chrome's in a `ui` block.
 
 use std::path::{Path, PathBuf};
 
@@ -6,7 +7,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 
 use crate::settings::{ColorOverrides, ColorText};
-use crate::{Colors, Problem, Rgb, lenient, read_bounded};
+use crate::{Colors, Problem, Rgb, Rgba, UiColors, lenient, read_bounded};
 
 /// The themes sh1ft ships, by name.
 pub const BUILT_IN: &[(&str, &str)] = &[
@@ -42,6 +43,8 @@ pub struct ThemeFile {
     /// Whether the theme is light or dark.
     pub appearance: Option<Appearance>,
     pub colors: ThemeColors,
+    /// The chrome's colors. Each role it lacks is derived from the terminal colors.
+    pub ui: Option<ThemeUi>,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, JsonSchema)]
@@ -61,6 +64,79 @@ pub struct ThemeColors {
     pub selection_foreground: Option<ColorText>,
     /// The palette from slot 0: 16 colors usually, up to 256.
     pub palette: Vec<ColorText>,
+}
+
+/// The chrome's colors, by role.
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct ThemeUi {
+    /// Behind the sidebar and around the cards.
+    pub window: Option<ColorText>,
+    /// Pane cards; the terminal background usually.
+    pub card: Option<ColorText>,
+    /// The selected row, the top bar's task pill.
+    pub raised: Option<ColorText>,
+    /// Chips and key caps.
+    pub chip: Option<ColorText>,
+    /// Borders and dividers.
+    pub hairline: Option<ColorText>,
+    /// The pane bar's bottom border.
+    pub divider: Option<ColorText>,
+    /// Body text.
+    pub text: Option<ColorText>,
+    /// Secondary text.
+    pub muted: Option<ColorText>,
+    /// Grips, disabled items.
+    pub faint: Option<ColorText>,
+    /// Focus ring, primary button, links.
+    pub accent: Option<ColorText>,
+    /// An agent that needs you.
+    pub attention: Option<ColorText>,
+    /// Done, added lines.
+    pub success: Option<ColorText>,
+    /// Failed, removed lines.
+    pub danger: Option<ColorText>,
+    /// The Claude Code logo.
+    pub warm: Option<ColorText>,
+    /// An added line's background.
+    pub added_bg: Option<ColorText>,
+    /// A removed line's background.
+    pub removed_bg: Option<ColorText>,
+    /// The card shadow, with alpha.
+    pub shadow: Option<AlphaColorText>,
+    /// The colors projects pick from.
+    pub projects: Vec<ColorText>,
+}
+
+/// A color that may carry alpha, `#rrggbbaa`, `#rrggbb` or `#rgb`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct AlphaColorText(pub String);
+
+impl JsonSchema for AlphaColorText {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "AlphaColor".into()
+    }
+
+    fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        schemars::json_schema!({
+            "description": "A color, #rrggbbaa, #rrggbb or #rgb.",
+            "type": "string",
+            "pattern": "^#?([0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$"
+        })
+    }
+}
+
+/// `#rrggbbaa`; else as [`parse_color`], opaque.
+pub fn parse_color_alpha(text: &str) -> Result<Rgba, String> {
+    let hex = text.trim().trim_start_matches('#');
+    if hex.len() == 8 && hex.is_ascii() {
+        let byte = |i: usize| u8::from_str_radix(&hex[i..i + 2], 16);
+        return match (byte(0), byte(2), byte(4), byte(6)) {
+            (Ok(r), Ok(g), Ok(b), Ok(a)) => Ok(Rgba { r, g, b, a }),
+            _ => Err(format!("not a color: {text:?}")),
+        };
+    }
+    parse_color(text).map(|Rgb(r, g, b)| Rgba { r, g, b, a: 255 })
 }
 
 /// `#rrggbb`, `rrggbb`, `#rgb`.
@@ -86,6 +162,45 @@ fn set(slot: &mut Option<Rgb>, text: Option<&ColorText>, path: &str, problems: &
             Err(error) => problems.push(format!("{path}: {error}")),
         }
     }
+}
+
+/// A theme file's `ui` block; each bad color is a problem and the rest applies.
+fn ui_of(from: &ThemeUi, problems: &mut Vec<String>) -> UiColors {
+    let mut ui = UiColors::default();
+    let roles = [
+        (&mut ui.window, &from.window, "window"),
+        (&mut ui.card, &from.card, "card"),
+        (&mut ui.raised, &from.raised, "raised"),
+        (&mut ui.chip, &from.chip, "chip"),
+        (&mut ui.hairline, &from.hairline, "hairline"),
+        (&mut ui.divider, &from.divider, "divider"),
+        (&mut ui.text, &from.text, "text"),
+        (&mut ui.muted, &from.muted, "muted"),
+        (&mut ui.faint, &from.faint, "faint"),
+        (&mut ui.accent, &from.accent, "accent"),
+        (&mut ui.attention, &from.attention, "attention"),
+        (&mut ui.success, &from.success, "success"),
+        (&mut ui.danger, &from.danger, "danger"),
+        (&mut ui.warm, &from.warm, "warm"),
+        (&mut ui.added_bg, &from.added_bg, "added_bg"),
+        (&mut ui.removed_bg, &from.removed_bg, "removed_bg"),
+    ];
+    for (slot, text, role) in roles {
+        set(slot, text.as_ref(), &format!("ui.{role}"), problems);
+    }
+    if let Some(AlphaColorText(text)) = &from.shadow {
+        match parse_color_alpha(text) {
+            Ok(color) => ui.shadow = Some(color),
+            Err(error) => problems.push(format!("ui.shadow: {error}")),
+        }
+    }
+    for (index, ColorText(text)) in from.projects.iter().enumerate() {
+        match parse_color(text) {
+            Ok(color) => ui.projects.push(color),
+            Err(error) => problems.push(format!("ui.projects.{index}: {error}")),
+        }
+    }
+    ui
 }
 
 /// The five named colors, the same in settings and theme files.
@@ -175,6 +290,9 @@ fn colors_of(text: &str) -> Result<(Colors, Vec<String>), String> {
         let path = format!("colors.palette.{slot}");
         set(&mut colors.palette[slot], Some(color), &path, &mut problems);
     }
+    if let Some(ui) = &file.ui {
+        colors.ui = ui_of(ui, &mut problems);
+    }
     Ok((colors, problems))
 }
 
@@ -201,8 +319,8 @@ pub fn default_theme(dark: bool) -> Colors {
 }
 
 /// The theme named `name` from `dir`, then the built-in ones; else the default for that
-/// appearance. A file's problems come back with it; a color it lacks or got wrong is the
-/// default theme's.
+/// appearance. A file's problems come back with it; a terminal color it lacks or got wrong is
+/// the default theme's. Its `ui` block is its own alone: a role it lacks stays derived.
 pub fn find_or_default(name: &str, dark: bool, dir: &Path) -> (Colors, Vec<Problem>) {
     let path = file_of(name, dir);
     let problem = |message: String| Problem {
@@ -211,10 +329,11 @@ pub fn find_or_default(name: &str, dark: bool, dir: &Path) -> (Colors, Vec<Probl
     };
     match read_bounded(&path) {
         Ok(text) => match colors_of(&text) {
-            Ok((colors, problems)) => (
-                default_theme(dark).layered(&colors),
-                problems.into_iter().map(problem).collect(),
-            ),
+            Ok((colors, problems)) => {
+                let mut theme = default_theme(dark).layered(&colors);
+                theme.ui = colors.ui;
+                (theme, problems.into_iter().map(problem).collect())
+            }
             Err(error) => (
                 default_theme(dark),
                 vec![problem(format!("theme {name:?} is not JSON: {error}"))],

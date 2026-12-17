@@ -22,8 +22,6 @@ pub struct Appearance {
     pub cursor_style: CursorShape,
     pub cursor_blink: bool,
     pub cursor_opacity: f32,
-    /// Alpha of the default background; cells with their own background stay opaque.
-    pub background_opacity: f32,
 }
 
 impl Global for Appearance {}
@@ -69,7 +67,7 @@ impl Default for Appearance {
             font_size: 13.,
             line_height: 17.,
             padding: (0., 0.),
-            background: rgb(0x16181d),
+            background: rgb(0x1f1e27),
             foreground: rgb(0xd7dae0),
             cursor: None,
             selection_bg: rgb(0x2c3340),
@@ -78,7 +76,6 @@ impl Default for Appearance {
             cursor_style: CursorShape::Block,
             cursor_blink: false,
             cursor_opacity: 1.,
-            background_opacity: 1.,
         }
     }
 }
