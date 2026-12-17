@@ -231,55 +231,6 @@ fn min_pane(window: &Window, cx: &App) -> (f32, f32) {
     )
 }
 
-/// The window filled with `color` but for rounded holes at `holes`: one path filled even-odd,
-/// since GPUI cannot cut a hole in a background.
-fn backdrop(color: gpui::Hsla, holes: Vec<Rect>) -> impl IntoElement {
-    gpui::canvas(
-        |_, _, _| {},
-        move |bounds, _, window, _| {
-            let mut path = gpui::PathBuilder::fill();
-            let (o, s) = (bounds.origin, bounds.size);
-            path.add_polygon(
-                &[
-                    o,
-                    point(o.x + s.width, o.y),
-                    point(o.x + s.width, o.y + s.height),
-                    point(o.x, o.y + s.height),
-                ],
-                true,
-            );
-            for r in &holes {
-                rounded_rect(&mut path, o, r, theme::PANE_RADIUS);
-            }
-            if let Ok(path) = path.build() {
-                window.paint_path(path, color);
-            }
-        },
-    )
-    .absolute()
-    .size_full()
-}
-
-/// Adds a closed rounded rectangle to `path`, `r` from `origin`.
-fn rounded_rect(path: &mut gpui::PathBuilder, origin: Point<Pixels>, r: &Rect, radius: f32) {
-    let radius = radius.min(r.w / 2.).min(r.h / 2.).max(0.);
-    let at = |x: f32, y: f32| point(origin.x + px(x), origin.y + px(y));
-    let arc = |path: &mut gpui::PathBuilder, x: f32, y: f32| {
-        path.arc_to(point(px(radius), px(radius)), px(0.), false, true, at(x, y));
-    };
-    let (l, t, rt, b) = (r.x, r.y, r.x + r.w, r.y + r.h);
-    path.move_to(at(l + radius, t));
-    path.line_to(at(rt - radius, t));
-    arc(path, rt, t + radius);
-    path.line_to(at(rt, b - radius));
-    arc(path, rt - radius, b);
-    path.line_to(at(l + radius, b));
-    arc(path, l, b - radius);
-    path.line_to(at(l, t + radius));
-    arc(path, l + radius, t);
-    path.close();
-}
-
 /// Where the terminals' area starts in the window: right of the sidebar, a gap and the top bar
 /// down.
 pub(crate) const CENTER_ORIGIN: (f32, f32) = (sidebar::WIDTH, theme::GAP + theme::PANE_BAR);
@@ -1324,29 +1275,6 @@ impl WorkspaceWindow {
             .map(|(_, r)| panes::card(r))
     }
 
-    /// Where the selected tab's cards lie in the window: the backdrop leaves them open.
-    fn holes(&self) -> Vec<Rect> {
-        let area = self.center_area();
-        let cards = match self.workspace.selected_tab() {
-            Some(tab) if tab.zoomed => vec![panes::card(area)],
-            Some(tab) => tab
-                .layout
-                .rects(area)
-                .into_iter()
-                .map(|(_, r)| panes::card(r))
-                .collect(),
-            None => vec![panes::card(area)],
-        };
-        cards
-            .into_iter()
-            .map(|r| Rect {
-                x: r.x + CENTER_ORIGIN.0,
-                y: r.y + CENTER_ORIGIN.1,
-                ..r
-            })
-            .collect()
-    }
-
     /// A pane's bounds in the window, as last laid out.
     pub fn pane_rect(&self, address: &str) -> Option<Bounds<Pixels>> {
         let r = self.pane_area(address)?;
@@ -1946,7 +1874,7 @@ impl Render for WorkspaceWindow {
             None => div()
                 .id("panes")
                 .flex_1()
-                .bg(c.glass)
+                .bg(c.card)
                 .rounded(px(theme::PANE_RADIUS))
                 .flex()
                 .items_center()
@@ -1969,7 +1897,6 @@ impl Render for WorkspaceWindow {
         self.update_badge();
         self.update_awake();
         self.update_clock(window.is_window_active(), cx);
-        let holes = self.holes();
         div()
             .id("workspace")
             .track_focus(&self.focus)
@@ -2071,9 +1998,8 @@ impl Render for WorkspaceWindow {
             .relative()
             .flex()
             .flex_row()
+            .bg(theme::backdrop(&c))
             .text_color(c.text)
-            // The window's color everywhere but under the terminal cards, which paint their own.
-            .child(backdrop(theme::backdrop(&c), holes))
             .child(sidebar::sidebar(
                 sidebar::SidebarInput {
                     workspace: &self.workspace,
@@ -2432,7 +2358,7 @@ fn paste_dialog(text: &str, c: &theme::Chrome, cx: &mut Context<WorkspaceWindow>
             div()
                 .p(px(8.))
                 .rounded(px(theme::CHIP_RADIUS))
-                .bg(c.surface)
+                .bg(c.window)
                 .text_size(px(theme::TEXT_XS))
                 .text_color(c.muted)
                 .flex()

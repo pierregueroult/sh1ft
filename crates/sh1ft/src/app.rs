@@ -238,7 +238,7 @@ impl Render for Root {
                 .items_center()
                 .justify_center()
                 .p_8()
-                .bg(c.glass)
+                .bg(c.card)
                 .text_size(gpui::px(crate::theme::TEXT_BODY))
                 .text_color(c.muted)
                 .child(text)

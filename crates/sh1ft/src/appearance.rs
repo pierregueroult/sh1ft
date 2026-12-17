@@ -6,7 +6,7 @@ use std::cell::Cell;
 use gpui::{App, Global, WindowAppearance, WindowBackgroundAppearance, actions};
 use serde::{Deserialize, Serialize};
 use sh1ft_config::{
-    CellAdjust, Colors, Config, CursorStyle, Problem, Sources, ThemeChoice, resolve_theme,
+    CellAdjust, Colors, Config, CursorStyle, Problem, Sources, ThemeChoice, UiColors, resolve_theme,
 };
 use sh1ft_term::{Appearance, CursorShape, Rgb};
 
@@ -84,6 +84,12 @@ pub fn set_mode(cx: &mut App, mode: AppearanceMode) {
     let (config, sources, dark) = (state.config.clone(), state.sources.clone(), state.dark());
     install(cx, config, sources, dark);
 }
+
+/// The theme's `ui` block in force, beside the `Appearance` global: the chrome roles it names.
+#[derive(Debug, Clone, Default)]
+pub struct UiTheme(pub UiColors);
+
+impl Global for UiTheme {}
 
 /// The config read last, where it came from, and the system appearance it was resolved for.
 pub struct ConfigState {
@@ -222,6 +228,7 @@ pub fn install(cx: &mut App, config: Config, sources: Sources, dark: bool) {
             }
         }
     }
+    cx.set_global(UiTheme(colors.ui));
     cx.set_global(appearance);
     crate::keymap::install(cx, &config);
     cx.set_global(ConfigState {
@@ -397,6 +404,29 @@ mod tests {
             assert_eq!(side(cx), dark);
             set_dark(cx, false);
             assert_eq!(side(cx), light, "System follows macOS back to light");
+        });
+    }
+
+    #[gpui::test]
+    fn install_sets_the_theme_ui_beside_the_appearance(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        cx.update(|cx| {
+            install(
+                cx,
+                Config::default(),
+                Sources::for_home(dir.path(), None),
+                true,
+            );
+            let ui = &cx.global::<UiTheme>().0;
+            assert_eq!(ui.window, Some(sh1ft_config::Rgb(0x17, 0x16, 0x1d)));
+            assert_eq!(
+                crate::theme::current(cx).window,
+                crate::theme::hsla(Rgb {
+                    r: 0x17,
+                    g: 0x16,
+                    b: 0x1d
+                })
+            );
         });
     }
 

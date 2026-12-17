@@ -247,7 +247,7 @@ impl gpui::Render for Tooltip {
             .px(px(8.))
             .py(px(4.))
             .rounded(px(theme::RADIUS))
-            .bg(c.surface)
+            .bg(c.window)
             .border_1()
             .border_color(c.hairline)
             .text_size(px(theme::TEXT_XS))

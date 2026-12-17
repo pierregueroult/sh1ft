@@ -105,7 +105,7 @@ fn chip(c: &Chrome) -> Div {
         .h(px(theme::PANE_BAR - theme::GAP))
         .px(px(theme::ROW_INSET))
         .rounded(px(theme::CHIP_RADIUS))
-        .bg(c.card)
+        .bg(c.raised)
         .whitespace_nowrap()
 }
 

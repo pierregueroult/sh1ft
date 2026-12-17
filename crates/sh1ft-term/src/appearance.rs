@@ -67,7 +67,7 @@ impl Default for Appearance {
             font_size: 13.,
             line_height: 17.,
             padding: (0., 0.),
-            background: rgb(0x16181d),
+            background: rgb(0x1f1e27),
             foreground: rgb(0xd7dae0),
             cursor: None,
             selection_bg: rgb(0x2c3340),

@@ -150,6 +150,15 @@ default theme's: a theme's `ui` comes only from its own file, so a user theme (e
 `sh1ft-dark`) and the Catppuccin themes, which have no block, keep their chrome derived from
 their terminal colors. The settings' `colors` leave the theme's `ui` as it is.
 
+The derivation (`theme::chrome`), one role at a time, from the terminal background `bg` and
+foreground `fg`: `card` is `bg`; `window` is `bg` 4% toward black in dark, 6% in light (light
+when `bg` is brighter than `fg`); `raised`, `chip`, `hairline`, `divider`, `muted` and `faint`
+mix `bg` toward `fg` by 10, 5, 12, 8, 60 and 35%; `text` is `fg`; `accent`, `attention`,
+`success`, `danger` and `warm` are palette slots 4, 3, 2, 1 and 9; `added_bg` and `removed_bg`
+mix `bg` 15% toward slots 2 and 1; `shadow` is black at 50% in dark, 12% in light; `projects` are
+slots 2 to 6. `hover` is always derived (`bg` 6% toward `fg`). A `projects` list keeps its first
+six colors.
+
 `sh1ft-dark` and `sh1ft-light` carry a full `ui` block (a Rosé Pine-derived palette): their
 terminal background is `card`, the foreground `text`, the cursor `accent`, and each of palette
 slots 1-7 and 9-15 reads at 4.5:1 or more on `card`.

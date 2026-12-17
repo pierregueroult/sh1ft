@@ -130,7 +130,7 @@ fn task_row(
         .px(px(10.))
         .py(px(8.))
         .rounded(px(theme::RADIUS + 3.))
-        .when(selected, |card| card.bg(c.card_selected))
+        .when(selected, |card| card.bg(c.raised))
         .when(!selected, |card| card.hover(move |s| s.bg(hover)))
         .cursor_pointer()
         .on_click(cx.listener(move |w, _, window, cx| w.select_tab(id, window, cx)))

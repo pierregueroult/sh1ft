@@ -342,7 +342,7 @@ fn bar(
         .gap(px(BAR_GAP))
         .pl(px(BAR_PAD_LEFT))
         .pr(px(BAR_PAD_RIGHT))
-        .bg(c.glass)
+        .bg(c.card)
         .border_b_1()
         .border_color(c.hairline)
         .text_size(px(theme::TEXT_BODY))
