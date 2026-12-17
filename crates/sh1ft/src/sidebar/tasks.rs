@@ -9,8 +9,9 @@ use gpui::{
 };
 
 use super::{ATTENTION, SETTLED, SHELLS, WORKING, header, is_open, opens_by_default};
+use crate::keymap::KeymapView;
 use crate::sections::{self, RowState, TaskRow, TaskSections};
-use crate::theme::{self, Chrome};
+use crate::theme::{self, Chrome, KbdSize};
 use crate::window::WorkspaceWindow;
 use crate::workspace::{SidebarPrefs, Workspace};
 
@@ -47,6 +48,7 @@ pub(crate) fn drawn(ws: &Workspace, open: &SidebarPrefs) -> Vec<u64> {
 pub(super) fn tasks(
     ws: &Workspace,
     open: &SidebarPrefs,
+    keymap: &KeymapView,
     c: &Chrome,
     cx: &mut Context<WorkspaceWindow>,
 ) -> (Vec<AnyElement>, Vec<AnyElement>) {
@@ -74,7 +76,7 @@ pub(super) fn tasks(
             let Some(tab) = ws.tabs.iter().find(|t| t.id == id) else {
                 continue;
             };
-            let row = sections::task_row(ws, tab, now, home.as_deref());
+            let row = sections::task_row(ws, tab, now, home.as_deref(), keymap);
             // The finished agent whose diff the row opens.
             let done = sections::agent_pane(ws, tab)
                 .filter(|p| p.status.as_ref().is_some_and(|s| s.state == "done"))
@@ -143,7 +145,7 @@ fn task_row(
                     l.child(div().flex_none().text_color(state_color).child(row.state))
                 })
                 .children(done.map(|address| diff_control(address, id, c, cx)))
-                .children(row.key.map(|key| div().flex_none().child(key))),
+                .children(row.key.map(|key| theme::kbd(&key, KbdSize::Small, c))),
         )
         .child(
             div()

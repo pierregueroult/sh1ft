@@ -4,7 +4,8 @@
 use gpui::{Context, Hsla, IntoElement, ParentElement, SharedString, Styled, div, prelude::*, px};
 
 use crate::awake::Mode;
-use crate::theme::{self, Chrome};
+use crate::keymap::KeymapView;
+use crate::theme::{self, Chrome, KbdSize};
 use crate::window::WorkspaceWindow;
 use crate::workspace::{SidebarPrefs, Workspace};
 
@@ -34,6 +35,8 @@ pub(crate) struct SidebarInput<'a> {
     pub notice: Option<(SharedString, bool)>,
     /// Keep Awake's mode, and whether it holds sleep off now.
     pub awake: (Mode, bool),
+    /// The keys the rows and "New task" show.
+    pub keymap: &'a KeymapView,
 }
 
 /// Whether a section or folder is open: as last toggled, else `default`.
@@ -63,8 +66,9 @@ pub(crate) fn sidebar(input: SidebarInput, cx: &mut Context<WorkspaceWindow>) ->
         open,
         notice,
         awake,
+        keymap,
     } = input;
-    let (top, bottom) = tasks::tasks(workspace, open, &c, cx);
+    let (top, bottom) = tasks::tasks(workspace, open, keymap, &c, cx);
     let docked = !bottom.is_empty();
     // What needs you and the shells scroll at the top; what works and has settled is docked at
     // the bottom, above a hairline, and scrolls on its own when it grows.
@@ -110,7 +114,7 @@ pub(crate) fn sidebar(input: SidebarInput, cx: &mut Context<WorkspaceWindow>) ->
             .child(bottom)
         })
         .children(notice)
-        .child(footer(awake, &c, cx))
+        .child(footer(awake, keymap, &c, cx))
 }
 
 /// A column of headers and rows that scrolls when it runs out of room.
@@ -187,14 +191,19 @@ pub(super) fn chevron(open: bool, color: Hsla) -> impl IntoElement {
 }
 
 /// The new task button, as Dia's: an icon and a label, flush left.
-fn footer(awake: (Mode, bool), c: &Chrome, cx: &mut Context<WorkspaceWindow>) -> impl IntoElement {
+fn footer(
+    awake: (Mode, bool),
+    keymap: &KeymapView,
+    c: &Chrome,
+    cx: &mut Context<WorkspaceWindow>,
+) -> impl IntoElement {
     div()
         .flex_none()
         .p(px(theme::SIDEBAR_INSET))
         .flex()
         .flex_row()
         .gap(px(2.))
-        .child(new_tab(c, cx))
+        .child(new_tab(keymap.action_caps("new_tab"), c, cx))
         .child(keep_awake(awake, c, cx))
 }
 
@@ -256,7 +265,12 @@ impl gpui::Render for Tooltip {
     }
 }
 
-fn new_tab(c: &Chrome, cx: &mut Context<WorkspaceWindow>) -> impl IntoElement {
+/// "New task", with the caps of the key that runs it.
+fn new_tab(
+    caps: Option<Vec<String>>,
+    c: &Chrome,
+    cx: &mut Context<WorkspaceWindow>,
+) -> impl IntoElement {
     div().flex_1().child(
         div()
             .id("new-tab")
@@ -271,7 +285,8 @@ fn new_tab(c: &Chrome, cx: &mut Context<WorkspaceWindow>) -> impl IntoElement {
             .hover(|s| s.bg(c.hover).text_color(c.text))
             .cursor_pointer()
             .on_click(cx.listener(|w, _, window, cx| w.run_shell(None, window, cx)))
-            .child("+ New task"),
+            .child(div().flex_1().child("+ New task"))
+            .children(caps.map(|caps| theme::kbd(&caps, KbdSize::Small, c))),
     )
 }
 

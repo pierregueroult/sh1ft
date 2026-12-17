@@ -3,7 +3,9 @@
 
 use std::time::Duration;
 
-use gpui::{App, Div, Hsla, IntoElement, ParentElement, Rgba, SharedString, Styled, div, px};
+use gpui::{
+    App, Div, FontWeight, Hsla, IntoElement, ParentElement, Rgba, SharedString, Styled, div, px,
+};
 use sh1ft_config::UiColors;
 use sh1ft_term::{Appearance, Rgb};
 
@@ -275,9 +277,80 @@ pub fn chip(text: impl Into<SharedString>, color: Hsla) -> impl IntoElement {
         .child(text.into())
 }
 
+/// A key cap's size: `Small` in rows and buttons, `Large` in the palette.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KbdSize {
+    Small,
+    Large,
+}
+
+impl KbdSize {
+    /// The cap's minimum width and its height.
+    pub fn px(self) -> f32 {
+        match self {
+            KbdSize::Small => 16.,
+            KbdSize::Large => 18.,
+        }
+    }
+}
+
+/// A key cap's text size.
+const KBD_TEXT: f32 = 10.;
+
+/// One cap per part, side by side: `chip` fill, `hairline` border thicker at the bottom,
+/// `muted` text.
+pub fn kbd(parts: &[String], size: KbdSize, c: &Chrome) -> Div {
+    caps(parts, size, |cap| {
+        cap.bg(c.chip).border_color(c.hairline).text_color(c.muted)
+    })
+}
+
+/// Caps on the accent button: outlined in the button's text color, no fill.
+pub fn kbd_on_accent(parts: &[String], c: &Chrome) -> Div {
+    let ink = on_accent(c);
+    caps(parts, KbdSize::Small, |cap| {
+        cap.border_color(ink).text_color(ink)
+    })
+}
+
+fn caps(parts: &[String], size: KbdSize, paint: impl Fn(Div) -> Div) -> Div {
+    div()
+        .flex_none()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(2.))
+        .children(parts.iter().map(|part| paint(cap(part, size))))
+}
+
+fn cap(part: &str, size: KbdSize) -> Div {
+    div()
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .min_w(px(size.px()))
+        .h(px(size.px()))
+        .px(px(4.))
+        .border_1()
+        .border_b_2()
+        .rounded(px(4.))
+        .text_size(px(KBD_TEXT))
+        .line_height(px(KBD_TEXT + 2.))
+        .font_weight(FontWeight::MEDIUM)
+        .whitespace_nowrap()
+        .child(part.to_owned())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn key_caps_are_16_in_rows_and_18_in_the_palette() {
+        assert_eq!(KbdSize::Small.px(), 16.);
+        assert_eq!(KbdSize::Large.px(), 18.);
+    }
     use sh1ft_config::{Config, UiColors};
     use sh1ft_term::{Appearance, Rgb};
 

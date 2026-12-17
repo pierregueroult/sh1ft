@@ -2,7 +2,7 @@
 //! problems, filtered by a fuzzy query. In its `Add` mode, what `+ Add` puts in the task.
 
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use gpui::{Context, Div, div, prelude::*, px};
 use sh1ft_config::{BindAction, Problem, ThemeChoice};
@@ -12,7 +12,7 @@ use crate::diff::diff_target;
 use crate::fuzzy;
 use crate::keymap::{Command, KeymapView, command};
 use crate::panebar::bar_text;
-use crate::sections::{agent_pane, task_row};
+use crate::sections::{agent_pane, task_title};
 use crate::tab::Tab;
 use crate::theme::{self, Chrome};
 use crate::window::{RestorePane, WorkspaceWindow};
@@ -183,7 +183,6 @@ pub fn entries(
 /// What `+ Add` offers, in order: the diff of the selected task's agent (none without a
 /// terminal), nvim, a shell, then each pane of every other task. Read from the workspace alone.
 pub fn add_entries(ws: &Workspace, now_ms: u64) -> Vec<Entry> {
-    let home = std::env::var_os("HOME").map(PathBuf::from);
     let tab = ws.selected_tab();
     let diff = tab
         .and_then(|t| visible_terminal(ws, t))
@@ -195,7 +194,7 @@ pub fn add_entries(ws: &Workspace, now_ms: u64) -> Vec<Entry> {
             .iter()
             .filter(|other| other.id != here.id)
             .flat_map(|other| {
-                let task = task_row(ws, other, now_ms, home.as_deref()).title;
+                let task = task_title(ws, other);
                 // A diff pane moves with its terminal, never alone.
                 let terminals = other
                     .leaves()

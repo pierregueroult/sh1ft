@@ -99,9 +99,10 @@ Not covered yet: IME, grapheme clusters under mode 2027.
   "Needs you" and "Shells" on top, "Working" and "Settled" docked at the bottom, each folding
   (Settled folded by default; folding is saved in `ui.json`). A task goes where its most urgent
   agent goes, a shelved pane included; a task with no agent is a shell. A row has three lines:
-  the repository, the state and the task's `⌘<n>`; the title; the branch or folder, one fact
-  (`N panes`, `MR !N`) and the agent's name. A task keeps its number while it moves between
-  sections. `sidebar::drawn` lists the rows the sidebar draws, for tests: it and the render
+  the repository, the state and the key caps of the task's binding (`⌘` `1`, or `⌃` `A` `1` in
+  the prefix mode, as `KeymapView::caps` reads the keymap in force); the title; the branch or
+  folder, one fact (`N panes`, `MR !N`) and the agent's name. "New task" and `+ Add` show their
+  bindings' caps too (`theme::kbd`). A task keeps its number while it moves between sections. `sidebar::drawn` lists the rows the sidebar draws, for tests: it and the render
   walk the sections apart, and a unit test holds them together.
 - An agent done or failed while on another pane stays in attention until its pane is focused
   with the window in front (`Workspace::mark_seen`). While the window is away, macOS gets a

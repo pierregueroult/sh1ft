@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use sh1ft_hc::Status;
 
+use crate::keymap::KeymapView;
 use crate::sidebar::URGENCY;
 use crate::tab::Tab;
 use crate::workspace::{Pane, Workspace, display_title};
@@ -142,8 +143,9 @@ pub(crate) struct TaskRow {
     /// `Waiting <age>`, `Done`, `Failed`, else the agent's age; empty for a shell.
     pub state: String,
     pub state_kind: RowState,
-    /// `⌘<n>` for a task numbered 1 to 9.
-    pub key: Option<String>,
+    /// The caps of the key that goes to a task numbered 1 to 9: `⌘` `1`, or `⌃` `A` `1` in the
+    /// prefix mode.
+    pub key: Option<Vec<String>>,
     pub title: String,
     /// The branch, else the checkout's folder.
     pub place: String,
@@ -153,18 +155,20 @@ pub(crate) struct TaskRow {
     pub agent: Option<String>,
 }
 
-pub(crate) fn task_row(ws: &Workspace, tab: &Tab, now_ms: u64, home: Option<&Path>) -> TaskRow {
+pub(crate) fn task_row(
+    ws: &Workspace,
+    tab: &Tab,
+    now_ms: u64,
+    home: Option<&Path>,
+    keymap: &KeymapView,
+) -> TaskRow {
     let agent = agent_pane(ws, tab);
     let pane = agent.or_else(|| focused_terminal(ws, tab));
     let project = pane.and_then(|p| p.project.as_ref());
     let (state, state_kind) =
         agent.map_or((String::new(), RowState::Quiet), |p| row_state(p, now_ms));
     let status = agent.and_then(|p| p.status.as_ref());
-    let title = status
-        .map(|s| s.title.clone())
-        .filter(|t| !t.is_empty())
-        .or_else(|| pane.map(|p| display_title(p, None)))
-        .unwrap_or_default();
+    let title = title_of(agent, pane);
     let place = project.and_then(|p| p.branch.clone()).unwrap_or_else(|| {
         let folder = project
             .map(|p| p.checkout.as_path())
@@ -180,9 +184,7 @@ pub(crate) fn task_row(ws: &Workspace, tab: &Tab, now_ms: u64, home: Option<&Pat
         repo: project.map_or_else(|| "No project".into(), |p| repo_name(&p.repo, home)),
         state,
         state_kind,
-        key: (1..=9)
-            .contains(&tab.number)
-            .then(|| format!("⌘{}", tab.number)),
+        key: keymap.task_caps(tab.number),
         title,
         place,
         fact,
@@ -190,6 +192,21 @@ pub(crate) fn task_row(ws: &Workspace, tab: &Tab, now_ms: u64, home: Option<&Pat
             .map(|s| agent_name(&s.app))
             .filter(|name| !name.is_empty()),
     }
+}
+
+/// A task's title as its row shows it: what its agent works on, else its terminal's title.
+pub(crate) fn task_title(ws: &Workspace, tab: &Tab) -> String {
+    let agent = agent_pane(ws, tab);
+    title_of(agent, agent.or_else(|| focused_terminal(ws, tab)))
+}
+
+fn title_of(agent: Option<&Pane>, pane: Option<&Pane>) -> String {
+    agent
+        .and_then(|p| p.status.as_ref())
+        .map(|s| s.title.clone())
+        .filter(|t| !t.is_empty())
+        .or_else(|| pane.map(|p| display_title(p, None)))
+        .unwrap_or_default()
 }
 
 /// The terminal a task's row speaks for without an agent: the focused one; for a focused diff
@@ -603,6 +620,29 @@ mod tests {
         }
     }
 
+    fn keys() -> KeymapView {
+        KeymapView::from_config(&sh1ft_config::Config::default())
+    }
+
+    fn caps(parts: &[&str]) -> Vec<String> {
+        parts.iter().map(|p| (*p).to_owned()).collect()
+    }
+
+    /// The row's caps are the task's binding in the keyboard mode in force.
+    #[test]
+    fn a_row_shows_its_task_binding_as_caps() {
+        let mut ws = Workspace::default();
+        ws.apply(&CoreEvent::Snapshot(vec![terminal("a", None, None)]));
+        let prefix = KeymapView::from_config(&sh1ft_config::Config {
+            keymap: sh1ft_config::KeymapMode::Prefix,
+            ..sh1ft_config::Config::default()
+        });
+        assert_eq!(
+            task_row(&ws, &ws.tabs[0], 0, None, &prefix).key,
+            Some(caps(&["⌃", "A", "1"]))
+        );
+    }
+
     fn sorted(ws: &Workspace) -> [Vec<u64>; 4] {
         let s = task_sections(ws);
         [s.attention, s.shells, s.working, s.settled]
@@ -630,7 +670,7 @@ mod tests {
         ]));
         let (first, second) = (ws.tabs[0].id, ws.tabs[1].id);
         assert_eq!(sorted(&ws), [vec![], vec![first], vec![], vec![second]]);
-        let row = task_row(&ws, &ws.tabs[0], 0, None);
+        let row = task_row(&ws, &ws.tabs[0], 0, None, &keys());
         assert_eq!(row.state, "");
         assert_eq!(row.state_kind, RowState::Quiet);
         assert_eq!(row.agent, None);
@@ -652,10 +692,10 @@ mod tests {
             ..terminal("a", None, None)
         }]));
         ws.tabs[0].number = 2;
-        let row = task_row(&ws, &ws.tabs[0], now, None);
+        let row = task_row(&ws, &ws.tabs[0], now, None, &keys());
         assert_eq!(row.state, "Waiting 4m");
         assert_eq!(row.state_kind, RowState::Waiting);
-        assert_eq!(row.key.as_deref(), Some("⌘2"));
+        assert_eq!(row.key, Some(caps(&["⌘", "2"])));
         assert_eq!(row.title, "Fix the login");
         assert_eq!(row.agent.as_deref(), Some("Claude Code"));
     }
@@ -677,12 +717,12 @@ mod tests {
                 terminal: "b".into(),
                 status: Some(status(state)),
             });
-            let row = task_row(&ws, &ws.tabs[1], now, None);
+            let row = task_row(&ws, &ws.tabs[1], now, None, &keys());
             assert_eq!((row.state.as_str(), row.state_kind), (label, kind));
         }
         ws.panes[1].since = Some(now - 2 * 3_600_000);
         ws.panes[1].unseen = false;
-        let row = task_row(&ws, &ws.tabs[1], now, None);
+        let row = task_row(&ws, &ws.tabs[1], now, None, &keys());
         assert_eq!(
             (row.state.as_str(), row.state_kind),
             ("2h", RowState::Quiet)
@@ -702,12 +742,15 @@ mod tests {
         assert!(ws.minimize_focused());
         assert_eq!(ws.tabs[0].shelf.len(), 1);
         assert_eq!(
-            task_row(&ws, &ws.tabs[0], 0, None).fact.as_deref(),
+            task_row(&ws, &ws.tabs[0], 0, None, &keys()).fact.as_deref(),
             Some("3 panes")
         );
         let mut alone = Workspace::default();
         alone.apply(&CoreEvent::Snapshot(vec![terminal("a", None, None)]));
-        assert_eq!(task_row(&alone, &alone.tabs[0], 0, None).fact, None);
+        assert_eq!(
+            task_row(&alone, &alone.tabs[0], 0, None, &keys()).fact,
+            None
+        );
     }
 
     fn with_project(ws: &mut Workspace, address: &str, project: Project) {
@@ -733,12 +776,12 @@ mod tests {
             },
         );
         assert_eq!(
-            task_row(&ws, &ws.tabs[0], 0, None).fact.as_deref(),
+            task_row(&ws, &ws.tabs[0], 0, None, &keys()).fact.as_deref(),
             Some("2 panes")
         );
         ws.mrs
             .insert(("/w/vaulnaire-feat".into(), "feat/rooms".into()), 14);
-        let row = task_row(&ws, &ws.tabs[0], 0, None);
+        let row = task_row(&ws, &ws.tabs[0], 0, None, &keys());
         assert_eq!(row.fact.as_deref(), Some("MR !14"));
         assert_eq!(row.repo, "vaulnaire");
         assert_eq!(row.place, "feat/rooms");
@@ -751,7 +794,7 @@ mod tests {
                 branch: None,
             },
         );
-        let row = task_row(&ws, &ws.tabs[0], 0, None);
+        let row = task_row(&ws, &ws.tabs[0], 0, None, &keys());
         assert_eq!(row.place, "plain", "no branch: the checkout's folder");
     }
 
@@ -768,7 +811,7 @@ mod tests {
                 branch: Some("main".into()),
             },
         );
-        let row = task_row(&ws, &ws.tabs[0], 0, Some(Path::new("/Users/me")));
+        let row = task_row(&ws, &ws.tabs[0], 0, Some(Path::new("/Users/me")), &keys());
         assert_eq!(row.repo, "me");
     }
 
@@ -785,24 +828,28 @@ mod tests {
         ws.mrs
             .insert(("/w/vaulnaire".into(), "feat/rooms".into()), 14);
         assert_eq!(
-            task_row(&ws, &ws.tabs[0], 0, None).fact.as_deref(),
+            task_row(&ws, &ws.tabs[0], 0, None, &keys()).fact.as_deref(),
             Some("MR !14")
         );
         with_project(&mut ws, "a", on("fix/spa"));
-        assert_eq!(task_row(&ws, &ws.tabs[0], 0, None).fact, None);
+        assert_eq!(task_row(&ws, &ws.tabs[0], 0, None, &keys()).fact, None);
     }
 
     #[test]
     fn a_row_without_a_project_says_so() {
         let mut ws = Workspace::default();
         ws.apply(&CoreEvent::Snapshot(vec![terminal("a", None, None)]));
-        let row = task_row(&ws, &ws.tabs[0], 0, None);
+        let row = task_row(&ws, &ws.tabs[0], 0, None, &keys());
         assert_eq!(row.repo, "No project");
         assert_eq!(row.place, folder_label(None, None));
-        assert_eq!(row.key.as_deref(), Some("⌘1"), "numbered on arrival");
+        assert_eq!(row.key, Some(caps(&["⌘", "1"])), "numbered on arrival");
         for number in [0, 10] {
             ws.tabs[0].number = number;
-            assert_eq!(task_row(&ws, &ws.tabs[0], 0, None).key, None, "{number}");
+            assert_eq!(
+                task_row(&ws, &ws.tabs[0], 0, None, &keys()).key,
+                None,
+                "{number}"
+            );
         }
     }
 
@@ -826,7 +873,7 @@ mod tests {
             crate::diff::diff_leaf("a"),
             "the diff has the focus"
         );
-        let row = task_row(&ws, &ws.tabs[0], 0, None);
+        let row = task_row(&ws, &ws.tabs[0], 0, None, &keys());
         assert_eq!(row.repo, "proj");
         assert_eq!(row.title, "a");
         assert_eq!(row.place, "feat");

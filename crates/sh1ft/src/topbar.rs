@@ -7,7 +7,7 @@ use gpui::{Context, Div, MouseButton, Stateful, div, prelude::*, px};
 
 use crate::panebar::bar_text;
 use crate::sections::{Section, TaskRow, section, task_row};
-use crate::theme::{self, Chrome};
+use crate::theme::{self, Chrome, KbdSize};
 use crate::window::WorkspaceWindow;
 use crate::workspace::{Workspace, now_ms};
 
@@ -62,7 +62,7 @@ pub(crate) fn top_bar(w: &WorkspaceWindow, c: &Chrome, cx: &mut Context<Workspac
     let home = std::env::var_os("HOME").map(PathBuf::from);
     let title = ws
         .selected_tab()
-        .map(|tab| title_words(&task_row(ws, tab, now, home.as_deref())));
+        .map(|tab| title_words(&task_row(ws, tab, now, home.as_deref(), w.keymap())));
     let chips = chips(ws, now)
         .into_iter()
         .enumerate()
@@ -93,7 +93,7 @@ pub(crate) fn top_bar(w: &WorkspaceWindow, c: &Chrome, cx: &mut Context<Workspac
                 .gap(px(6.))
                 .children(chips),
         )
-        .child(add_button(c, cx))
+        .child(add_button(w.keymap().action_caps("add_pane"), c, cx))
 }
 
 fn chip(c: &Chrome) -> Div {
@@ -157,7 +157,12 @@ fn shelf_chip(
         .on_click(cx.listener(move |w, _, window, cx| w.restore_chip(i, window, cx)))
 }
 
-fn add_button(c: &Chrome, cx: &mut Context<WorkspaceWindow>) -> Stateful<Div> {
+/// `+ Add`, with the caps of the key that opens it.
+fn add_button(
+    caps: Option<Vec<String>>,
+    c: &Chrome,
+    cx: &mut Context<WorkspaceWindow>,
+) -> Stateful<Div> {
     let hover = c.hover;
     chip(c)
         .id("add-pane")
@@ -166,6 +171,7 @@ fn add_button(c: &Chrome, cx: &mut Context<WorkspaceWindow>) -> Stateful<Div> {
         .hover(move |d| d.bg(hover))
         .text_color(c.accent)
         .child("+ Add")
+        .children(caps.map(|caps| theme::kbd(&caps, KbdSize::Small, c)))
         .on_click(cx.listener(|w, _, _, cx| w.open_add_palette(cx)))
 }
 

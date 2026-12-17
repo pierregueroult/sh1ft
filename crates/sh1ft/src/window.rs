@@ -171,6 +171,8 @@ pub struct WorkspaceWindow {
     dragging: Option<DividerDrag>,
     /// The prefix machine; None in the default keyboard mode.
     prefix: Option<Prefix>,
+    /// The keys the chrome shows, in the keyboard mode in force.
+    keymap: KeymapView,
     /// A paste held for the user's answer, and the terminal it goes to.
     confirm: Option<(Entity<TerminalView>, String)>,
     /// The command palette or the config problems, while open.
@@ -336,6 +338,10 @@ impl WorkspaceWindow {
             prefix: cx
                 .try_global::<ConfigState>()
                 .and_then(|state| Prefix::for_config(&state.config)),
+            keymap: cx.try_global::<ConfigState>().map_or_else(
+                || KeymapView::from_config(&sh1ft_config::Config::default()),
+                |state| KeymapView::from_config(&state.config),
+            ),
         }
     }
 
@@ -499,6 +505,12 @@ impl WorkspaceWindow {
     /// Takes the keyboard mode from `config`: the prefix machine or none.
     pub fn set_keymap(&mut self, config: &sh1ft_config::Config) {
         self.prefix = Prefix::for_config(config);
+        self.keymap = KeymapView::from_config(config);
+    }
+
+    /// The keys the chrome shows, in the keyboard mode in force.
+    pub(crate) fn keymap(&self) -> &KeymapView {
+        &self.keymap
     }
 
     pub fn prefix_pending(&self) -> bool {
@@ -2006,6 +2018,7 @@ impl Render for WorkspaceWindow {
                     open: &self.workspace.sidebar,
                     notice,
                     awake: (self.workspace.awake, self.held.any()),
+                    keymap: &self.keymap,
                 },
                 cx,
             ))
