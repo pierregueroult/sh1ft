@@ -109,7 +109,7 @@ Durations and curves are the builder's starting values, tuned by eye on the real
 | Restore a chip | The reverse: from the chip's rect to its place in the split | 240 ms |
 | Fill, and back | The focused pane grows to the task's area; the others fly to the shelf as in minimize; back is the reverse | 240 ms |
 | Focus moves to another pane | The 1.5 px accent ring moves from one card to the other | 140 ms |
-| Palette opens | Opacity 0 to 1, scale 0.98 to 1; it closes at once | 120 ms |
+| Palette opens | Opacity 0 to 1, and 4 px down to its place (GPUI 0.2.2 cannot scale a `div`, only an `svg`); it closes at once | 120 ms |
 | A drop (gestures 1 and 2) | The panes move from their rects to the new layout, the dropped one from the preview's rect | 220 ms |
 
 Rules:
