@@ -56,7 +56,7 @@ the other adds the paragraph on `sh1ft run` to the same text once its syntax is 
     run through `sh -c` with the session's environment. https://code.claude.com/docs/en/hooks
   - Codex: `SessionStart` hook in `$CODEX_HOME/hooks.json` (default `~/.codex`), same matchers,
     plain stdout added as developer context, default limit about 2,500 tokens. Hooks are on by
-    default (`[features] hooks = false` turns them off; the settings row says so). A hook outside
+    default (`[features] hooks = false` turns them off; the settings row does not read it yet). A hook outside
     managed config runs only once the user trusts it in `/hooks`; trust is tied to the hook's
     hash, so a changed command must be trusted again. https://developers.openai.com/codex/hooks
   - Mistral Vibe: `session_start` hook in `~/.vibe/hooks.toml`, stdout must be JSON
