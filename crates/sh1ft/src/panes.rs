@@ -236,6 +236,7 @@ pub(crate) fn body(
             motion.flights.drive(&key, chip, instant, None);
         }
     }
+    motion.settle(instant);
     // A card coming in grows from the pane it split, or comes down from its chip.
     if let Some(arm) = arm {
         for (address, target) in &rects {
@@ -480,7 +481,7 @@ pub(crate) fn body(
         .on_drop::<RowDrag>(
             cx.listener(|w, drag: &RowDrag, window, cx| w.drop_dragged_row(drag, window, cx)),
         )
-        // Another task, or any change under Reduce motion, fades in instead of moving.
+        // Any change under Reduce motion fades in instead of moving.
         .with_animation(
             ElementId::NamedInteger("panes-in".into(), fade),
             Animation::new(Arm::FADE.dur).with_easing(gpui::ease_out_quint()),

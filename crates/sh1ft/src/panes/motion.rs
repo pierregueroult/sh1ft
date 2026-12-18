@@ -21,8 +21,8 @@ pub(crate) struct PaneMotion {
     armed: Option<Arm>,
     /// The tab drawn last frame: another one snaps in rather than moving.
     pub tab: Option<u64>,
-    /// Bumped for every change drawn as a fade instead of a movement: another task shown, or
-    /// any change under Reduce motion.
+    /// Bumped for every change drawn as a fade instead of a movement: any change under Reduce
+    /// motion.
     pub fade: u64,
     /// Cards that left the layout for the shelf, flying to their chip, by their pane.
     pub flights: Tracks<Rect>,
@@ -38,8 +38,7 @@ pub(crate) struct PaneMotion {
 }
 
 impl PaneMotion {
-    /// How many times the panes faded in at their place: once per change under Reduce motion,
-    /// and on each switch of task.
+    /// How many times the panes faded in at their place: once per change under Reduce motion.
     pub fn fades(&self) -> u64 {
         self.fade
     }
@@ -72,20 +71,23 @@ impl PaneMotion {
     }
 
     /// Starts a frame of `tab` with the motion armed for it: another tab than last frame's snaps
-    /// in and fades instead, its cards having no places to come from.
+    /// in, its cards having no places to come from.
     pub fn begin(&mut self, tab: u64, arm: Option<Arm>) -> Option<Arm> {
         if self.tab == Some(tab) {
             return arm;
         }
-        let first = self.tab.is_none();
         self.tab = Some(tab);
         self.cards.clear();
         self.flights.clear();
         self.entered.clear();
-        if !first {
-            self.fade += 1;
-        }
         None
+    }
+
+    /// Forgets the cards whose way in is over: a later move of theirs keeps them whole.
+    pub fn settle(&mut self, now: Instant) {
+        let cards = &self.cards;
+        self.entered
+            .retain(|leaf| cards.get(leaf).is_some_and(|card| card.running(now)));
     }
 
     /// Something still moves: the window asks for another frame only then.
@@ -206,7 +208,21 @@ mod tests {
         let fade = m.fade;
         assert_eq!(m.begin(2, Some(Arm::PANES)), None);
         assert!(m.cards.is_empty(), "the last tab's cards are forgotten");
-        assert_eq!(m.fade, fade + 1, "the new tab fades in");
+        assert_eq!(m.fade, fade, "another task shows at once, without a fade");
+    }
+
+    #[test]
+    fn a_card_that_came_in_moves_later_without_fading() {
+        let t0 = Instant::now();
+        let mut m = PaneMotion::default();
+        m.cards.enter("a", R, R, t0, Arm::PANES);
+        m.entered.insert("a".into());
+        assert!(m.opacity("a", t0) < 1., "a card on its way in fades in");
+        let t1 = t0 + Duration::from_secs(1);
+        m.settle(t1);
+        let moved = Rect { x: 50., ..R };
+        m.cards.drive("a", moved, t1, Some(Arm::PANES));
+        assert_eq!(m.opacity("a", t1), 1., "its later moves keep it whole");
     }
 
     #[test]

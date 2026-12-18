@@ -230,8 +230,10 @@ value toward a target that changes. `motion.rs` is that piece, in house, with no
   keeps its last size.
 - **Frames only while something runs.** The window asks `request_animation_frame` while a tween
   of the panes or the sidebar's slide runs, or a section folds, and not otherwise; the palette's
-  entry and the task fade are GPUI `with_animation`s, which ask for their own frames until they
-  end. An idle window renders only on input or output.
+  entry and the Reduce motion fade are GPUI `with_animation`s, which ask for their own frames
+  until they end. An idle window renders only on input or output.
+- **Another task snaps in.** Switching task shows its panes at once, without a fade (owner's
+  call: it added nothing). A card that came in fades in once; its later moves keep it whole.
 - **The shelf.** A minimized card flies to its chip in the top bar, whose rect is measured the
   next frame; the flight retargets to it, stays whole for the first half of its time and fades
   over the second, linear in time (`Tween::elapsed`), so it is seen arriving. The focus ring does
