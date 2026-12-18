@@ -39,8 +39,18 @@ The release pages show no year; 2026 follows from the Codex PR merge date (Octob
 
 ### Icons
 
-Each sidebar row shows its agent on a tile (`sections::agent_icon`, keyed on the OSC 7501 `app`
-through `sections::agent_name`):
+Every agent gets a generated face instead of its provider's logo (`face::face_of`), task rows
+and child agents alike: a background from ten colors tuned per theme (`Chrome::faces`), a light
+head tinted by its shape (circle, square, triangle pointing up, diamond: outlines kept apart so
+they still read at 18 px), two eyes (dots or dashes) and a mouth
+(smile, flat, small o). The parts come from FNV-1a over the terminal's name, else its address,
+then a small xorshift, so the same agent keeps its face across relaunches; nothing is stored or
+fetched. A shell (no status) keeps Phosphor `terminal-window` on a `raised` tile.
+
+The provider moves to a one-letter pip at the face's corner (`C` Claude Code, `X` Codex, `V`
+Vibe, `?` another agent, keyed on the OSC 7501 `app` through `sections::agent_icon`), and its
+full name to the hover and the pane's bar (`reviewer · Claude Code` for a terminal started with
+a name). The palette still shows the logos of `sections::agent_icon`:
 
 | Agent | Icon | Color |
 | --- | --- | --- |
@@ -60,7 +70,7 @@ The launcher's last row, "Start a task: <query>", opens a new task running `clau
 `vibe` (those found on the login shell's `PATH`) with the query as its prompt, or a plain shell
 when none is installed. `tab` on that row switches agent, `cmd-enter` runs it from anywhere in
 the list. The agent then reports its status through OSC 7501 like any other, and the row takes
-its icon from the table above. How it is launched and which queries are refused is in
+its face and pip as above. How it is launched and which queries are refused is in
 [config](config.md#actions).
 
 ## Agents can call sh1ft

@@ -160,12 +160,13 @@ task) stand.
 - **An opened child stays in the crew**, its face marked as open, instead of leaving the line.
 - **Faces:** every agent gets a generated face instead of its provider's logo, children and task
   rows alike (a shell keeps the shell tile). Style "little heads": a theme-tuned background colour,
-  a light head shape (circle, rounded square, triangle, tilted squircle), two eyes (dots or
+  a light head shape (circle, square, triangle, diamond, each with its own light tint, kept
+  apart so they read at sidebar size), two eyes (dots or
   dashes) and a mouth (smile, flat, small o), all drawn from a hash of the terminal's name when
   it has one, else its address, so the same agent always has the same face. Drawn by sh1ft, no
   file stored, no network.
-- **The provider moves:** a one-letter pip at the face's corner (`C` Claude Code, `X` Codex, `V`
-  Vibe, `?` another agent), the full name in the hover and in the pane header
+- **The provider moves:** the provider pip on the task tile and the waiting face; a crew face
+  shows it in its hover (`C` Claude Code, `X` Codex, `V` Vibe, `?` another agent), the full name in the hover and in the pane header
   (`reviewer · Claude Code`).
 - **Restraint:** the crew is one line whatever the number of children; the waiting line appears
   only when something waits.

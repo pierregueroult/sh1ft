@@ -20,6 +20,7 @@ use crate::topbar::{SIDEBAR_BUTTON, sidebar_button};
 use crate::window::WorkspaceWindow;
 use crate::workspace::{SidebarPrefs, Workspace};
 
+mod avatar;
 mod tasks;
 mod width;
 

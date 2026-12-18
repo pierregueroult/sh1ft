@@ -2242,11 +2242,10 @@ impl WorkspaceWindow {
         }
     }
 
-    /// Opens a child no pane shows beside its parent, in its task, selected and focused.
+    /// Brings a child in front: one no pane shows opens beside its parent, in its task, selected
+    /// and focused; an open one takes the focus.
     pub fn open_child(&mut self, address: &str, window: &mut Window, cx: &mut Context<Self>) {
-        self.select_with(window, cx, |ws| {
-            ws.open_child(address, true);
-        });
+        self.select_with(window, cx, |ws| ws.reveal(address));
     }
 
     /// Asks the core to kill a terminal; its pane goes on `finished`, a child's stays as a chip.

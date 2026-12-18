@@ -65,6 +65,8 @@ pub struct AttachRequest {
 pub struct TerminalInfo {
     pub address: String,
     pub name: Option<String>,
+    /// The program and arguments it was started with.
+    pub argv: Vec<String>,
     pub labels: std::collections::BTreeMap<String, String>,
     pub state: String,
     pub title: String,
@@ -82,6 +84,10 @@ pub struct TerminalInfo {
     pub foreground: Option<Foreground>,
     /// The terminal that started it, set once at start.
     pub parent: Option<String>,
+    /// When it started, ms since the epoch.
+    pub created_ms: Option<u64>,
+    /// When its program ended, ms since the epoch.
+    pub finished_ms: Option<u64>,
     /// It ends when its parent's program ends (started with a parent, without
     /// `outlive_parent`).
     pub die_with_parent: bool,

@@ -4,9 +4,10 @@ use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
-use gpui::Hsla;
+use gpui::{Hsla, SharedString};
 use sh1ft_hc::Status;
 
+use crate::diff::review::sanitize;
 use crate::keymap::KeymapView;
 use crate::sidebar::URGENCY;
 use crate::tab::Tab;
@@ -148,6 +149,29 @@ pub(crate) fn agent_pane<'a>(ws: &'a Workspace, tab: &Tab) -> Option<&'a Pane> {
     most_urgent(tab.leaves().into_iter().filter_map(|a| ws.pane(a)))
 }
 
+/// The task's own panes: its leaves that are not children opened beside their parent.
+fn own_panes<'a>(ws: &'a Workspace, tab: &Tab) -> Vec<&'a Pane> {
+    tab.leaves()
+        .into_iter()
+        .filter(|a| !ws.is_child(a))
+        .filter_map(|a| ws.pane(a))
+        .collect()
+}
+
+/// The pane a task's row speaks for: [`agent_pane`] among the task's own panes, never a child
+/// opened in it.
+pub(crate) fn own_agent<'a>(ws: &'a Workspace, tab: &Tab) -> Option<&'a Pane> {
+    most_urgent(own_panes(ws, tab).into_iter())
+}
+
+/// The task's own terminal without an agent: [`focused_terminal`] unless it is a child, else
+/// the task's first own terminal.
+pub(crate) fn own_terminal<'a>(ws: &'a Workspace, tab: &Tab) -> Option<&'a Pane> {
+    focused_terminal(ws, tab)
+        .filter(|p| !ws.is_child(&p.address))
+        .or_else(|| own_panes(ws, tab).into_iter().next())
+}
+
 /// Every task's children no pane shows, by task id, as [`Workspace::children_by_task`] reads
 /// them.
 pub(crate) type ChildrenByTask<'a> = HashMap<u64, Vec<&'a Pane>>;
@@ -181,8 +205,8 @@ pub(crate) fn hidden_child_waits(pane: &Pane) -> bool {
     pane.status.as_ref().is_some_and(|s| s.state == "blocked")
 }
 
-/// The pane a task's row speaks for, its blocked hidden child agents (in `children`) counted:
-/// [`agent_pane`] unless one of them is more urgent than every pane of the task.
+/// The pane whose state a task's row shows, its blocked hidden child agents (in `children`)
+/// counted: [`agent_pane`] unless one of them is more urgent than every pane of the task.
 fn row_agent<'a>(ws: &'a Workspace, tab: &Tab, children: &[&'a Pane]) -> Option<&'a Pane> {
     let blocked = children
         .iter()
@@ -220,22 +244,26 @@ fn urgency(pane: &Pane) -> (usize, usize) {
     (section_rank, state_rank)
 }
 
-/// What a task's children say under its row: the ones no pane of the task shows.
+/// What a task's children say under its row: the ones no pane of the task shows, and the ones
+/// opened as its panes.
 #[derive(Debug)]
 pub(crate) struct TaskChildren<'a> {
     /// Live child agents, most urgent first, in arrival order on a tie.
     pub agents: Vec<&'a Pane>,
-    /// Child agents whose program ended, whatever their exit code.
-    pub done: usize,
+    /// Child agents whose program ended, whatever their exit code, in arrival order: each
+    /// keeps its face.
+    pub done: Vec<&'a Pane>,
     /// Child commands, live or finished, in arrival order.
     pub commands: Vec<Chip>,
+    /// The children opened as panes of the task, by address.
+    pub open: Vec<&'a str>,
 }
 
-/// A child command as its chip shows it.
+/// A child command as the crew's bar shows it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Chip {
-    pub address: String,
-    /// Its program's name (`cargo`, `pnpm`), else its terminal's title, else its address.
+    pub address: SharedString,
+    /// Its program's name (`cargo`, `pnpm`), else its terminal's title, never its address.
     pub label: String,
     pub state: ChipState,
 }
@@ -245,21 +273,30 @@ pub(crate) enum ChipState {
     Running,
     /// Exited 0.
     Succeeded,
-    /// Exited non-zero, or ended without an exit code.
+    /// Exited non-zero.
     Failed,
+    /// Ended by a signal (its owner's or its parent's stop): no exit code. Not a failure.
+    Stopped,
 }
 
 /// A task's children no pane shows (`children`), sorted into agents, ended agents and
 /// commands.
+#[cfg(test)]
 pub(crate) fn task_children<'a>(children: &[&'a Pane]) -> TaskChildren<'a> {
+    task_children_in(children, &[])
+}
+
+/// [`task_children`] over the hidden children and the ones `open` as panes of the task.
+pub(crate) fn task_children_in<'a>(children: &[&'a Pane], open: &[&'a Pane]) -> TaskChildren<'a> {
     let mut out = TaskChildren {
         agents: Vec::new(),
-        done: 0,
+        done: Vec::new(),
         commands: Vec::new(),
+        open: open.iter().map(|p| p.address.as_str()).collect(),
     };
-    for &child in children {
+    for &child in children.iter().chain(open) {
         match (child.agent, child.finished) {
-            (true, true) => out.done += 1,
+            (true, true) => out.done.push(child),
             (true, false) => out.agents.push(child),
             (false, _) => out.commands.push(chip(child)),
         }
@@ -268,20 +305,41 @@ pub(crate) fn task_children<'a>(children: &[&'a Pane]) -> TaskChildren<'a> {
     out
 }
 
-fn chip(pane: &Pane) -> Chip {
-    let label = [pane.program.as_deref(), Some(pane.title.as_str())]
+/// The shells a command may be wrapped in (`sh -c "cargo test"`): their name says nothing.
+const WRAPPERS: [&str; 5] = ["sh", "bash", "zsh", "fish", "dash"];
+
+/// What a command is called: while it runs, its program in front, else the one it was started
+/// with; once finished, the one it was started with first (what was last in front may be a
+/// passing helper), unless that is a wrapping shell and a program was seen in front; else its
+/// terminal's title; `command` when it has none.
+fn command_name(pane: &Pane) -> &str {
+    let program = pane.program.as_deref().filter(|p| !p.is_empty());
+    let launched = pane.launched.as_deref();
+    let wrapped = launched.is_some_and(|l| WRAPPERS.contains(&l)) && program.is_some();
+    let names = if pane.finished && !wrapped {
+        [launched, program]
+    } else {
+        [program, launched]
+    };
+    names
         .into_iter()
+        .chain([Some(pane.title.as_str())])
         .flatten()
         .find(|l| !l.is_empty())
-        .unwrap_or(&pane.address);
+        .unwrap_or("command")
+}
+
+/// A child command's [`Chip`].
+pub(crate) fn chip(pane: &Pane) -> Chip {
     let state = match (pane.finished, pane.exit_code) {
         (false, _) => ChipState::Running,
         (true, Some(0)) => ChipState::Succeeded,
-        (true, _) => ChipState::Failed,
+        (true, Some(_)) => ChipState::Failed,
+        (true, None) => ChipState::Stopped,
     };
     Chip {
-        address: pane.address.clone(),
-        label: label.to_owned(),
+        address: SharedString::from(pane.address.clone()),
+        label: command_name(pane).to_owned(),
         state,
     }
 }
@@ -315,6 +373,8 @@ pub(crate) struct TaskRow {
     /// The agent's name, as [`agent_name`] spells it.
     pub agent: Option<String>,
     pub agent_icon: AgentIcon,
+    /// What the agent's face is drawn from ([`face_seed`]); empty without an agent.
+    pub seed: String,
     /// What the project's color keys on, the same in the sidebar and the top bar: the git folder
     /// every worktree of the repository shares, the folder outside git, the cwd without a
     /// project, else empty. Read from [`Project::repo`], found when the cwd changes: no disk, no
@@ -332,9 +392,9 @@ pub(crate) fn task_row(
     task_row_in(ws, tab, &ws.children_of(tab.id), now_ms, home, keymap)
 }
 
-/// [`task_row`] with the task's children no pane shows already read. A blocked one speaks for
-/// the row's state, title and agent when no pane of the task is as urgent; the project stays
-/// the task's own.
+/// [`task_row`] with the task's children no pane shows already read. The row speaks for the
+/// task's own agent ([`own_agent`]); blocked children, hidden or opened, only set its state
+/// (`1 child waiting`) when no own pane is as urgent, and never its title, face or provider.
 pub(crate) fn task_row_in(
     ws: &Workspace,
     tab: &Tab,
@@ -343,13 +403,18 @@ pub(crate) fn task_row_in(
     home: Option<&Path>,
     keymap: &KeymapView,
 ) -> TaskRow {
-    let agent = row_agent(ws, tab, children);
-    let pane = agent_pane(ws, tab).or_else(|| focused_terminal(ws, tab));
+    let own = own_agent(ws, tab);
+    let pane = own.or_else(|| own_terminal(ws, tab));
     let project = pane.and_then(|p| p.project.as_ref());
-    let (state, state_kind) =
-        agent.map_or((String::new(), RowState::Quiet), |p| row_state(p, now_ms));
-    let status = agent.and_then(|p| p.status.as_ref());
-    let title = title_of(agent, agent.or(pane));
+    let (state, state_kind) = match row_agent(ws, tab, children) {
+        Some(p) if ws.is_child(&p.address) => {
+            (children_waiting(ws, tab, children), RowState::Waiting)
+        }
+        Some(p) => row_state(p, now_ms),
+        None => (String::new(), RowState::Quiet),
+    };
+    let status = own.and_then(|p| p.status.as_ref());
+    let title = title_of(own, pane);
     let place = project.and_then(|p| p.branch.clone()).unwrap_or_else(|| {
         let folder = project
             .map(|p| p.checkout.as_path())
@@ -372,6 +437,7 @@ pub(crate) fn task_row_in(
             .map(|s| agent_name(&s.app))
             .filter(|name| !name.is_empty()),
         agent_icon: agent_icon(status.map(|s| s.app.as_str())),
+        seed: own.map(face_seed).unwrap_or_default().to_owned(),
         project_key: project
             .map(|p| p.repo.as_path())
             .or_else(|| pane.and_then(|p| p.cwd.as_deref()))
@@ -383,17 +449,46 @@ pub(crate) fn task_row_in(
 /// The merge request recorded this session for the checkout and branch of the terminal a
 /// task's row speaks for, by its number.
 pub(crate) fn recorded_mr(ws: &Workspace, tab: &Tab) -> Option<u64> {
-    let pane = agent_pane(ws, tab).or_else(|| focused_terminal(ws, tab))?;
+    let pane = own_agent(ws, tab).or_else(|| own_terminal(ws, tab))?;
     let project = pane.project.as_ref()?;
     ws.mrs
         .get(&(project.checkout.clone(), project.branch.clone()?))
         .copied()
 }
 
-/// A task's title as its row shows it: what its agent works on, else its terminal's title.
+/// A task's title as its row shows it: what its own agent works on, else its terminal's title.
+/// A child never renames its task.
 pub(crate) fn task_title(ws: &Workspace, tab: &Tab) -> String {
-    let agent = row_agent(ws, tab, &ws.children_of(tab.id));
-    title_of(agent, agent.or_else(|| focused_terminal(ws, tab)))
+    let agent = own_agent(ws, tab);
+    title_of(agent, agent.or_else(|| own_terminal(ws, tab)))
+}
+
+/// How many live child agents wait for the user, the hidden ones (`children`) and the ones
+/// opened in the task, as a row's state says it.
+fn children_waiting(ws: &Workspace, tab: &Tab, children: &[&Pane]) -> String {
+    let opened = tab
+        .leaves()
+        .into_iter()
+        .filter(|a| ws.is_child(a))
+        .filter_map(|a| ws.pane(a));
+    let n = children
+        .iter()
+        .copied()
+        .chain(opened)
+        .filter(|p| p.agent && !p.finished && hidden_child_waits(p))
+        .count();
+    match n {
+        1 => "1 child waiting".into(),
+        n => format!("{n} children waiting"),
+    }
+}
+
+/// What an agent's face is drawn from: its terminal's name when it has one, else its address.
+pub(crate) fn face_seed(pane: &Pane) -> &str {
+    pane.name
+        .as_deref()
+        .filter(|n| !n.is_empty())
+        .unwrap_or(&pane.address)
 }
 
 fn title_of(agent: Option<&Pane>, pane: Option<&Pane>) -> String {
@@ -437,6 +532,25 @@ fn row_state(pane: &Pane, now_ms: u64) -> (String, RowState) {
         Some("done") if pane.unseen => ("Done".into(), RowState::Done),
         Some("error") if pane.unseen => ("Failed".into(), RowState::Failed),
         _ => (ago.unwrap_or_default(), RowState::Quiet),
+    }
+}
+
+/// A label from a terminal (a title, a name, a program) as one line: without its control
+/// characters, a tab read as a space.
+pub(crate) fn clean(label: &str) -> String {
+    sanitize(label).replace('\t', " ")
+}
+
+/// The most characters a label from a terminal shows before it is cut short.
+const LABEL_MAX: usize = 16;
+
+/// A label from a terminal as the sidebar and a pane's bar show it: [`clean`], cut short past
+/// [`LABEL_MAX`] characters.
+pub(crate) fn short_label(label: &str) -> String {
+    let label = clean(label);
+    match label.char_indices().nth(LABEL_MAX) {
+        Some((cut, _)) => format!("{}…", &label[..cut]),
+        None => label,
     }
 }
 
@@ -984,7 +1098,7 @@ mod tests {
 
     fn chip(address: &str, label: &str, state: ChipState) -> Chip {
         Chip {
-            address: address.into(),
+            address: address.to_owned().into(),
             label: label.into(),
             state,
         }
@@ -1006,7 +1120,7 @@ mod tests {
         let children = task_children(&ws.children_of(ws.tabs[0].id));
         assert_eq!(addresses(&children.agents), ["b"]);
         assert!(children.commands.is_empty(), "{:?}", children.commands);
-        assert_eq!(children.done, 0);
+        assert!(children.done.is_empty());
     }
 
     #[test]
@@ -1120,7 +1234,7 @@ mod tests {
     }
 
     #[test]
-    fn finished_child_agents_fold_into_done() {
+    fn finished_child_agents_are_kept_apart() {
         let mut ws = Workspace::default();
         ws.apply(&CoreEvent::Snapshot(vec![terminal("a", None, None)]));
         for (address, exit_code) in [("b", Some(0)), ("c", Some(1))] {
@@ -1131,7 +1245,7 @@ mod tests {
             });
         }
         let children = task_children(&ws.children_of(ws.tabs[0].id));
-        assert_eq!(children.done, 2);
+        assert_eq!(addresses(&children.done), ["b", "c"]);
         assert!(children.agents.is_empty());
         assert!(children.commands.is_empty(), "{:?}", children.commands);
         let id = ws.tabs[0].id;
@@ -1145,7 +1259,7 @@ mod tests {
     }
 
     #[test]
-    fn an_opened_child_is_no_longer_listed() {
+    fn an_opened_child_stays_in_the_crew_marked_open() {
         let mut ws = Workspace::default();
         ws.apply(&CoreEvent::Snapshot(vec![terminal("a", None, None)]));
         ws.apply(&CoreEvent::Created(child("b", "a", Some("blocked"))));
@@ -1157,10 +1271,22 @@ mod tests {
         assert!(ws.open_child("c", true));
         let tab = &ws.tabs[0];
         assert_eq!(tab.visible(), ["a", "c", "b"], "each right of its parent");
-        let children = task_children(&ws.children_of(tab.id));
-        assert!(children.agents.is_empty());
-        assert!(children.commands.is_empty(), "{:?}", children.commands);
+        assert!(
+            ws.children_of(tab.id).is_empty(),
+            "no longer hidden children"
+        );
+        let open = ws.open_children(tab);
+        assert_eq!(addresses(&open), ["b", "c"], "in arrival order");
+        let children = task_children_in(&ws.children_of(tab.id), &open);
+        assert_eq!(addresses(&children.agents), ["b"]);
+        assert_eq!(children.open, ["b", "c"]);
+        assert_eq!(children.commands, [chip("c", "cargo", ChipState::Running)]);
         assert_eq!(waiting_in(&ws, tab.id).as_deref(), Some("b"), "as a pane");
+        assert!(
+            ws.open_children(&ws.tabs[0])
+                .iter()
+                .all(|p| p.address != "a")
+        );
     }
 
     #[test]
@@ -1236,44 +1362,76 @@ mod tests {
     }
 
     #[test]
-    fn a_blocked_hidden_child_speaks_for_its_row() {
+    fn a_command_ended_by_a_signal_is_stopped() {
         let mut ws = Workspace::default();
-        ws.apply(&CoreEvent::Snapshot(vec![TerminalInfo {
-            status: Some(Status {
-                title: "parent work".into(),
-                ..status("working")
-            }),
-            ..terminal("a", None, None)
-        }]));
-        ws.apply(&CoreEvent::Created(child("b", "a", Some("working"))));
-        let row = task_row(&ws, &ws.tabs[0], 0, None, &keys());
+        ws.apply(&CoreEvent::Snapshot(vec![terminal("a", None, None)]));
+        for (address, program) in [("b", "cargo"), ("c", "pnpm"), ("d", "make")] {
+            ws.apply(&CoreEvent::Created(TerminalInfo {
+                foreground: running(program),
+                ..child(address, "a", None)
+            }));
+        }
+        for (address, exit_code) in [("b", None), ("c", Some(2)), ("d", Some(0))] {
+            ws.apply(&CoreEvent::Finished {
+                terminal: address.into(),
+                exit_code,
+            });
+        }
+        // A finished record read later says the same.
+        ws.apply(&CoreEvent::Created(TerminalInfo {
+            state: "finished".into(),
+            exit_code: None,
+            foreground: running("vite"),
+            ..child("e", "a", None)
+        }));
         assert_eq!(
-            row.title, "parent work",
-            "a working child leaves the row alone"
+            task_children(&ws.children_of(ws.tabs[0].id)).commands,
+            [
+                chip("b", "cargo", ChipState::Stopped),
+                chip("c", "pnpm", ChipState::Failed),
+                chip("d", "make", ChipState::Succeeded),
+                chip("e", "vite", ChipState::Stopped),
+            ]
         );
-        assert_eq!(row.state_kind, RowState::Quiet);
-        ws.apply(&CoreEvent::Status {
+    }
+
+    #[test]
+    fn a_command_is_named_by_its_program() {
+        let mut ws = Workspace::default();
+        ws.apply(&CoreEvent::Snapshot(vec![terminal("a", None, None)]));
+        ws.apply(&CoreEvent::Created(TerminalInfo {
+            argv: vec!["/usr/bin/make".into(), "test".into()],
+            ..child("b", "a", None)
+        }));
+        ws.apply(&CoreEvent::Finished {
             terminal: "b".into(),
-            status: Some(Status {
-                title: "child asks".into(),
-                ..status("blocked")
-            }),
+            exit_code: Some(0),
         });
-        let row = task_row(&ws, &ws.tabs[0], 0, None, &keys());
-        assert_eq!(row.state_kind, RowState::Waiting);
-        assert!(row.state.starts_with("Waiting"), "{}", row.state);
-        assert_eq!(row.title, "child asks");
-        assert_eq!(task_title(&ws, &ws.tabs[0]), "child asks");
-        // The task's own pane waiting too goes first.
-        ws.apply(&CoreEvent::Status {
-            terminal: "a".into(),
-            status: Some(Status {
-                title: "parent asks".into(),
-                ..status("blocked")
-            }),
+        ws.apply(&CoreEvent::Created(TerminalInfo {
+            argv: vec!["sh".into(), "-c".into(), "cargo test".into()],
+            foreground: running("cargo"),
+            ..child("c", "a", None)
+        }));
+        ws.apply(&CoreEvent::Created(child("d", "a", None)));
+        ws.apply(&CoreEvent::Created(TerminalInfo {
+            argv: vec!["/bin/bash".into(), "-c".into(), "cargo test".into()],
+            foreground: running("cargo"),
+            ..child("e", "a", None)
+        }));
+        ws.apply(&CoreEvent::Finished {
+            terminal: "e".into(),
+            exit_code: Some(0),
         });
-        let row = task_row(&ws, &ws.tabs[0], 0, None, &keys());
-        assert_eq!(row.title, "parent asks");
+        let labels: Vec<String> = task_children(&ws.children_of(ws.tabs[0].id))
+            .commands
+            .into_iter()
+            .map(|c| c.label)
+            .collect();
+        assert_eq!(
+            labels,
+            ["make", "cargo", "command", "cargo"],
+            "never an address, never the shell that wrapped it"
+        );
     }
 
     /// The workspace's tabs, merged into the first one: `a` stays, the others join it.

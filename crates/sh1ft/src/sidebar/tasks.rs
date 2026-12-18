@@ -9,20 +9,23 @@ use gpui::{
     canvas, div, point, prelude::*, px,
 };
 
+use super::avatar;
 use super::{
     ATTENTION, HEADER_PAD_X, RowBounds, SETTLED, SHELLS, SidebarMotion, WORKING, folding, header,
     header_row, icon, is_open, opens_by_default,
 };
-use crate::diff::review::sanitize;
+use crate::face::face_of;
 use crate::keymap::KeymapView;
 use crate::layout::Rect;
 use crate::panes::{Ghost, RowDrag};
 use crate::sections::{
-    self, AgentIcon, Chip, ChipState, RowState, TaskChildren, TaskRow, TaskSections,
+    self, AgentIcon, Chip, ChipState, RowState, TaskChildren, TaskRow, TaskSections, clean,
+    short_label,
 };
 use crate::theme::{self, Chrome, KbdSize};
+use crate::topbar::Tooltip;
 use crate::window::WorkspaceWindow;
-use crate::workspace::{Pane, SidebarPrefs, Workspace, display_title};
+use crate::workspace::{Pane, SidebarPrefs, Workspace, is_agent_program};
 
 /// A row's padding above and below; its sides take `theme::ROW_INSET`.
 const ROW_PAD_Y: f32 = 8.;
@@ -34,24 +37,35 @@ const TILE: f32 = 24.;
 const TILE_ICON: f32 = 14.;
 /// The space between a section's rows.
 const ROWS_GAP: f32 = 2.;
-/// A task row's height before it is measured, children block left out.
+/// A task row's height before it is measured, its waiting and crew lines left out.
 const ROW_GUESS: f32 = 64.;
 
-/// The child agents a row lists before it folds the rest into `+ N more`.
-const AGENT_LINES: usize = 3;
-/// What the row's lines leave of the sidebar's width: its insets, the row's, the tile and the
-/// gap beside it.
-const LINES_INSET: f32 = 2. * theme::SIDEBAR_INSET + 2. * theme::ROW_INSET + TILE + ROW_GAP;
-/// A chip, as its width is told before drawing: its padding on each side, its glyph with the
-/// gap after it (one [`CHIP_GAP`]), each character of its label at the small text's average advance, the gap
-/// between two chips, and the `+N` that ends a folded line.
-const CHIP_PAD_X: f32 = 5.;
-const CHIP_GLYPH: f32 = 12.;
-const CHIP_CHAR: f32 = 6.;
-const CHIP_GAP: f32 = 4.;
-const CHIP_MORE: f32 = 28.;
-/// A chip's label past this many characters is cut short.
-const CHIP_LABEL_MAX: usize = 16;
+/// A face in the crew, the ring that tells its state, and how much each face hides of the one
+/// before it.
+const FACE: f32 = 20.;
+const RING: f32 = 1.5;
+const FACE_OVERLAP: f32 = 6.;
+/// The faces the crew shows before `+N`, in a sidebar at least the default width, and under it.
+const FACES_WIDE: usize = 5;
+const FACES_NARROW: usize = 3;
+/// A finished agent's face.
+const FADED: f32 = 0.45;
+/// The open mark at a face's corner.
+const OPEN_MARK: f32 = 6.;
+/// The waiting line's face, with its provider's pip.
+const WAIT_FACE: f32 = 18.;
+/// The commands' bar: its widest and narrowest, its height, the gap between two cells.
+const BAR_WIDTH: f32 = 92.;
+const BAR_MIN: f32 = 28.;
+const BAR_HEIGHT: f32 = 6.;
+const CELL_GAP: f32 = 2.;
+/// The crew line's gap between faces, label and commands; inside the label and the counts.
+const CREW_GAP: f32 = 8.;
+const WORD_GAP: f32 = 4.;
+/// The counts' text size under the bar.
+const COUNTS_TEXT: f32 = 10.;
+/// GPUI's default font, which the sidebar's text is set in: what the crew line measures with.
+const UI_FONT: &str = ".SystemUIFont";
 
 /// The sections in drawn order: key, label, their tasks.
 fn sections(s: &TaskSections) -> [(&'static str, &'static str, &[u64]); 4] {
@@ -136,6 +150,9 @@ pub(super) fn tasks(
     let (mut top, mut bottom) = (Vec::new(), Vec::new());
     // Read once for every row: asking per task walks every terminal each time.
     let children = ws.children_by_task();
+    // The key that reaches what waits, shown on a waiting line.
+    let wait_caps = keymap.action_caps("next_waiting").filter(|_| caps);
+    let measure = measurer(cx);
     for (key, label, ids) in sections(&sections::task_sections_in(ws, &children)) {
         if !listed(key, ids) {
             continue;
@@ -171,17 +188,17 @@ pub(super) fn tasks(
                 row.key = None;
             }
             // The finished agent whose diff the row opens.
-            let done = sections::agent_pane(ws, tab)
+            let done = sections::own_agent(ws, tab)
                 .filter(|p| p.status.as_ref().is_some_and(|s| s.state == "done"))
                 .map(|p| p.address.clone());
-            let measure = rows_measured.clone();
+            let bounds = rows_measured.clone();
             let selected = ws.selected == Some(id);
-            let family = sections::task_children(kids);
-            let under = children_block(&family, now, width, c, cx);
+            let family = sections::task_children_in(kids, &ws.open_children(tab));
+            let under = children_block(&family, width, wait_caps.as_deref(), &measure, c, cx);
             full += row_h(id);
             rows.push(
                 task_row(id, row, selected, done, under, mono.clone(), c, cx)
-                    .child(measured(id, measure))
+                    .child(measured(id, bounds))
                     .into_any_element(),
             );
         }
@@ -255,45 +272,14 @@ fn task_row(
         RowState::Quiet => c.muted,
     };
     let hover = c.hover;
-    div()
-        .id(("task", id))
-        .relative()
-        .flex_none()
+    // What the drag's ghost shows, read before the row's lines take the title.
+    let (glyph, title) = (row.agent_icon.path(), row.title.clone());
+    let head = div()
         .flex()
         .flex_row()
         .items_start()
         .gap(px(ROW_GAP))
-        .px(px(theme::ROW_INSET))
-        .py(px(ROW_PAD_Y))
-        .rounded(px(theme::RADIUS))
-        .when(selected, |card| {
-            card.bg(c.card).shadow(vec![BoxShadow {
-                color: c.shadow,
-                offset: point(px(0.), px(1.)),
-                blur_radius: px(1.),
-                spread_radius: px(0.),
-            }])
-        })
-        .when(!selected, |card| card.hover(move |s| s.bg(hover)))
-        .cursor_pointer()
-        .on_click(cx.listener(move |w, _, window, cx| w.select_tab(id, window, cx)))
-        // Another task's row drags into the split; a click still selects it.
-        .when(!selected, |card| {
-            let (glyph, title, c) = (
-                row.agent_icon.path(),
-                SharedString::from(row.title.clone()),
-                *c,
-            );
-            card.on_drag(RowDrag { task: id }, move |_, at, _, cx| {
-                cx.new(|_| Ghost {
-                    icon: glyph,
-                    title: title.clone(),
-                    at,
-                    c,
-                })
-            })
-        })
-        .child(agent_tile(row.agent_icon, c))
+        .child(agent_tile(&row, c))
         .child(
             div()
                 .flex_1()
@@ -335,9 +321,43 @@ fn task_row(
                         .child(place(row.place, mono))
                         .children(row.fact.map(|fact| div().flex_none().child(fact)))
                         .children(done.map(|address| diff_control(address, id, c, cx))),
-                )
-                .children(children),
-        )
+                ),
+        );
+    div()
+        .id(("task", id))
+        .relative()
+        .flex_none()
+        .flex()
+        .flex_col()
+        .gap(px(ROW_GAP / 2.))
+        .px(px(theme::ROW_INSET))
+        .py(px(ROW_PAD_Y))
+        .rounded(px(theme::RADIUS))
+        .when(selected, |card| {
+            card.bg(c.card).shadow(vec![BoxShadow {
+                color: c.shadow,
+                offset: point(px(0.), px(1.)),
+                blur_radius: px(1.),
+                spread_radius: px(0.),
+            }])
+        })
+        .when(!selected, |card| card.hover(move |s| s.bg(hover)))
+        .cursor_pointer()
+        .on_click(cx.listener(move |w, _, window, cx| w.select_tab(id, window, cx)))
+        // Another task's row drags into the split; a click still selects it.
+        .when(!selected, |card| {
+            let (title, c) = (SharedString::from(title), *c);
+            card.on_drag(RowDrag { task: id }, move |_, at, _, cx| {
+                cx.new(|_| Ghost {
+                    icon: glyph,
+                    title: title.clone(),
+                    at,
+                    c,
+                })
+            })
+        })
+        .child(head)
+        .children(children)
 }
 
 /// Records a row's bounds at each prepaint, for the folds.
@@ -358,163 +378,223 @@ fn measured(id: u64, rows: RowBounds) -> impl IntoElement {
     .size_full()
 }
 
-/// What a row lists of its children under its lines, in order.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum ChildLine {
-    /// A live child agent's line, by its address.
-    Agent(String),
-    /// The live child agents past [`AGENT_LINES`].
-    More(usize),
-    /// The child agents whose program ended.
-    Done(usize),
+/// A child in the crew: its terminal and the address a click opens, whether its program ended,
+/// whether a pane shows it.
+#[derive(Debug, Clone)]
+pub(super) struct Member<'k> {
+    pub pane: &'k Pane,
+    pub address: SharedString,
+    pub finished: bool,
+    pub open: bool,
 }
 
-/// The lines a row lists for its child agents: the most urgent [`AGENT_LINES`], then how many
-/// more live ones, then how many ended.
-pub(super) fn child_lines(children: &TaskChildren) -> Vec<ChildLine> {
-    let mut out: Vec<ChildLine> = children
-        .agents
-        .iter()
-        .take(AGENT_LINES)
-        .map(|p| ChildLine::Agent(p.address.clone()))
-        .collect();
-    let more = children.agents.len().saturating_sub(AGENT_LINES);
-    if more > 0 {
-        out.push(ChildLine::More(more));
-    }
-    if children.done > 0 {
-        out.push(ChildLine::Done(children.done));
-    }
-    out
+/// What the crew line says of a task's children: its agents' faces (the live ones most urgent
+/// first, then the finished ones), how many wait, its commands' cells, how many failed.
+#[derive(Debug)]
+pub(super) struct Crew<'k> {
+    pub faces: Vec<Member<'k>>,
+    pub waiting: usize,
+    pub commands: &'k [Chip],
+    pub failed: usize,
 }
 
-/// A label from the terminal (a title, a program's name) on one line: without its control
-/// characters, a tab read as a space.
-fn clean(label: &str) -> String {
-    sanitize(label).replace('\t', " ")
-}
-
-/// A chip's label as drawn: [`clean`], cut short past [`CHIP_LABEL_MAX`] characters.
-fn chip_label(label: &str) -> String {
-    let label = clean(label);
-    match label.char_indices().nth(CHIP_LABEL_MAX) {
-        Some((cut, _)) => format!("{}…", &label[..cut]),
-        None => label,
+impl Crew<'_> {
+    /// `N agents`: the live ones and the finished ones.
+    pub(super) fn agents(&self) -> usize {
+        self.faces.len()
     }
 }
 
-fn chip_width(chip: &Chip) -> f32 {
-    let chars = chip_label(&chip.label).chars().count() as f32;
-    2. * CHIP_PAD_X + CHIP_GLYPH + chars * CHIP_CHAR
+pub(super) fn crew<'k, 'a: 'k>(kids: &'k TaskChildren<'a>) -> Crew<'k> {
+    let member = |pane: &'a Pane| Member {
+        pane,
+        address: SharedString::from(pane.address.clone()),
+        finished: pane.finished,
+        open: kids.open.contains(&pane.address.as_str()),
+    };
+    Crew {
+        faces: kids
+            .agents
+            .iter()
+            .chain(&kids.done)
+            .map(|p| member(p))
+            .collect(),
+        waiting: kids
+            .agents
+            .iter()
+            .filter(|p| sections::hidden_child_waits(p))
+            .count(),
+        commands: &kids.commands,
+        failed: kids
+            .commands
+            .iter()
+            .filter(|c| c.state == ChipState::Failed)
+            .count(),
+    }
 }
 
-/// How many of `chips` fit on one line in a sidebar `width` wide, and how many fold into the
-/// `+N` that ends it.
-pub(super) fn chips_shown(chips: &[Chip], width: f32) -> (usize, usize) {
-    let room = width - LINES_INSET;
-    let widths: Vec<f32> = chips.iter().map(chip_width).collect();
-    let gaps = CHIP_GAP * widths.len().saturating_sub(1) as f32;
-    if widths.iter().sum::<f32>() + gaps <= room {
-        return (chips.len(), 0);
-    }
-    let mut used = CHIP_MORE;
-    let mut shown = 0;
-    for w in widths {
-        used += CHIP_GAP + w;
-        if used > room {
-            break;
-        }
-        shown += 1;
-    }
-    (shown, chips.len() - shown)
-}
-
-/// A child agent's line, as drawn: `<agent> · <title>` on the left, `<state> <age>` on the
-/// right, in the attention colour while it waits.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct AgentLine {
+/// The line a row shows while a child agent no pane shows waits: the most urgent one, its name
+/// and what it asks, and how many more wait.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct WaitingLine<'k> {
+    pub pane: &'k Pane,
     pub name: String,
-    pub state: String,
-    pub waiting: bool,
+    pub title: String,
+    pub more: usize,
 }
 
-pub(super) fn agent_line(pane: &Pane, now_ms: u64) -> AgentLine {
-    let status = pane.status.as_ref();
-    let agent = status
+pub(super) fn waiting_line<'k>(kids: &TaskChildren<'k>) -> Option<WaitingLine<'k>> {
+    let mut waiting =
+        kids.agents.iter().copied().filter(|p| {
+            sections::hidden_child_waits(p) && !kids.open.contains(&p.address.as_str())
+        });
+    let pane = waiting.next()?;
+    let title = pane
+        .status
+        .as_ref()
+        .map(|s| {
+            if s.title.is_empty() {
+                sections::state_label(s)
+            } else {
+                s.title.clone()
+            }
+        })
+        .unwrap_or_default();
+    Some(WaitingLine {
+        pane,
+        name: child_name(pane),
+        title: short_label(&title),
+        more: waiting.count(),
+    })
+}
+
+/// A child agent's name as the sidebar shows it: the one it was started with, else its
+/// provider's, cut short.
+pub(super) fn child_name(pane: &Pane) -> String {
+    match pane.name.as_deref().filter(|n| !n.is_empty()) {
+        Some(name) => short_label(name),
+        None => short_label(&provider_name(pane)),
+    }
+}
+
+/// Which agent a child runs: its status's `app`, else the agent program in front or the one
+/// it was started with.
+fn provider_app(pane: &Pane) -> Option<&str> {
+    pane.status
+        .as_ref()
         .map(|s| s.app.as_str())
-        .or(pane.program.as_deref())
-        .map(sections::agent_name)
-        .filter(|n| !n.is_empty())
-        .unwrap_or_else(|| "Agent".into());
-    let title = status
-        .map(|s| s.title.clone())
-        .filter(|t| !t.is_empty())
-        .unwrap_or_else(|| display_title(pane, None));
+        .filter(|app| !app.is_empty())
+        .or_else(|| {
+            [pane.program.as_deref(), pane.launched.as_deref()]
+                .into_iter()
+                .flatten()
+                .find(|p| is_agent_program(p))
+        })
+}
+
+fn provider_name(pane: &Pane) -> String {
+    provider_app(pane).map_or_else(|| "Agent".into(), sections::agent_name)
+}
+
+/// The provider's pip for a child agent; an agent sh1ft cannot name gets `?`.
+fn provider(pane: &Pane) -> AgentIcon {
+    match provider_app(pane) {
+        Some(app) => sections::agent_icon(Some(app)),
+        None => AgentIcon::Other,
+    }
+}
+
+/// What hovering a face says: name, provider, state and age.
+fn face_tip(pane: &Pane, now_ms: u64) -> String {
+    let state = if pane.finished {
+        "Ended".to_owned()
+    } else {
+        pane.status
+            .as_ref()
+            .map_or_else(|| "Starting".into(), sections::state_label)
+    };
     let age = pane
         .since
         .map(|since| sections::age(Duration::from_millis(now_ms.saturating_sub(since))));
-    let state = [status.map(sections::state_label), age]
-        .into_iter()
-        .flatten()
-        .collect::<Vec<_>>()
-        .join(" ");
-    AgentLine {
-        name: clean(&format!("{agent} · {title}")),
-        state,
-        waiting: sections::hidden_child_waits(pane),
+    let mut tip = format!(
+        "{} · {} · {}",
+        child_name(pane),
+        clean(&provider_name(pane)),
+        clean(&state)
+    );
+    if let Some(age) = age {
+        tip.push(' ');
+        tip.push_str(&age);
     }
+    tip
 }
 
-/// What a row shows under its lines for its children no pane shows: its agent lines, then one
-/// line of chips for its commands. None without any.
+/// What hovering a command's cell says: its program, how it ended, and since when (its start
+/// while it runs, its end once finished).
+fn cell_tip(pane: &Pane, now_ms: u64) -> String {
+    let chip = sections::chip(pane);
+    let state = match chip.state {
+        ChipState::Running => "Running",
+        ChipState::Succeeded => "Done",
+        ChipState::Failed => "Failed",
+        ChipState::Stopped => "Stopped",
+    };
+    let since = if pane.finished {
+        pane.finished_ms
+    } else {
+        pane.created_ms
+    };
+    let mut tip = format!("{} · {state}", short_label(&chip.label));
+    if let Some(since) = since {
+        tip.push(' ');
+        tip.push_str(&sections::age(Duration::from_millis(
+            now_ms.saturating_sub(since),
+        )));
+    }
+    tip
+}
+
+/// What a row shows under its lines for its children: the waiting line while a hidden child
+/// agent waits, then the crew line. None without any child.
 fn children_block(
-    children: &TaskChildren,
-    now_ms: u64,
+    kids: &TaskChildren,
     width: f32,
+    wait_caps: Option<&[String]>,
+    measure: Measure,
     c: &Chrome,
     cx: &mut Context<WorkspaceWindow>,
 ) -> Option<AnyElement> {
-    let lines = child_lines(children);
-    if lines.is_empty() && children.commands.is_empty() {
+    let crew = crew(kids);
+    if crew.agents() == 0 && crew.commands.is_empty() {
         return None;
     }
-    let mut items: Vec<AnyElement> = Vec::new();
-    for line in lines {
-        items.push(match line {
-            ChildLine::Agent(address) => {
-                let Some(pane) = children.agents.iter().find(|p| p.address == address) else {
-                    continue;
-                };
-                agent_row(pane, now_ms, c, cx).into_any_element()
-            }
-            ChildLine::More(n) => {
-                // A click opens the first agent the lines left out.
-                let first = children.agents.get(AGENT_LINES).map(|p| p.address.clone());
-                fold_line("child-more", format!("+ {n} more"), first, c, cx).into_any_element()
-            }
-            ChildLine::Done(n) => {
-                fold_line("child-done", format!("+ {n} done"), None, c, cx).into_any_element()
-            }
-        });
-    }
-    if !children.commands.is_empty() {
-        items.push(chip_line(&children.commands, width, c, cx).into_any_element());
-    }
+    let shown = if width >= theme::SIDEBAR_WIDTH {
+        FACES_WIDE
+    } else {
+        FACES_NARROW
+    };
+    // The row's room inside the sidebar's and the row's insets.
+    let room = width - 2. * (theme::SIDEBAR_INSET + theme::ROW_INSET);
+    let drawn = crew.agents().min(shown);
+    let slots = drawn + usize::from(crew.agents() > drawn);
+    let fit = fit_crew(room, &crew, slots, measure);
     Some(
         div()
             .flex()
             .flex_col()
-            .gap(px(LINE_GAP))
+            .gap(px(LINE_GAP * 2.))
             .text_size(px(theme::TEXT_XS))
             .text_color(c.muted)
-            .children(items)
+            .children(waiting_line(kids).map(|w| waiting_row(w, wait_caps, c, cx)))
+            .child(crew_line(&crew, drawn, &fit, c, cx))
             .into_any_element(),
     )
 }
 
-/// A click that opens child `address` beside its parent, and leaves the row's own click alone.
+/// A click that brings child `address` in front: opens it beside its parent, or focuses its
+/// pane when open; the row's own click is left alone.
 fn opens_child(
-    address: String,
+    address: SharedString,
     cx: &mut Context<WorkspaceWindow>,
 ) -> impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static {
     cx.listener(move |w, _, window, cx| {
@@ -523,111 +603,440 @@ fn opens_child(
     })
 }
 
-/// `↳ <agent> · <title>`, then its state and age.
-fn agent_row(
-    pane: &Pane,
-    now_ms: u64,
+/// The tooltip of child `address`, read when hovered: `tip` over its pane, as the window has it
+/// then.
+fn child_tooltip(
+    address: SharedString,
+    tip: fn(&Pane, u64) -> String,
+    cx: &mut Context<WorkspaceWindow>,
+) -> impl Fn(&mut gpui::Window, &mut gpui::App) -> gpui::AnyView + 'static {
+    let window = cx.entity().downgrade();
+    move |_, cx| {
+        let text = window
+            .upgrade()
+            .and_then(|w| {
+                w.read(cx)
+                    .workspace()
+                    .pane(&address)
+                    .map(|p| tip(p, crate::workspace::now_ms()))
+            })
+            .unwrap_or_else(|| address.to_string());
+        cx.new(|_| Tooltip::new(text, None)).into()
+    }
+}
+
+/// `<face> <name> <what it asks> +N waiting … Open <caps>`, in the attention colour: the caps
+/// of `next_waiting`, the key that reaches it.
+fn waiting_row(
+    w: WaitingLine,
+    caps: Option<&[String]>,
     c: &Chrome,
     cx: &mut Context<WorkspaceWindow>,
 ) -> impl IntoElement {
-    let line_text = agent_line(pane, now_ms);
-    let state_color = if line_text.waiting {
-        c.attention
-    } else {
-        c.muted
-    };
-    let hover = c.hover;
+    let address = SharedString::from(w.pane.address.clone());
+    let mut tint = c.attention;
+    tint.a = 0.14;
     line()
-        .id(SharedString::from(format!("child:{}", pane.address)))
-        .px(px(4.))
-        .rounded(px(4.))
-        .hover(move |s| s.bg(hover))
+        .id("waiting")
+        .h(px(22.))
+        .px(px(6.))
+        .rounded(px(6.))
+        .bg(tint)
         .cursor_pointer()
-        .on_click(opens_child(pane.address.clone(), cx))
-        .child(div().flex_none().child("↳"))
-        .child(text(line_text.name).text_color(c.text))
-        .when(!line_text.state.is_empty(), |l| {
+        .on_click(opens_child(address, cx))
+        .child(avatar::face_with_pip(
+            face_of(sections::face_seed(w.pane)),
+            WAIT_FACE,
+            WAIT_FACE / 2.,
+            provider(w.pane),
+            c,
+        ))
+        .child(
+            div()
+                .flex_none()
+                .text_color(c.text)
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(w.name),
+        )
+        .child(text(w.title))
+        .when(w.more > 0, |l| {
             l.child(
                 div()
                     .flex_none()
-                    .text_color(state_color)
-                    .child(line_text.state),
+                    .text_color(c.attention)
+                    .child(format!("+{} waiting", w.more)),
+            )
+        })
+        .child(
+            div()
+                .flex_none()
+                .text_color(c.attention)
+                .font_weight(FontWeight::SEMIBOLD)
+                .child("Open"),
+        )
+        .children(caps.map(|caps| theme::kbd(caps, KbdSize::Small, c)))
+}
+
+/// How wide a stack of `n` crew faces is: one face, then each next one a face less the overlap
+/// further. Each face sits at its own offset, so the stack never reaches into the label.
+pub(super) fn stack_width(n: usize) -> f32 {
+    let side = FACE + 2. * RING;
+    match n {
+        0 => 0.,
+        n => side + (n - 1) as f32 * (side - FACE_OVERLAP),
+    }
+}
+
+/// Where the `at`-th face of a stack starts.
+fn stack_offset(at: usize) -> f32 {
+    at as f32 * (FACE + 2. * RING - FACE_OVERLAP)
+}
+
+/// What a text is wide: `(text, size, semibold)` to its width in pixels.
+type Measure<'m> = &'m dyn Fn(&str, f32, bool) -> f32;
+
+/// Measures text as the sidebar sets it: each character's advance in the UI font (resolved as
+/// GPUI resolves it to draw, its fallbacks included), plus a pixel of slack each side. A
+/// character the font lacks counts six tenths of the size.
+fn measurer(cx: &gpui::App) -> impl Fn(&str, f32, bool) -> f32 + use<> {
+    let system = cx.text_system().clone();
+    let regular = system.resolve_font(&gpui::font(UI_FONT));
+    let semibold = system.resolve_font(&gpui::Font {
+        weight: FontWeight::SEMIBOLD,
+        ..gpui::font(UI_FONT)
+    });
+    move |text: &str, size: f32, bold: bool| {
+        let font = if bold { semibold } else { regular };
+        let width: f32 = text
+            .chars()
+            .map(|ch| {
+                system
+                    .advance(font, px(size), ch)
+                    .map_or(0.6 * size, |a| f32::from(a.width))
+            })
+            .sum();
+        width + 2.
+    }
+}
+
+/// What the commands' counts say under the bar: `N cmd · K failed`, `K failed`, or `N cmd`
+/// when none failed.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) enum Counts {
+    Both,
+    Failed,
+    Cmd,
+}
+
+/// How the crew line shares its row: whether `N agents` shows, the commands' width, their
+/// counts.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct CrewFit {
+    pub agents_word: bool,
+    pub bar: f32,
+    pub counts: Counts,
+}
+
+/// `· K waiting` after `N agents`, `K waiting` alone.
+fn waiting_words(waiting: usize, after_agents: bool) -> String {
+    if after_agents {
+        format!("· {waiting} waiting")
+    } else {
+        format!("{waiting} waiting")
+    }
+}
+
+/// Shares `room` between the crew's faces (`slots` of them, `+N` counted), its label and its
+/// commands. The faces and the label come first: the bar takes what is left, up to
+/// [`BAR_WIDTH`], with the longest counts that fit under it. Short of [`BAR_MIN`], `N agents`
+/// goes before anything else; `K waiting` always stays. Words are dropped whole, never cut.
+pub(super) fn fit_crew(room: f32, crew: &Crew, slots: usize, measure: Measure) -> CrewFit {
+    let agents = crew.agents();
+    let stack = stack_width(slots);
+    let cmd = format!("{} cmd", crew.commands.len());
+    let forms: &[(Counts, f32)] = &if crew.failed > 0 {
+        let failed = format!("{} failed", crew.failed);
+        vec![
+            (
+                Counts::Both,
+                measure(&cmd, COUNTS_TEXT, false)
+                    + WORD_GAP
+                    + measure(&format!("· {failed}"), COUNTS_TEXT, false),
+            ),
+            (Counts::Failed, measure(&failed, COUNTS_TEXT, false)),
+        ]
+    } else {
+        vec![(Counts::Cmd, measure(&cmd, COUNTS_TEXT, false))]
+    };
+    let shortest = forms[forms.len() - 1].0;
+    let label = |agents_word: bool| {
+        let words = (agents_word && agents > 0)
+            .then(|| measure(&count(agents, "agent", "agents"), theme::TEXT_XS, false));
+        let waiting = (crew.waiting > 0).then(|| {
+            measure(
+                &waiting_words(crew.waiting, words.is_some()),
+                theme::TEXT_XS,
+                true,
+            )
+        });
+        match (words, waiting) {
+            (Some(a), Some(w)) => Some(a + WORD_GAP + w),
+            (a, w) => a.or(w),
+        }
+    };
+    for agents_word in [agents > 0, false] {
+        let parts = [(agents > 0).then_some(stack), label(agents_word)];
+        let used: f32 = parts.iter().flatten().map(|w| w + CREW_GAP).sum();
+        if crew.commands.is_empty() {
+            if used - CREW_GAP <= room || !agents_word {
+                return CrewFit {
+                    agents_word,
+                    bar: 0.,
+                    counts: shortest,
+                };
+            }
+            continue;
+        }
+        let bar = (room - used).min(BAR_WIDTH);
+        if bar < BAR_MIN {
+            continue;
+        }
+        if let Some(&(counts, _)) = forms.iter().find(|(_, width)| *width <= bar) {
+            return CrewFit {
+                agents_word,
+                bar,
+                counts,
+            };
+        }
+    }
+    let narrowest = forms[forms.len() - 1].1;
+    CrewFit {
+        agents_word: false,
+        bar: BAR_MIN.max(narrowest),
+        counts: shortest,
+    }
+}
+
+/// The crew: the agents' faces stacked, `N agents · K waiting`, then the commands' bar with
+/// `N cmd · K failed` under it.
+fn crew_line(
+    crew: &Crew,
+    drawn: usize,
+    fit: &CrewFit,
+    c: &Chrome,
+    cx: &mut Context<WorkspaceWindow>,
+) -> impl IntoElement {
+    let agents = crew.agents();
+    let more = agents - drawn;
+    let faces: Vec<AnyElement> = crew
+        .faces
+        .iter()
+        .take(drawn)
+        .enumerate()
+        .map(|(i, m)| crew_face(m, i, c, cx).into_any_element())
+        .collect();
+    let side = FACE + 2. * RING;
+    line()
+        .h(px(24.))
+        .gap(px(8.))
+        .when(agents > 0, |l| {
+            l.child(
+                div()
+                    .relative()
+                    .flex_none()
+                    .w(px(stack_width(drawn + usize::from(more > 0))))
+                    .h(px(side))
+                    .children(faces)
+                    .when(more > 0, |f| {
+                        f.child(
+                            div()
+                                .absolute()
+                                .left(px(stack_offset(drawn)))
+                                .size(px(side))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded_full()
+                                .bg(c.raised)
+                                .text_size(px(9.))
+                                .child(format!("+{more}")),
+                        )
+                    }),
+            )
+        })
+        .when(fit.agents_word || crew.waiting > 0, |l| {
+            l.child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .flex_row()
+                    .gap(px(WORD_GAP))
+                    .whitespace_nowrap()
+                    .when(fit.agents_word, |t| {
+                        t.child(count(agents, "agent", "agents"))
+                    })
+                    .when(crew.waiting > 0, |t| {
+                        t.child(
+                            div()
+                                .text_color(c.attention)
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(waiting_words(crew.waiting, fit.agents_word)),
+                        )
+                    }),
+            )
+        })
+        .when(!crew.commands.is_empty(), |l| {
+            l.child(div().flex_1()).child(command_bar(crew, fit, c, cx))
+        })
+}
+
+/// `1 agent`, `3 agents`.
+fn count(n: usize, one: &str, many: &str) -> String {
+    format!("{n} {}", if n == 1 { one } else { many })
+}
+
+/// One face of the crew, at its offset in the stack: ringed in the attention colour when
+/// blocked, in the accent while working, no ring otherwise (the border stays, clear, so every
+/// face has the same size and no seam shows on a hovered row); faded once its program ended; a
+/// dot at its corner while a pane shows it.
+fn crew_face(
+    m: &Member,
+    at: usize,
+    c: &Chrome,
+    cx: &mut Context<WorkspaceWindow>,
+) -> impl IntoElement {
+    let state = m.pane.status.as_ref().map(|s| s.state.as_str());
+    let ring = match state {
+        _ if m.finished => gpui::transparent_black(),
+        Some("blocked") => c.attention,
+        Some("working") => c.accent,
+        _ => gpui::transparent_black(),
+    };
+    div()
+        .id(("face", at))
+        .absolute()
+        .left(px(stack_offset(at)))
+        .size(px(FACE + 2. * RING))
+        .rounded_full()
+        .border(px(RING))
+        .border_color(ring)
+        .when(m.finished, |f| f.opacity(FADED))
+        .cursor_pointer()
+        .tooltip(child_tooltip(m.address.clone(), face_tip, cx))
+        .on_click(opens_child(m.address.clone(), cx))
+        .child(avatar::face(
+            face_of(sections::face_seed(m.pane)),
+            FACE,
+            FACE / 2.,
+            c,
+        ))
+        .when(m.open, |f| {
+            f.child(
+                div()
+                    .absolute()
+                    .right(px(-2.))
+                    .bottom(px(-2.))
+                    .size(px(OPEN_MARK))
+                    .rounded_full()
+                    .bg(c.accent),
             )
         })
 }
 
-/// `+ N more`, opening `opens` on a click, or `+ N done`.
-fn fold_line(
-    id: &'static str,
-    label: String,
-    opens: Option<String>,
+/// The commands' bar, one cell per command in arrival order, with `N cmd · K failed` under it.
+fn command_bar(
+    crew: &Crew,
+    fit: &CrewFit,
     c: &Chrome,
     cx: &mut Context<WorkspaceWindow>,
 ) -> impl IntoElement {
-    let hover = c.hover;
-    let line = line().id(id).px(px(4.)).rounded(px(4.)).child(label);
-    match opens {
-        Some(address) => line
-            .hover(move |s| s.bg(hover))
-            .cursor_pointer()
-            .on_click(opens_child(address, cx)),
-        None => line,
-    }
-}
-
-/// One line of chips, `●` running, `✓` succeeded, `✗` failed, then `+N` past what fits.
-fn chip_line(
-    chips: &[Chip],
-    width: f32,
-    c: &Chrome,
-    cx: &mut Context<WorkspaceWindow>,
-) -> impl IntoElement {
-    let (shown, more) = chips_shown(chips, width);
-    let drawn: Vec<AnyElement> = chips
+    let cells: Vec<AnyElement> = crew
+        .commands
         .iter()
-        .take(shown)
-        .map(|chip| command_chip(chip, c, cx).into_any_element())
+        .enumerate()
+        .map(|(at, chip)| command_cell(chip, at, c, cx).into_any_element())
         .collect();
-    line()
-        .gap(px(CHIP_GAP))
-        .overflow_hidden()
-        .children(drawn)
-        .when(more > 0, |l| {
-            l.child(div().flex_none().child(format!("+{more}")))
-        })
-}
-
-fn command_chip(chip: &Chip, c: &Chrome, cx: &mut Context<WorkspaceWindow>) -> impl IntoElement {
-    let (glyph, color) = match chip.state {
-        ChipState::Running => ("●", c.muted),
-        ChipState::Succeeded => ("✓", c.muted),
-        ChipState::Failed => ("✗", c.danger),
-    };
-    let hover = c.hover;
-    let running = chip.state == ChipState::Running;
+    let cmd = format!("{} cmd", crew.commands.len());
+    let failed = |words: String| div().text_color(c.danger).child(words);
+    // The bar gives way first when the measure was short: the faces and the label never do.
     div()
-        .id(SharedString::from(format!("chip:{}", chip.address)))
-        .flex_none()
+        .flex_shrink()
+        .min_w_0()
+        .w(px(fit.bar))
+        .overflow_hidden()
         .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(CHIP_GAP))
-        .px(px(CHIP_PAD_X))
-        .rounded(px(4.))
-        .bg(c.raised)
-        .text_color(color)
-        .child(glyph)
-        .child(chip_label(&chip.label))
+        .flex_col()
+        .items_end()
+        .gap(px(3.))
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .flex_row()
+                .gap(px(CELL_GAP))
+                .h(px(BAR_HEIGHT))
+                .overflow_hidden()
+                .children(cells),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .gap(px(WORD_GAP))
+                .whitespace_nowrap()
+                .text_size(px(COUNTS_TEXT))
+                .map(|t| match fit.counts {
+                    Counts::Both => t
+                        .child(cmd)
+                        .child(failed(format!("· {} failed", crew.failed))),
+                    Counts::Failed => t.child(failed(format!("{} failed", crew.failed))),
+                    Counts::Cmd => t.child(cmd),
+                }),
+        )
+}
+
+/// A command's cell: accent while it runs, green when it succeeded, the error colour when it
+/// failed, neutral when stopped.
+fn command_cell(
+    chip: &Chip,
+    at: usize,
+    c: &Chrome,
+    cx: &mut Context<WorkspaceWindow>,
+) -> impl IntoElement {
+    let color = match chip.state {
+        ChipState::Running => c.accent,
+        ChipState::Succeeded => c.success,
+        ChipState::Failed => c.danger,
+        ChipState::Stopped => c.faint,
+    };
+    let address = chip.address.clone();
+    div()
+        .id(("cell", at))
+        .flex_1()
+        .min_w(px(2.))
+        .h_full()
+        .rounded(px(2.))
+        .bg(color)
+        .tooltip(child_tooltip(address.clone(), cell_tip, cx))
         // A finished command has nothing left to show.
-        .when(running, |d| {
-            d.hover(move |s| s.bg(hover))
-                .cursor_pointer()
-                .on_click(opens_child(chip.address.clone(), cx))
+        .when(chip.state == ChipState::Running, |d| {
+            d.cursor_pointer().on_click(opens_child(address, cx))
         })
 }
 
-/// The agent's icon on a `raised` tile, a shell's terminal without one.
-fn agent_tile(agent: AgentIcon, c: &Chrome) -> impl IntoElement {
+/// The row's tile: the agent's face with its provider's pip, a shell's terminal on a `raised`
+/// tile without one.
+fn agent_tile(row: &TaskRow, c: &Chrome) -> AnyElement {
+    if row.agent_icon != AgentIcon::Shell {
+        return avatar::face_with_pip(
+            face_of(&row.seed),
+            TILE,
+            theme::CHIP_RADIUS,
+            row.agent_icon,
+            c,
+        )
+        .into_any_element();
+    }
     div()
         .flex_none()
         .flex()
@@ -636,7 +1045,12 @@ fn agent_tile(agent: AgentIcon, c: &Chrome) -> impl IntoElement {
         .size(px(TILE))
         .rounded(px(theme::CHIP_RADIUS))
         .bg(c.raised)
-        .child(icon(agent.path(), TILE_ICON, agent.color(c)))
+        .child(icon(
+            row.agent_icon.path(),
+            TILE_ICON,
+            row.agent_icon.color(c),
+        ))
+        .into_any_element()
 }
 
 /// The branch or folder, in the terminal's font, cut short to leave room for the rest.
@@ -696,12 +1110,15 @@ mod tests {
     use sh1ft_hc::{CoreEvent, Status, TerminalInfo};
 
     use super::{
-        ChildLine, agent_line, child_lines, chips_shown, drawn, empty_shown, folds, listed,
-        sections, shown,
+        BAR_MIN, BAR_WIDTH, Counts, CrewFit, FACE, FACE_OVERLAP, RING, cell_tip, child_name, crew,
+        drawn, empty_shown, fit_crew, folds, listed, sections, short_label, shown, stack_width,
+        waiting_line,
     };
-    use crate::sections::{Chip, ChipState, task_children, task_sections};
+    use crate::keymap::KeymapView;
+    use crate::sections::{
+        AgentIcon, ChipState, RowState, task_children, task_row, task_sections, task_title,
+    };
     use crate::sidebar::{ATTENTION, SETTLED, SHELLS, WORKING, opens_by_default};
-    use crate::theme::SIDEBAR_WIDTH;
     use crate::workspace::{SidebarPrefs, Workspace};
 
     #[test]
@@ -791,81 +1208,254 @@ mod tests {
         })
     }
 
-    #[test]
-    fn child_lines_show_at_most_three_agents() {
+    /// `a` with child agents `b` working, `c` blocked and `d` finished, then commands `e`
+    /// running, `f` succeeded, `g` failed and `h` stopped.
+    fn crew_of_four() -> Workspace {
         let mut ws = Workspace::default();
         ws.apply(&CoreEvent::Snapshot(vec![TerminalInfo {
             address: "a".into(),
             state: "live".into(),
             ..TerminalInfo::default()
         }]));
-        for address in ["b", "c", "d", "e", "f", "g", "h"] {
-            ws.apply(&child_agent(address, "a", "working"));
+        for (address, state) in [("b", "working"), ("c", "blocked"), ("d", "working")] {
+            ws.apply(&child_agent(address, "a", state));
         }
-        for address in ["g", "h"] {
+        for address in ["e", "f", "g", "h"] {
+            ws.apply(&CoreEvent::Created(TerminalInfo {
+                address: address.into(),
+                state: "live".into(),
+                parent: Some("a".into()),
+                die_with_parent: true,
+                argv: vec!["cargo".into()],
+                ..TerminalInfo::default()
+            }));
+        }
+        for (address, exit_code) in [("d", Some(0)), ("f", Some(0)), ("g", Some(1)), ("h", None)] {
             ws.apply(&CoreEvent::Finished {
                 terminal: address.into(),
-                exit_code: Some(0),
+                exit_code,
             });
         }
-        let children = task_children(&ws.children_of(ws.tabs[0].id));
+        ws
+    }
+
+    /// A stand-in for the font: half the size a character, six tenths in semibold.
+    fn measure(text: &str, size: f32, bold: bool) -> f32 {
+        let per = if bold { 0.6 } else { 0.5 };
+        text.chars().count() as f32 * per * size
+    }
+
+    #[test]
+    fn the_faces_and_the_label_win_over_the_commands() {
+        let ws = crew_of_four();
+        let kids = task_children(&ws.children_of(ws.tabs[0].id));
+        let team = crew(&kids);
+        // Three faces 57, `3 agents · 1 waiting` 120.6, two gaps of 8: 193.6 before the bar.
+        let fit = |room: f32| fit_crew(room, &team, 3, &measure);
+        let wide = fit(400.);
         assert_eq!(
-            child_lines(&children),
+            wide,
+            CrewFit {
+                agents_word: true,
+                bar: BAR_WIDTH,
+                counts: Counts::Both
+            }
+        );
+        let snug = fit(193.6 + 85.);
+        assert!(snug.agents_word && (snug.bar - 85.).abs() < 0.01);
+        assert_eq!(snug.counts, Counts::Both, "`4 cmd · 1 failed` is 79");
+        let tight = fit(193.6 + 60.);
+        assert!(tight.agents_word && (tight.bar - 60.).abs() < 0.01);
+        assert_eq!(tight.counts, Counts::Failed, "the counts shorten first");
+        let narrow = fit(210.);
+        assert!(
+            !narrow.agents_word,
+            "`3 agents` goes before the bar is too thin"
+        );
+        assert!(narrow.bar >= BAR_MIN, "{narrow:?}");
+        assert_eq!(narrow.counts, Counts::Failed);
+        let cramped = fit(100.);
+        assert_eq!(
+            cramped,
+            CrewFit {
+                agents_word: false,
+                bar: 40.,
+                counts: Counts::Failed
+            },
+            "the bar keeps the room for its shortest counts"
+        );
+        // `K waiting` is never dropped: only the agents' word and the counts' words come and go.
+    }
+
+    #[test]
+    fn a_crew_without_commands_drops_its_agents_word_only_when_short() {
+        let ws = crew_of_four();
+        let mut kids = task_children(&ws.children_of(ws.tabs[0].id));
+        kids.commands.clear();
+        let team = crew(&kids);
+        let fit = |room: f32| fit_crew(room, &team, 3, &measure);
+        assert!(fit(185.6).agents_word, "faces, a gap and the label: 185.6");
+        assert!(!fit(185.).agents_word);
+        assert_eq!(fit(400.).bar, 0.);
+    }
+
+    #[test]
+    fn commands_alone_never_say_zero_agents() {
+        let ws = crew_of_four();
+        let mut kids = task_children(&ws.children_of(ws.tabs[0].id));
+        kids.agents.clear();
+        kids.done.clear();
+        let team = crew(&kids);
+        let fit = fit_crew(400., &team, 0, &measure);
+        assert!(!fit.agents_word);
+        assert_eq!((fit.bar, fit.counts), (BAR_WIDTH, Counts::Both));
+    }
+
+    #[test]
+    fn the_crew_counts_agents_waiting_and_failed() {
+        let ws = crew_of_four();
+        let kids = task_children(&ws.children_of(ws.tabs[0].id));
+        let team = crew(&kids);
+        let faces: Vec<(&str, bool)> = team
+            .faces
+            .iter()
+            .map(|m| (m.pane.address.as_str(), m.finished))
+            .collect();
+        assert_eq!(
+            faces,
+            [("c", false), ("b", false), ("d", true)],
+            "most urgent first, the finished last"
+        );
+        assert_eq!(team.agents(), 3);
+        assert_eq!(team.waiting, 1);
+        let cells: Vec<ChipState> = team.commands.iter().map(|c| c.state).collect();
+        assert_eq!(
+            cells,
             [
-                ChildLine::Agent("b".into()),
-                ChildLine::Agent("c".into()),
-                ChildLine::Agent("d".into()),
-                ChildLine::More(2),
-                ChildLine::Done(2),
+                ChipState::Running,
+                ChipState::Succeeded,
+                ChipState::Failed,
+                ChipState::Stopped,
             ]
         );
-        // Few agents and none done: no fold line.
-        let mut few = Workspace::default();
-        few.apply(&CoreEvent::Snapshot(vec![TerminalInfo {
+        assert_eq!(team.failed, 1, "a stopped command is no failure");
+        let empty = task_children(&[]);
+        let none = crew(&empty);
+        assert_eq!((none.agents(), none.waiting, none.failed), (0, 0, 0));
+    }
+
+    #[test]
+    fn a_blocked_child_does_not_rename_its_task() {
+        let mut ws = Workspace::default();
+        ws.apply(&CoreEvent::Snapshot(vec![TerminalInfo {
+            address: "a".into(),
+            state: "live".into(),
+            status: Some(Status {
+                state: "working".into(),
+                app: "claude-code".into(),
+                title: "parent work".into(),
+                ..Status::default()
+            }),
+            ..TerminalInfo::default()
+        }]));
+        let CoreEvent::Created(mut info) = child_agent("b", "a", "blocked") else {
+            unreachable!()
+        };
+        if let Some(status) = info.status.as_mut() {
+            status.title = "child asks".into();
+        }
+        ws.apply(&CoreEvent::Created(info));
+        let keys = KeymapView::from_config(&sh1ft_config::Config::default());
+        let row = task_row(&ws, &ws.tabs[0], 0, None, &keys);
+        assert_eq!(row.title, "parent work");
+        assert_eq!(task_title(&ws, &ws.tabs[0]), "parent work");
+        assert_eq!(row.state, "1 child waiting");
+        assert_eq!(row.state_kind, RowState::Waiting);
+        assert_eq!(row.agent_icon, AgentIcon::Claude, "the task's own agent");
+        ws.apply(&child_agent("c", "a", "blocked"));
+        let row = task_row(&ws, &ws.tabs[0], 0, None, &keys);
+        assert_eq!(row.state, "2 children waiting");
+        assert_eq!(row.title, "parent work");
+    }
+
+    #[test]
+    fn an_opened_blocked_child_leaves_its_task_row_alone() {
+        let mut ws = Workspace::default();
+        ws.apply(&CoreEvent::Snapshot(vec![TerminalInfo {
+            address: "a".into(),
+            state: "live".into(),
+            name: Some("lead".into()),
+            status: Some(Status {
+                state: "idle".into(),
+                app: "claude-code".into(),
+                title: "parent work".into(),
+                ..Status::default()
+            }),
+            ..TerminalInfo::default()
+        }]));
+        ws.apply(&CoreEvent::Created(TerminalInfo {
+            address: "b".into(),
+            state: "live".into(),
+            parent: Some("a".into()),
+            name: Some("bash".into()),
+            status: Some(Status {
+                state: "blocked".into(),
+                app: "codex".into(),
+                title: "child asks".into(),
+                ..Status::default()
+            }),
+            ..TerminalInfo::default()
+        }));
+        let keys = KeymapView::from_config(&sh1ft_config::Config::default());
+        let before = task_row(&ws, &ws.tabs[0], 0, None, &keys);
+        assert!(
+            ws.open_child("b", true),
+            "opened beside its parent, focused"
+        );
+        let row = task_row(&ws, &ws.tabs[0], 0, None, &keys);
+        assert_eq!(row.title, "parent work");
+        assert_eq!(task_title(&ws, &ws.tabs[0]), "parent work");
+        assert_eq!(row.seed, "lead");
+        assert_eq!(row.agent_icon, AgentIcon::Claude);
+        assert_eq!(row.agent, before.agent);
+        assert_eq!(row.state, "1 child waiting", "it still needs you");
+        assert_eq!(row.state_kind, RowState::Waiting);
+    }
+
+    #[test]
+    fn a_crew_stack_is_as_wide_as_its_faces() {
+        let side = FACE + 2. * RING;
+        let step = side - FACE_OVERLAP;
+        assert_eq!(stack_width(0), 0.);
+        assert_eq!(stack_width(1), side);
+        for n in [2, 5, 6, 9] {
+            assert_eq!(stack_width(n), side + (n - 1) as f32 * step, "{n} faces");
+            assert!(stack_width(n) > stack_width(n - 1), "each face adds room");
+        }
+    }
+
+    #[test]
+    fn a_command_cell_says_since_when() {
+        let mut ws = Workspace::default();
+        ws.apply(&CoreEvent::Snapshot(vec![TerminalInfo {
             address: "a".into(),
             state: "live".into(),
             ..TerminalInfo::default()
         }]));
-        few.apply(&child_agent("b", "a", "blocked"));
-        let children = task_children(&few.children_of(few.tabs[0].id));
-        assert_eq!(child_lines(&children), [ChildLine::Agent("b".into())]);
-        assert!(child_lines(&task_children(&[])).is_empty());
-    }
-
-    fn chip(label: &str) -> Chip {
-        Chip {
-            address: label.into(),
-            label: label.into(),
-            state: ChipState::Running,
-        }
-    }
-
-    #[test]
-    fn chips_fold_past_the_width() {
-        let six: Vec<Chip> = ["cargo", "pnpm", "build", "test", "lint", "serve"]
-            .into_iter()
-            .map(chip)
-            .collect();
-        assert_eq!(chips_shown(&six, SIDEBAR_WIDTH), (3, 3));
-        assert_eq!(chips_shown(&six[..3], SIDEBAR_WIDTH), (3, 0), "all fit");
-        assert_eq!(
-            chips_shown(&six, 420.),
-            (6, 0),
-            "a wider sidebar shows them all"
-        );
-        let (shown, more) = chips_shown(&six, 220.);
-        assert_eq!(shown + more, 6);
-        assert!(shown < 3, "{shown}");
-        assert_eq!(chips_shown(&[], SIDEBAR_WIDTH), (0, 0));
-        // A label longer than the line is cut short, never dropped for a lone chip.
-        assert_eq!(
-            chips_shown(&[chip(&"x".repeat(200))], SIDEBAR_WIDTH),
-            (1, 0)
-        );
+        ws.apply(&CoreEvent::Created(TerminalInfo {
+            address: "b".into(),
+            state: "live".into(),
+            parent: Some("a".into()),
+            argv: vec!["cargo".into()],
+            created_ms: Some(1_000),
+            ..TerminalInfo::default()
+        }));
+        let tip = ws.pane("b").map(|p| cell_tip(p, 1_000 + 120_000));
+        assert_eq!(tip.as_deref(), Some("cargo · Running 2m"));
     }
 
     #[test]
-    fn an_agent_line_strips_what_the_terminal_sent() {
+    fn the_waiting_line_strips_what_the_terminal_sent() {
         let mut ws = Workspace::default();
         ws.apply(&CoreEvent::Snapshot(vec![TerminalInfo {
             address: "a".into(),
@@ -875,19 +1465,24 @@ mod tests {
         let CoreEvent::Created(mut info) = child_agent("b", "a", "blocked") else {
             unreachable!()
         };
-        info.status_ms = Some(1_000);
+        info.name = Some("review\u{1b}[31mer\u{7}".into());
         if let Some(status) = info.status.as_mut() {
             status.title = "fix\u{1b}[31m the\u{7}\u{9b} build".into();
         }
         ws.apply(&CoreEvent::Created(info));
-        let line = agent_line(ws.pane("b").unwrap(), 1_000 + 3 * 60_000);
-        assert_eq!(line.name, "Claude Code · fix[31m the build");
-        assert_eq!(line.state, "Needs you 3m");
-        assert!(line.waiting);
-        ws.apply(&child_agent("c", "a", "working"));
-        let line = agent_line(ws.pane("c").unwrap(), 0);
-        assert_eq!(line.name, "Claude Code · c");
-        assert!(!line.waiting);
+        ws.apply(&child_agent("c", "a", "blocked"));
+        ws.apply(&child_agent("d", "a", "working"));
+        let kids = task_children(&ws.children_of(ws.tabs[0].id));
+        let line = waiting_line(&kids).unwrap();
+        assert_eq!(line.pane.address, "b");
+        assert_eq!(line.name, "review[31mer");
+        assert_eq!(line.title, "fix[31m the buil…", "cut short as every label");
+        assert_eq!(line.more, 1);
+        // Without a name, its provider; nothing waits, no line.
+        assert_eq!(child_name(ws.pane("c").unwrap()), "Claude Code");
+        assert_eq!(short_label(&"x".repeat(40)).chars().count(), 17);
+        let calm = task_children(&[ws.pane("d").unwrap()]);
+        assert_eq!(waiting_line(&calm), None);
     }
 
     /// The sections `tasks` draws and the line each empty one shows, walked as it walks them.

@@ -6,8 +6,8 @@ use std::time::Duration;
 
 use crate::diff::diff_target;
 use crate::diff::review::sanitize;
-use crate::sections::{age, agent_name, folder_label, state_label};
-use crate::workspace::{Workspace, display_title};
+use crate::sections::{age, agent_name, folder_label, short_label, state_label};
+use crate::workspace::{Pane, Workspace, display_title};
 
 /// A pane bar's words.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -45,8 +45,13 @@ fn bar_text_in(ws: &Workspace, leaf: &str, now_ms: u64, home: Option<&Path>) -> 
             sub.push(' ');
             sub.push_str(&age(Duration::from_millis(now_ms.saturating_sub(since))));
         }
+        let title = match (named(pane), agent.is_empty()) {
+            (Some(own), false) => format!("{own} · {}", sanitize(&agent)),
+            (_, false) => sanitize(&agent),
+            (_, true) => sanitize(&name()),
+        };
         return BarText {
-            title: sanitize(&if agent.is_empty() { name() } else { agent }),
+            title,
             sub: sanitize(&sub),
         };
     }
@@ -65,6 +70,15 @@ fn bar_text_in(ws: &Workspace, leaf: &str, now_ms: u64, home: Option<&Path>) -> 
         title: sanitize(&name()),
         sub: sanitize(&folder_label(pane.cwd.as_deref(), home)),
     }
+}
+
+/// The name a terminal was started with (`sh1ft run --name`), cleaned and cut short as the
+/// sidebar shows it.
+fn named(pane: &Pane) -> Option<String> {
+    pane.name
+        .as_deref()
+        .filter(|n| !n.is_empty())
+        .map(short_label)
 }
 
 /// The first argument of `argv` that is not an option: the file an editor opened.
@@ -110,6 +124,24 @@ mod tests {
                 title: "Claude Code".into(),
                 sub: "Needs permission 4m".into(),
             }
+        );
+    }
+
+    #[test]
+    fn a_named_agent_bar_says_its_name_and_provider() {
+        let mut ws = Workspace::default();
+        ws.apply(&CoreEvent::Snapshot(vec![TerminalInfo {
+            name: Some("reviewer\u{1b}[2J of the whole lot".into()),
+            status: Some(Status {
+                state: "working".into(),
+                app: "claude-code".into(),
+                ..Status::default()
+            }),
+            ..terminal("a", None)
+        }]));
+        assert_eq!(
+            bar_text_in(&ws, "a", 0, None).title,
+            "reviewer[2J of t… · Claude Code"
         );
     }
 

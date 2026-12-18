@@ -52,6 +52,9 @@ pub struct Pane {
     pub program: Option<String>,
     /// The foreground program's argv, when it is not the terminal's own program (the shell).
     pub command: Option<Vec<String>>,
+    /// The program it was started with: the file name of its record's `argv[0]`. Kept once its
+    /// foreground is gone, so a finished command still has a name.
+    pub launched: Option<String>,
     /// The program's pid as last seen: a snapshot with another one means a new program, and a
     /// new attach stream.
     pub pid: Option<u32>,
@@ -64,6 +67,10 @@ pub struct Pane {
     pub die_with_parent: bool,
     /// Its program's exit code, once finished.
     pub exit_code: Option<i32>,
+    /// When it started, and when its program ended, ms since the epoch, as the core says (the
+    /// end as this window saw it when the core's event carries none).
+    pub created_ms: Option<u64>,
+    pub finished_ms: Option<u64>,
     /// Its program ended: only a child keeps its pane then, until its task goes.
     pub finished: bool,
     /// An agent, not a plain command: it reported a status, or its foreground program is one
@@ -74,6 +81,14 @@ pub struct Pane {
 /// The foreground programs that make a terminal an agent from its start, before its first
 /// status.
 const AGENT_PROGRAMS: [&str; 3] = ["claude", "codex", "vibe"];
+
+/// A program's name from the path it was started by: its file name.
+fn program_name(path: &str) -> String {
+    Path::new(path).file_name().map_or_else(
+        || path.to_owned(),
+        |name| name.to_string_lossy().into_owned(),
+    )
+}
 
 /// Whether the foreground program `name` makes its terminal an agent.
 pub fn is_agent_program(name: &str) -> bool {
@@ -106,12 +121,15 @@ impl Pane {
             live: false,
             program: None,
             command: None,
+            launched: None,
             pid: None,
             view: ViewState::None,
             owned: false,
             parent: None,
             die_with_parent: false,
             exit_code: None,
+            created_ms: None,
+            finished_ms: None,
             finished: false,
             agent: false,
         }
@@ -127,6 +145,11 @@ impl Pane {
         self.die_with_parent = info.die_with_parent;
         self.exit_code = info.exit_code;
         self.finished = info.state == "finished";
+        self.created_ms = info.created_ms.or(self.created_ms);
+        self.finished_ms = info.finished_ms.or(self.finished_ms);
+        if let Some(first) = info.argv.first() {
+            self.launched = Some(program_name(first));
+        }
         // What a pane already reports when first seen happened while nobody was watching it,
         // and was not missed either: it settles.
         let first_sight = !self.live;
@@ -1082,6 +1105,7 @@ impl Workspace {
         };
         pane.finished = true;
         pane.exit_code = exit_code;
+        pane.finished_ms.get_or_insert_with(now_ms);
         let owned = pane.owned;
         if self.ancestor_task(address).is_some() {
             // Nothing left to show: the window lets its view go.
@@ -1194,6 +1218,17 @@ impl Workspace {
             }
         }
         out
+    }
+
+    /// The children of `tab` opened as its panes (in its tree or on its shelf), in the order
+    /// they appeared: they stay in the task's crew, marked open.
+    pub fn open_children(&self, tab: &Tab) -> Vec<&Pane> {
+        let leaves = tab.leaves();
+        self.panes
+            .iter()
+            .filter(|p| leaves.contains(&p.address.as_str()))
+            .filter(|p| self.ancestor_task(&p.address) == Some(tab.id))
+            .collect()
     }
 
     /// Whether `address` was started from a terminal of a task, its pane open or not.
