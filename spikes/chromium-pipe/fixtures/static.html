@@ -1,0 +1,17 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Hôtel Brumelonde - static</title>
+<style>
+  body { margin: 0; font: 16px/1.4 -apple-system, sans-serif; background: #f4f1ea; }
+  #block { position: absolute; left: 40px; top: 40px; width: 200px; height: 200px; background: #c0392b; border: 0; }
+  #block.on { background: #1faa3a; }
+  #name { position: absolute; left: 280px; top: 40px; width: 360px; font-size: 20px; padding: 6px; }
+  main { position: absolute; top: 280px; left: 40px; right: 40px; height: 2600px; }
+</style></head>
+<body>
+<button id="block" aria-label="toggle"></button>
+<input id="name" placeholder="Guest name">
+<main><h1>Hôtel Brumelonde & Spa</h1><p>Rooms, spa and restaurant on the shore of the lake.</p></main>
+<script>document.getElementById('block').addEventListener('click', e => e.currentTarget.classList.toggle('on'));</script>
+</body>
+</html>

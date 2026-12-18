@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Hôtel Brumelonde - moving</title>
+<style>
+  :root { --accent: #c0392b; --on: #1faa3a; }
+  body { margin: 0; font: 16px/1.4 -apple-system, sans-serif; background: #f4f1ea; height: 3000px; }
+  #block { position: absolute; left: 40px; top: 40px; width: 200px; height: 200px; background: var(--accent); border: 0; }
+  #block.on { background: var(--on); }
+  #name { position: absolute; left: 280px; top: 40px; width: 360px; font-size: 20px; padding: 6px; }
+  .lane { position: absolute; left: 0; right: 0; height: 60px; }
+  .ball { position: absolute; width: 60px; height: 60px; border-radius: 50%;
+          background: conic-gradient(#e67e22, #8e44ad, #2980b9, #e67e22);
+          animation: slide 2s linear infinite alternate, spin 1s linear infinite; }
+  @keyframes slide { from { left: 0; } to { left: calc(100% - 60px); } }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  #counter { position: absolute; left: 280px; top: 100px; font: 600 48px ui-monospace, monospace; }
+</style>
+</head>
+<body>
+<button id="block" aria-label="toggle"></button>
+<input id="name" placeholder="Guest name">
+<div id="counter">0</div>
+<div class="lane" style="top: 280px"><div class="ball"></div></div>
+<div class="lane" style="top: 360px"><div class="ball" style="animation-duration: 3s, 0.7s"></div></div>
+<div class="lane" style="top: 440px"><div class="ball" style="animation-duration: 1.4s, 1.3s"></div></div>
+<div class="lane" style="top: 520px"><div class="ball" style="animation-duration: 2.6s, 0.5s"></div></div>
+<script>
+  // ?heavy: a full-page noisy, photo-like background, the worst case for JPEG size and decode.
+  if (location.search.includes('heavy')) {
+    const c = document.createElement('canvas');
+    c.width = innerWidth * devicePixelRatio; c.height = innerHeight * devicePixelRatio;
+    Object.assign(c.style, { position: 'fixed', inset: '0', width: '100%', height: '100%', zIndex: '-1' });
+    const g = c.getContext('2d');
+    const img = g.createImageData(c.width, c.height);
+    for (let i = 0; i < img.data.length; i += 4) {
+      const p = i / 4, x = p % c.width, y = (p / c.width) | 0;
+      img.data[i] = (x * 255 / c.width + Math.random() * 60) | 0;
+      img.data[i + 1] = (y * 255 / c.height + Math.random() * 60) | 0;
+      img.data[i + 2] = (128 + Math.random() * 90) | 0;
+      img.data[i + 3] = 255;
+    }
+    g.putImageData(img, 0, 0);
+    document.body.prepend(c);
+  }
+  document.getElementById('block').addEventListener('click', e => e.currentTarget.classList.toggle('on'));
+  // A text node that changes every animation frame keeps the page repainting.
+  const counter = document.getElementById('counter');
+  let n = 0;
+  (function tick() { counter.textContent = String(n++); requestAnimationFrame(tick); })();
+</script>
+</body>
+</html>

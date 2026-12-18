@@ -1,0 +1,15 @@
+@font-face { font-family: "Fixture Display"; src: url("/fonts/display.ttf") format("truetype"); font-display: block; }
+:root { --gap: 16px; --card: #fffdf8; --ink: #2b2a27; --accent: oklch(62% 0.17 35); --radius: 14px; }
+body { display: grid; grid-template-rows: auto 1fr auto; min-height: 100vh; margin: 0;
+       font: 16px/1.5 -apple-system, sans-serif; color: var(--ink); background: #efe9dd; }
+header { display: flex; align-items: center; justify-content: space-between; padding: 24px 40px;
+         background: linear-gradient(120deg, var(--accent), color-mix(in oklch, var(--accent), #222 40%)); color: white; }
+h1 { font-family: "Fixture Display", serif; font-size: 44px; margin: 0; }
+nav { display: flex; gap: var(--gap); }
+nav a { color: white; }
+#grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: var(--gap); padding: 40px; }
+.card { display: flex; flex-direction: column; gap: 8px; padding: 20px; border-radius: var(--radius);
+        background: var(--card); box-shadow: 0 6px 20px rgb(0 0 0 / 0.08); backdrop-filter: blur(4px); }
+.card:has(.tag) { outline: 2px solid var(--accent); }
+.tag { align-self: start; padding: 2px 8px; border-radius: 999px; background: var(--accent); color: white; font-size: 12px; }
+footer { padding: 16px 40px; font-size: 13px; opacity: 0.7; }

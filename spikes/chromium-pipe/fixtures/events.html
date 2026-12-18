@@ -1,0 +1,16 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Hôtel Brumelonde - events</title></head>
+<body>
+<p>Bug events fixture.</p>
+<img src="/missing-image.png" alt="">
+<script>
+  console.log('booking widget ready');
+  console.warn('deprecated room API');
+  setTimeout(() => { throw new Error('uncaught in timeout'); }, 50);
+  setTimeout(() => { Promise.reject(new Error('unhandled rejection')); }, 100);
+  setTimeout(() => { fetch('/api/missing'); }, 150);
+  setTimeout(() => { fetch('http://127.0.0.1:8799/refused').catch(() => {}); }, 200);
+</script>
+</body>
+</html>
