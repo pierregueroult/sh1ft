@@ -276,6 +276,9 @@ struct PendingSplit {
     new: String,
     beside: String,
     dir: Dir,
+    /// The new pane takes its tab's focus: the owner's own split. A child started with a
+    /// pane never does, so an agent never redirects the owner's typing.
+    focus: bool,
 }
 
 /// Splits whose terminal never came are forgotten past this many.
@@ -867,7 +870,7 @@ impl Workspace {
         if lone_tab.is_none() && self.tab_of(new).is_some() {
             return;
         }
-        self.push_pending(new, beside, dir);
+        self.push_pending(new, beside, dir, true);
         if let Some(i) = lone_tab {
             self.tabs.remove(i);
             self.place(new);
@@ -876,12 +879,12 @@ impl Workspace {
 
     /// Puts the terminal `new` beside the pane `beside`, in that pane's task, when it appears,
     /// or now if it is here and no tab holds it (a child waiting under its task). The selection
-    /// stays.
+    /// and the tab's focus stay.
     pub fn expect_beside(&mut self, new: &str, beside: &str, dir: Dir) {
         if new == beside || self.tab_of(new).is_some() {
             return;
         }
-        self.push_pending(new, beside.to_owned(), dir);
+        self.push_pending(new, beside.to_owned(), dir, false);
         if self.pane(new).is_some() {
             self.place(new);
         }
@@ -901,7 +904,7 @@ impl Workspace {
         }
     }
 
-    fn push_pending(&mut self, new: &str, beside: String, dir: Dir) {
+    fn push_pending(&mut self, new: &str, beside: String, dir: Dir, focus: bool) {
         if self.pending.len() >= PENDING_MAX {
             self.pending.remove(0);
         }
@@ -909,6 +912,7 @@ impl Workspace {
             new: new.to_owned(),
             beside,
             dir,
+            focus,
         });
     }
 
@@ -929,7 +933,9 @@ impl Workspace {
                     tab.focused.clone()
                 };
                 tab.layout.split(&beside, split.dir, address);
-                tab.focused = address.to_owned();
+                if split.focus {
+                    tab.focused = address.to_owned();
+                }
                 tab.zoomed = false;
                 return;
             }
@@ -1322,8 +1328,9 @@ impl Workspace {
     }
 
     /// Opens a child as a pane of its task, right of its nearest ancestor there when that one
-    /// is in the tree, else right of the task's focused pane, and focuses it; the task is
-    /// selected only when `select`. False for a terminal that is no child, already open, or
+    /// is in the tree, else right of the task's focused pane. Only with `select` (the owner's
+    /// click) is the task selected and the child focused; without it (`sh1ft run --pane`) the
+    /// selection and the tab's focus stay, so an agent never redirects the owner's typing. False for a terminal that is no child, already open, or
     /// finished (nothing left to show).
     pub fn open_child(&mut self, address: &str, select: bool) -> bool {
         if self.pane(address).is_none_or(|p| p.finished) {
@@ -1340,9 +1347,9 @@ impl Workspace {
             .filter(|a| tab.layout.contains(a))
             .unwrap_or_else(|| tab.focused.clone());
         tab.layout.insert(&beside, Dir::Row, address, true);
-        tab.focused = address.to_owned();
         tab.zoomed = false;
         if select {
+            tab.focused = address.to_owned();
             self.selected = Some(id);
         }
         true
@@ -3259,7 +3266,7 @@ mod tests {
         assert!(ws.open_child("t2", false));
         assert_eq!(ws.selected, Some(second));
         assert_eq!(ws.tabs[0].layout, split(Dir::Row, "t1", "t2"));
-        assert_eq!(ws.tabs[0].focused, "t2");
+        assert_eq!(ws.tabs[0].focused, "t1", "the focus stays");
     }
 
     #[test]
@@ -3479,6 +3486,32 @@ mod tests {
         assert_eq!(ws.tabs[0].layout.leaves(), ["t1", "t2"]);
         assert_eq!(ws.selected, before, "the selection stays");
         assert!(ws.pending.is_empty());
+    }
+
+    #[test]
+    fn a_pane_child_never_takes_the_focus_even_in_the_selected_task() {
+        for event_first in [true, false] {
+            let mut ws = Workspace::default();
+            ws.apply(&live(&["t1", "t5"]));
+            ws.select(ws.tabs[0].id);
+            assert_eq!(sel(&ws), Some("t1"), "the owner talks to the parent");
+            if event_first {
+                created(&mut ws, "t2", "t1");
+                ws.child_started("t2", "t1", true, ws.snapshots());
+            } else {
+                assert!(ws.child_started("t2", "t1", true, ws.snapshots()));
+                created(&mut ws, "t2", "t1");
+            }
+            assert_eq!(ws.tabs[0].layout.leaves(), ["t1", "t2"], "{event_first}");
+            assert_eq!(ws.tabs[0].focused, "t1", "the focus stays: {event_first}");
+            assert_eq!(sel(&ws), Some("t1"), "{event_first}");
+        }
+        // The owner's own split still takes the focus.
+        let mut ws = Workspace::default();
+        ws.apply(&live(&["t1"]));
+        ws.split_focused(Dir::Row, "t9");
+        created(&mut ws, "t9", "t1");
+        assert_eq!(sel(&ws), Some("t9"));
     }
 
     #[test]

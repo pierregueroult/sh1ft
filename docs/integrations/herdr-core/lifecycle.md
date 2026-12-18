@@ -162,7 +162,10 @@ and others read `XDG_CONFIG_HOME`: to check before setting them.
   still working exits 1 with `sh1ft: <child> is still working`. `--json` prints
   the raw result instead of plain text, never colored. Exit codes: 0 success, 1 refused or
   failed (`sh1ft: <message> (<code>)` on stderr), 2 usage, 3 no `SH1FT_SOCKET` or
-  `SH1FT_TOKEN` (`sh1ft: run this inside a sh1ft pane`).
+  `SH1FT_TOKEN` (`sh1ft: run this inside a sh1ft pane`). A wait (`sh1ft wait`,
+  `sh1ft run --wait`) that sees the child's program end prints its screen and exits with the
+  child's code instead (non-zero clamped to 1-255, 1 without a code, as after a signal); a child
+  that stopped working without ending exits 0; with `--json` it always exits 0.
 - A test that is killed (a hung mutation run) skips its `Drop` and leaves its isolated core
   running under `/tmp/hc*`: stop it with that folder's `HC_SOCKET`, `HC_SESSION` (the name under
   `state/herdr-core/`) and `XDG_STATE_HOME`, then `herdr-core server stop`.

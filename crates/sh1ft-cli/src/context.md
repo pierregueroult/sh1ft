@@ -25,8 +25,9 @@ is always the person's own act: never merge yourself.
 
 Start helpers as children of this pane: `sh1ft run [--name N] [--pane] [--wait] -- <cmd>`
 (`--pane` shows a dev server beside you, `--wait` prints the output once it stops). Then
-`sh1ft ls`, `read`, `wait`, `send`, `interrupt` and `stop <child>`. After about 3 minutes a
-wait gives up with `still working`: run `sh1ft wait` again. You reach only your own
+`sh1ft ls`, `read`, `wait`, `send`, `interrupt` and `stop <child>`. A wait on a child that
+exited returns its exit code, so `sh1ft run --wait -- cargo test && ...` stops on failure.
+After about 3 minutes a wait gives up with `still working`: run `sh1ft wait` again. You reach only your own
 descendants. A child ends with your program unless you pass `--outlive`.
 
 Run `sh1ft help` for every command.

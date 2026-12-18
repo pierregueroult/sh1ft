@@ -1,7 +1,8 @@
 //! `sh1ft`: the command agents and people run inside sh1ft panes to reach the app's local API.
 //!
 //! Exit codes: 0 success, 1 refused or failed (`sh1ft: <message> (<code>)` on stderr), 2 usage,
-//! 3 not inside a sh1ft pane. `context` never exits 3: outside a pane it prints nothing.
+//! 3 not inside a sh1ft pane. `context` never exits 3: outside a pane it prints nothing. A wait
+//! (`wait`, `run --wait`) that sees its child's program end exits with the child's code instead.
 
 mod args;
 mod output;
@@ -52,7 +53,10 @@ fn run() -> u8 {
     };
     match sh1ft_api::call(&PathBuf::from(socket), &request, timeout(&request.call)) {
         Ok(response) => match output::render(&command, response) {
-            Ok(out) => print(&out),
+            Ok(out) => match print(&out.text) {
+                0 => out.code,
+                failed => failed,
+            },
             Err(message) => refused(&message),
         },
         Err(error) => refused(&format!("sh1ft: {error}")),

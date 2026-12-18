@@ -95,9 +95,9 @@ server, a test run or another agent. All take `--json` for the raw result.
 | Command | Does |
 | --- | --- |
 | `sh1ft run [--name N] [--pane] [--rm] [--outlive] [--cwd DIR] [--wait] -- <argv...>` | start a child. `--pane` opens it beside the agent, `--rm` removes it right after it ends (once a waiting `--wait` has its exit code; then it is gone from `ls` and `read`), `--outlive` keeps it after the agent's program ends, `--wait` waits as `wait` does |
-| `sh1ft ls` | the pane's children: address, name, kind, state, exit code |
+| `sh1ft ls` | the pane's descendants, grandchildren included: address, name, kind, state, exit code |
 | `sh1ft read <child> [--lines N]` | its screen and `N` lines of history (200 by default) |
-| `sh1ft wait <child>` | wait until it stops working (its turn is done, it is `blocked`, in error or has exited), then print its screen. After 170 s (`CHILD_WAIT_SECONDS`) a child still working makes the command print nothing and exit 1 with `<child> is still working`: run it again |
+| `sh1ft wait <child>` | wait until it stops working (its turn is done, it is `blocked`, in error or has exited), then print its screen. It exits with the child's own code when its program ended (non-zero clamped to 1-255, 1 for a child ended by a signal), so `sh1ft run --wait -- cargo test && ...` stops on a failure, and 0 when the child stopped working without ending (an agent's turn done or blocked). After 170 s (`CHILD_WAIT_SECONDS`) a child still working makes the command print nothing and exit 1 with `<child> is still working`: run it again. `--json` prints the raw result and exits 0 |
 | `sh1ft send <child> <text>` | type the text and press Enter; the text is one quoted argument |
 | `sh1ft interrupt <child>` | stop its current turn |
 | `sh1ft stop <child>` | end it |

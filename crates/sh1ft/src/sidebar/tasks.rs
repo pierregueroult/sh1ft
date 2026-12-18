@@ -388,6 +388,14 @@ pub(super) struct Member<'k> {
     pub open: bool,
 }
 
+impl Member<'_> {
+    /// Whether a click on its face opens it: a finished agent has nothing left to show, as a
+    /// finished command's cell, so its face takes no click and shows no pointer.
+    pub fn opens(&self) -> bool {
+        !self.finished
+    }
+}
+
 /// What the crew line says of a task's children: its agents' faces (the live ones most urgent
 /// first, then the finished ones), how many wait, its commands' cells, how many failed.
 #[derive(Debug)]
@@ -897,8 +905,8 @@ fn count(n: usize, one: &str, many: &str) -> String {
 
 /// One face of the crew, at its offset in the stack: ringed in the attention colour when
 /// blocked, in the accent while working, no ring otherwise (the border stays, clear, so every
-/// face has the same size and no seam shows on a hovered row); faded once its program ended; a
-/// dot at its corner while a pane shows it.
+/// face has the same size and no seam shows on a hovered row); faded, and no click
+/// ([`Member::opens`]), once its program ended; a dot at its corner while a pane shows it.
 fn crew_face(
     m: &Member,
     at: usize,
@@ -921,9 +929,11 @@ fn crew_face(
         .border(px(RING))
         .border_color(ring)
         .when(m.finished, |f| f.opacity(FADED))
-        .cursor_pointer()
         .tooltip(child_tooltip(m.address.clone(), face_tip, cx))
-        .on_click(opens_child(m.address.clone(), cx))
+        .when(m.opens(), |f| {
+            f.cursor_pointer()
+                .on_click(opens_child(m.address.clone(), cx))
+        })
         .child(avatar::face(
             face_of(sections::face_seed(m.pane)),
             FACE,
@@ -1300,6 +1310,23 @@ mod tests {
     }
 
     #[test]
+    fn only_a_live_face_opens_its_child() {
+        let ws = crew_of_four();
+        let kids = task_children(&ws.children_of(ws.tabs[0].id));
+        let team = crew(&kids);
+        let opens: Vec<(&str, bool)> = team
+            .faces
+            .iter()
+            .map(|m| (m.address.as_ref(), m.opens()))
+            .collect();
+        assert_eq!(
+            opens,
+            [("c", true), ("b", true), ("d", false)],
+            "a finished agent has nothing left to show, as a finished command"
+        );
+    }
+
+    #[test]
     fn commands_alone_never_say_zero_agents() {
         let ws = crew_of_four();
         let mut kids = task_children(&ws.children_of(ws.tabs[0].id));
@@ -1420,6 +1447,63 @@ mod tests {
         assert_eq!(row.agent, before.agent);
         assert_eq!(row.state, "1 child waiting", "it still needs you");
         assert_eq!(row.state_kind, RowState::Waiting);
+    }
+
+    #[test]
+    fn an_opened_child_that_does_not_wait_leaves_the_row_to_its_task() {
+        let mut ws = Workspace::default();
+        ws.apply(&CoreEvent::Snapshot(vec![
+            TerminalInfo {
+                address: "a".into(),
+                state: "live".into(),
+                status: Some(Status {
+                    state: "done".into(),
+                    app: "claude-code".into(),
+                    title: "parent work".into(),
+                    ..Status::default()
+                }),
+                ..TerminalInfo::default()
+            },
+            TerminalInfo {
+                address: "s".into(),
+                state: "live".into(),
+                ..TerminalInfo::default()
+            },
+        ]));
+        let keys = KeymapView::from_config(&sh1ft_config::Config::default());
+        let shell_task = ws.tabs[1].id;
+        let before = task_row(&ws, &ws.tabs[0], 0, None, &keys);
+        for (child, parent, state) in [("b", "a", "working"), ("c", "s", "working")] {
+            ws.apply(&CoreEvent::Created(TerminalInfo {
+                address: child.into(),
+                state: "live".into(),
+                parent: Some(parent.into()),
+                status: Some(Status {
+                    state: state.into(),
+                    app: "codex".into(),
+                    title: "child work".into(),
+                    ..Status::default()
+                }),
+                ..TerminalInfo::default()
+            }));
+            assert!(ws.open_child(child, true), "{child} opened");
+        }
+        let row = task_row(&ws, &ws.tabs[0], 0, None, &keys);
+        assert_eq!(row.title, "parent work");
+        assert!(!row.state.contains("waiting"), "{}", row.state);
+        assert_eq!(
+            (row.state, row.state_kind),
+            (before.state, before.state_kind),
+            "the parent's own line"
+        );
+        let tab = ws.tabs.iter().find(|t| t.id == shell_task).cloned();
+        let row = tab.map(|t| task_row(&ws, &t, 0, None, &keys));
+        let row = row.expect("the shell task");
+        assert_eq!(
+            (row.state.as_str(), row.state_kind),
+            ("", RowState::Quiet),
+            "a shell task keeps its quiet line"
+        );
     }
 
     #[test]

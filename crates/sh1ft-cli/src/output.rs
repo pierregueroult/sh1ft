@@ -9,8 +9,22 @@ use sh1ft_api::{
 
 use crate::args::Command;
 
-/// What goes to stdout on success, or the refusal line for stderr.
-pub fn render(command: &Command, response: Response) -> Result<String, String> {
+/// What goes to stdout on success, and the exit code after it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Printed {
+    pub text: String,
+    /// 0, or the code of a child a wait saw exit (see [`waited`]).
+    pub code: u8,
+}
+
+impl From<String> for Printed {
+    fn from(text: String) -> Self {
+        Self { text, code: 0 }
+    }
+}
+
+/// What goes to stdout on success with the exit code, or the refusal line for stderr.
+pub fn render(command: &Command, response: Response) -> Result<Printed, String> {
     if let Some(error) = response.error {
         let code = serde_json::to_value(error.code)
             .ok()
@@ -21,6 +35,28 @@ pub fn render(command: &Command, response: Response) -> Result<String, String> {
     let Some(result) = response.result else {
         return Err("sh1ft: the app answered without a result".to_owned());
     };
+    match command {
+        Command::Run {
+            wait: true,
+            json: false,
+            ..
+        } => {
+            let run: RunResult = read(result)?;
+            let address = one_line(&run.child.address);
+            match run.wait {
+                Some(reply) => waited(&address, reply),
+                None => Err(format!(
+                    "sh1ft: {address} started but the wait did not finish: try 'sh1ft wait {address}'"
+                )),
+            }
+        }
+        Command::Wait { child, json: false } => waited(&one_line(child), read(result)?),
+        _ => text(command, result).map(Printed::from),
+    }
+}
+
+/// What a command but a plain wait prints: always exits 0.
+fn text(command: &Command, result: serde_json::Value) -> Result<String, String> {
     match command {
         Command::Hello { json: true }
         | Command::Diff { json: true, .. }
@@ -64,30 +100,21 @@ pub fn render(command: &Command, response: Response) -> Result<String, String> {
                 printable(&mr.project)
             ))
         }
-        Command::Run { wait: false, .. } => {
+        // A wait without `--json` is [`render`]'s.
+        Command::Run { .. } => {
             let run: RunResult = read(result)?;
             Ok(format!("{}\n", named(&run.child)))
-        }
-        Command::Run { wait: true, .. } => {
-            let run: RunResult = read(result)?;
-            let address = one_line(&run.child.address);
-            match run.wait {
-                Some(reply) => waited(&address, reply),
-                None => Err(format!(
-                    "sh1ft: {address} started but the wait did not finish: try 'sh1ft wait {address}'"
-                )),
-            }
         }
         Command::Ls { .. } => {
             let ls: LsResult = read(result)?;
             Ok(ls.children.iter().map(child_line).collect())
         }
         Command::Read { .. } => Ok(screen(&read::<ReadResult>(result)?.text)),
-        Command::Wait { child, .. } => waited(&one_line(child), read(result)?),
         Command::Send { child, .. } => Ok(format!("sent to {}\n", one_line(child))),
         Command::Interrupt { child, .. } => Ok(format!("interrupted {}\n", one_line(child))),
         Command::Stop { child, .. } => Ok(format!("stopped {}\n", one_line(child))),
-        Command::Help | Command::Context { .. } => Ok(String::new()),
+        // A plain wait is [`render`]'s; `Help` and `Context` never reach the app.
+        Command::Wait { .. } | Command::Help | Command::Context { .. } => Ok(String::new()),
     }
 }
 
@@ -114,12 +141,32 @@ fn child_line(child: &ChildInfo) -> String {
 }
 
 /// The text a wait ended on, or a refusal while `child` still works: it exits 1 so a script
-/// can wait again.
-fn waited(child: &str, reply: WaitReply) -> Result<String, String> {
+/// can wait again. A child whose program ended exits with its code ([`exit_status`]); one that
+/// stopped working without ending (an agent's turn done or blocked) exits 0.
+fn waited(child: &str, reply: WaitReply) -> Result<Printed, String> {
     if reply.working {
         return Err(format!("sh1ft: {child} is still working"));
     }
-    Ok(screen(&reply.output))
+    let code = if reply.state == "exit" {
+        exit_status(reply.exit_code)
+    } else {
+        0
+    };
+    Ok(Printed {
+        text: screen(&reply.output),
+        code,
+    })
+}
+
+/// The exit code a wait passes on for a child that ended: its own, clamped to 1..=255 when not
+/// 0, so `run --wait -- cargo test && ...` stops on a failure. Without one (a signal ended it)
+/// it is 1.
+fn exit_status(code: Option<i32>) -> u8 {
+    match code {
+        Some(0) => 0,
+        Some(code) => u8::try_from(code.clamp(1, 255)).unwrap_or(1),
+        None => 1,
+    }
 }
 
 /// A child's screen for this terminal: no escape sequence of its own, and a final newline so
@@ -181,7 +228,7 @@ mod tests {
             print: true,
             json: true,
         };
-        let out = render(&command, ok(result.clone())).unwrap();
+        let out = render(&command, ok(result.clone())).unwrap().text;
         assert_eq!(out.trim_end().parse::<serde_json::Value>().unwrap(), result);
         assert!(out.ends_with('\n'));
     }
@@ -192,14 +239,14 @@ mod tests {
             &Command::Hello { json: false },
             ok(json!({"version": 1, "terminal": "t1"})),
         );
-        assert_eq!(hello.unwrap(), "sh1ft API version 1, terminal t1\n");
+        assert_eq!(hello.unwrap().text, "sh1ft API version 1, terminal t1\n");
         let print = Command::Diff {
             print: true,
             json: false,
         };
         let unified = "diff --git a/x b/x\n+Chambre 12\n";
         let out = render(&print, ok(json!({"unified": unified, "files": []})));
-        assert_eq!(out.unwrap(), unified);
+        assert_eq!(out.unwrap().text, unified);
         let mr = Command::MrOpen {
             title: None,
             description: None,
@@ -213,7 +260,7 @@ mod tests {
             ok(json!({"url": url, "created": true, "project": project})),
         );
         assert_eq!(
-            out.unwrap(),
+            out.unwrap().text,
             format!("{url}\nmerge request created on {project}\n")
         );
         let out = render(
@@ -221,7 +268,7 @@ mod tests {
             ok(json!({"url": url, "created": false, "project": project})),
         );
         assert_eq!(
-            out.unwrap(),
+            out.unwrap().text,
             format!("{url}\nmerge request already open on {project}\n")
         );
         let show = Command::Diff {
@@ -229,7 +276,7 @@ mod tests {
             json: false,
         };
         let out = render(&show, ok(json!({"opened": true})));
-        assert_eq!(out.unwrap(), "diff opened beside this pane\n");
+        assert_eq!(out.unwrap().text, "diff opened beside this pane\n");
     }
 
     #[test]
@@ -243,6 +290,50 @@ mod tests {
             render(&command, ok(reply)),
             Err("sh1ft: t4 is still working".to_owned())
         );
+    }
+
+    #[test]
+    fn a_wait_exits_with_the_child_code() {
+        let wait = |json: bool| Command::Wait {
+            child: "t4".into(),
+            json,
+        };
+        let ended = |state: &str, code: Option<i32>| {
+            ok(json!({"working": false, "state": state, "exit_code": code, "output": "red"}))
+        };
+        let cases = [
+            ("exit", Some(0), 0),
+            ("exit", Some(2), 2),
+            ("exit", Some(101), 101),
+            ("exit", Some(300), 255),
+            ("exit", Some(-1), 1),
+            ("exit", None, 1),
+            ("done", None, 0),
+            ("blocked", None, 0),
+            ("idle", Some(3), 0),
+        ];
+        for (state, code, expected) in cases {
+            let out = render(&wait(false), ended(state, code)).unwrap();
+            assert_eq!(out.text, "red\n", "{state} {code:?}");
+            assert_eq!(out.code, expected, "{state} {code:?}");
+        }
+        let out = render(&wait(true), ended("exit", Some(2))).unwrap();
+        assert_eq!(out.code, 0, "--json prints the result and exits 0");
+        let run = Command::Run {
+            argv: vec!["cargo".into(), "test".into()],
+            name: None,
+            pane: false,
+            rm: false,
+            outlive: false,
+            cwd: None,
+            wait: true,
+            json: false,
+        };
+        let child = json!({"address": "t4", "name": null, "agent": false, "state": "finished",
+            "exit_code": 101, "parent": "t1"});
+        let failed = json!({"working": false, "state": "exit", "exit_code": 101, "output": "x"});
+        let out = render(&run, ok(json!({"child": child, "wait": failed}))).unwrap();
+        assert_eq!((out.text.as_str(), out.code), ("x\n", 101));
     }
 
     #[test]
@@ -260,7 +351,10 @@ mod tests {
             json: false,
         };
         let started = ok(json!({"child": child, "wait": null}));
-        assert_eq!(render(&run(false), started.clone()).unwrap(), "t4  web\n");
+        assert_eq!(
+            render(&run(false), started.clone()).unwrap().text,
+            "t4  web\n"
+        );
         assert!(
             render(&run(true), started)
                 .unwrap_err()
@@ -268,7 +362,7 @@ mod tests {
         );
         let done = json!({"working": false, "state": "exit", "exit_code": 0, "output": "ok"});
         let out = render(&run(true), ok(json!({"child": child, "wait": done})));
-        assert_eq!(out.unwrap(), "ok\n");
+        assert_eq!(out.unwrap().text, "ok\n");
         let still = json!({"working": true, "state": "working", "exit_code": null, "output": ""});
         let out = render(&run(true), ok(json!({"child": child, "wait": still})));
         assert_eq!(out, Err("sh1ft: t4 is still working".to_owned()));
@@ -279,7 +373,7 @@ mod tests {
             ok(json!({"children": [child, review]})),
         );
         assert_eq!(
-            out.unwrap(),
+            out.unwrap().text,
             "t4  web  command  running  -\nt5  -  agent  finished  2\n"
         );
         let read = Command::Read {
@@ -288,12 +382,12 @@ mod tests {
             json: false,
         };
         let out = render(&read, ok(json!({"text": "up\u{1b}]0;x\u{7}"})));
-        assert_eq!(out.unwrap(), "up]0;x\n");
+        assert_eq!(out.unwrap().text, "up]0;x\n");
         let stop = Command::Stop {
             child: "web".into(),
             json: false,
         };
-        assert_eq!(render(&stop, ok(json!({}))).unwrap(), "stopped web\n");
+        assert_eq!(render(&stop, ok(json!({}))).unwrap().text, "stopped web\n");
     }
 
     #[test]
@@ -304,7 +398,10 @@ mod tests {
             &Command::Ls { json: false },
             ok(json!({"children": [child]})),
         );
-        assert_eq!(out.unwrap(), "t4  web t9  evil  command  run ning  -\n");
+        assert_eq!(
+            out.unwrap().text,
+            "t4  web t9  evil  command  run ning  -\n"
+        );
         let still = json!({"working": true, "state": "working", "exit_code": null, "output": ""});
         let wait = Command::Wait {
             child: "a\nb".into(),

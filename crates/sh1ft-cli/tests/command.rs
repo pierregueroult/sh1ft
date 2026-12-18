@@ -79,6 +79,41 @@ fn refusal_exits_1() {
     assert!(out.stdout.is_empty());
 }
 
+/// One answer from a fake app on a fresh socket, for the command `args`.
+fn answered(args: &[&str], answer: &str) -> Output {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("api.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let answer = format!("{answer}\n");
+    let app = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut line = String::new();
+        BufReader::new(&stream).read_line(&mut line).unwrap();
+        (&stream).write_all(answer.as_bytes()).unwrap();
+    });
+    let out = sh1ft(args, Some(&socket));
+    app.join().unwrap();
+    out
+}
+
+/// A wait passes on the code of a child whose program ended; `--json` exits 0.
+#[test]
+fn a_wait_exits_with_the_child_code() {
+    let reply = r#"{"working":false,"state":"exit","exit_code":7,"output":"failed"}"#;
+    let answer = format!(r#"{{"result":{reply},"error":null}}"#);
+    let out = answered(&["wait", "web"], &answer);
+    assert_eq!(out.status.code(), Some(7));
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "failed\n");
+    let out = answered(&["wait", "--json", "web"], &answer);
+    assert_eq!(out.status.code(), Some(0));
+    let turn = r#"{"working":false,"state":"done","exit_code":null,"output":"ok"}"#;
+    let out = answered(
+        &["wait", "web"],
+        &format!(r#"{{"result":{turn},"error":null}}"#),
+    );
+    assert_eq!(out.status.code(), Some(0));
+}
+
 #[test]
 fn no_app_listening_exits_1() {
     let dir = tempfile::tempdir().unwrap();

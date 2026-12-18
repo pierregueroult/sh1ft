@@ -37,7 +37,12 @@ fn bar_text_in(ws: &Workspace, leaf: &str, now_ms: u64, home: Option<&Path>) -> 
         };
     };
     let program = pane.program.as_deref().filter(|p| !p.is_empty());
-    let name = || program.map_or_else(|| display_title(pane, None), str::to_owned);
+    // The name it was started with (`sh1ft run --name web`) before its program (`node`).
+    let name = || {
+        named(pane)
+            .or_else(|| program.map(str::to_owned))
+            .unwrap_or_else(|| display_title(pane, None))
+    };
     if let Some(status) = pane.status.as_ref() {
         let agent = agent_name(&status.app);
         let mut sub = state_label(status);
@@ -142,6 +147,40 @@ mod tests {
         assert_eq!(
             bar_text_in(&ws, "a", 0, None).title,
             "reviewer[2J of t… · Claude Code"
+        );
+    }
+
+    #[test]
+    fn a_named_command_bar_says_its_name_not_its_program() {
+        let mut ws = Workspace::default();
+        ws.apply(&CoreEvent::Snapshot(vec![
+            TerminalInfo {
+                name: Some("web".into()),
+                ..terminal("a", Some(Path::new("/Users/me/code/sh1ft")))
+            },
+            TerminalInfo {
+                name: Some("helper".into()),
+                status: Some(Status {
+                    state: "working".into(),
+                    ..Status::default()
+                }),
+                ..terminal("b", None)
+            },
+        ]));
+        ws.panes[0].program = Some("node".into());
+        ws.panes[1].program = Some("bash".into());
+        let home = Some(Path::new("/Users/me"));
+        assert_eq!(
+            bar_text_in(&ws, "a", 0, home),
+            BarText {
+                title: "web".into(),
+                sub: "sh1ft".into(),
+            }
+        );
+        assert_eq!(
+            bar_text_in(&ws, "b", 0, home).title,
+            "helper",
+            "a status without a known agent"
         );
     }
 

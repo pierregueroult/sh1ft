@@ -149,8 +149,8 @@ task) stand.
   when idle), a finished agent's face is faded. Then `N agents`, and `· K waiting` in the
   attention colour when K > 0. Right, the commands as a segmented bar, one cell per command
   (running: accent, succeeded: green, failed: error colour, stopped: neutral), with
-  `N cmd` and `· K failed` below. A click on a face or a cell opens that child; hovering shows
-  its name, provider, state and age.
+  `N cmd` and `· K failed` below. A click on a live face or cell opens that child (a finished
+  one only shows its tip); hovering shows its name, provider, state and age.
 - **A stopped command is not a failure:** a command ended by a signal (the owner's or the
   parent's stop) is neutral; only a non-zero exit is red.
 - **A command is named by its program** (the core record's foreground program or `argv[0]`

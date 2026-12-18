@@ -205,19 +205,34 @@ pub(crate) fn hidden_child_waits(pane: &Pane) -> bool {
     pane.status.as_ref().is_some_and(|s| s.state == "blocked")
 }
 
-/// The pane whose state a task's row shows, its blocked hidden child agents (in `children`)
-/// counted: [`agent_pane`] unless one of them is more urgent than every pane of the task.
+/// The pane whose state a task's row shows: the most urgent of the task's own panes and its
+/// waiting children ([`waiting_children`]). A child never speaks for the row unless it waits,
+/// so a row on a child always means `N children waiting`.
 fn row_agent<'a>(ws: &'a Workspace, tab: &Tab, children: &[&'a Pane]) -> Option<&'a Pane> {
-    let blocked = children
+    most_urgent(
+        own_panes(ws, tab)
+            .into_iter()
+            .chain(waiting_children(ws, tab, children)),
+    )
+}
+
+/// A task's live child agents that wait for the user (blocked): the hidden ones (`children`)
+/// and the ones opened in the task.
+fn waiting_children<'a>(
+    ws: &'a Workspace,
+    tab: &Tab,
+    children: &[&'a Pane],
+) -> impl Iterator<Item = &'a Pane> {
+    let opened = tab
+        .leaves()
+        .into_iter()
+        .filter(|a| ws.is_child(a))
+        .filter_map(|a| ws.pane(a));
+    children
         .iter()
         .copied()
-        .filter(|p| p.agent && !p.finished && hidden_child_waits(p));
-    most_urgent(
-        tab.leaves()
-            .into_iter()
-            .filter_map(|a| ws.pane(a))
-            .chain(blocked),
-    )
+        .chain(opened)
+        .filter(|p| p.agent && !p.finished && hidden_child_waits(p))
 }
 
 /// The most urgent of `panes` with a status, the first on a tie.
@@ -463,21 +478,10 @@ pub(crate) fn task_title(ws: &Workspace, tab: &Tab) -> String {
     title_of(agent, agent.or_else(|| own_terminal(ws, tab)))
 }
 
-/// How many live child agents wait for the user, the hidden ones (`children`) and the ones
-/// opened in the task, as a row's state says it.
+/// How many live child agents wait for the user ([`waiting_children`]), as a row's state says
+/// it.
 fn children_waiting(ws: &Workspace, tab: &Tab, children: &[&Pane]) -> String {
-    let opened = tab
-        .leaves()
-        .into_iter()
-        .filter(|a| ws.is_child(a))
-        .filter_map(|a| ws.pane(a));
-    let n = children
-        .iter()
-        .copied()
-        .chain(opened)
-        .filter(|p| p.agent && !p.finished && hidden_child_waits(p))
-        .count();
-    match n {
+    match waiting_children(ws, tab, children).count() {
         1 => "1 child waiting".into(),
         n => format!("{n} children waiting"),
     }

@@ -76,9 +76,10 @@ commands:
                              start a child terminal of this pane; --pane opens it beside,
                              --rm removes it once it ends, --outlive keeps it after this
                              pane's program, --wait prints its output once it stops working
-  ls                         this pane's children: address, name, kind, state, exit code
+  ls                         this pane's descendants: address, name, kind, state, exit code
   read <child> [--lines N]   a child's screen and N lines of history (200)
-  wait <child>               wait until a child stops working, then print its screen
+  wait <child>               wait until a child stops working, then print its screen;
+                             exits with the child's code when its program ended
   send <child> <text>        type text into a child and press Enter; quote the text,
                              it is one argument
   interrupt <child>          stop a child's current turn
