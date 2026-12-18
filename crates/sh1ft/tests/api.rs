@@ -592,6 +592,9 @@ mod app {
                     UiRequest::DiffShow { reply, .. } => {
                         let _ = reply.send(Err(not_available()));
                     }
+                    UiRequest::Child { reply, .. } => {
+                        let _ = reply.send(Err(not_available()));
+                    }
                 }
             }
         });

@@ -1,5 +1,6 @@
 //! The main window: the native tab list on the left, the selected terminal in the center.
 
+mod children;
 mod forge;
 mod launcher;
 
@@ -583,6 +584,8 @@ impl WorkspaceWindow {
     /// terminals the core still has, and the selected tab's panes attach again.
     fn reconnected(&mut self, client: Client, window: &mut Window, cx: &mut Context<Self>) {
         self.generation = self.generation.wrapping_add(1);
+        // Maybe a new core, counting its addresses from `t1` again.
+        self.workspace.forget_removed();
         self.client = client;
         self.reconnecting = None;
         self.views.clear();
@@ -1063,6 +1066,11 @@ impl WorkspaceWindow {
                 };
                 let _ = reply.send(answer);
             }
+            UiRequest::Child {
+                caller,
+                call,
+                reply,
+            } => self.child_call(caller, call, reply, window, cx),
         }
     }
 
@@ -1847,7 +1855,7 @@ impl WorkspaceWindow {
         };
         let client = self.client.clone();
         cx.spawn_in(window, async move |this, cx| {
-            let Some(info) = run_with_token(&client, request, issued).await else {
+            let Ok(info) = run_with_token(&client, request, issued).await else {
                 return;
             };
             let _ = this.update_in(cx, |w, window, cx| match split {
@@ -2755,7 +2763,7 @@ async fn run_with_token(
     client: &Client,
     request: RunRequest,
     issued: Option<Issued>,
-) -> Option<sh1ft_hc::TerminalInfo> {
+) -> Result<sh1ft_hc::TerminalInfo, HcError> {
     let result = client.run(request).await;
     if let Some(issued) = issued {
         match &result {
@@ -2766,7 +2774,7 @@ async fn run_with_token(
             Err(_) => issued.discard(),
         }
     }
-    result.ok()
+    result
 }
 
 /// The longest the quit waits for the local API's work in flight.

@@ -31,6 +31,13 @@ const LIVE_DEADLINE: Duration = Duration::from_secs(5);
 const GIT_DEADLINE: Duration = Duration::from_secs(30);
 /// The longest `mr.open` may take: its push runs the owner's pre-push hooks.
 pub const MR_DEADLINE: Duration = Duration::from_secs(120);
+/// The longest a `child.*` call may take, but a wait.
+const CHILD_DEADLINE: Duration = Duration::from_secs(10);
+/// The core's wait on a child checks in after this many seconds, the child still working.
+pub const CHILD_WAIT_SECONDS: u32 = 170;
+/// The longest a `child.*` call that waits may take: the core's check-in, then the run and the
+/// read around it.
+const CHILD_WAIT_DEADLINE: Duration = Duration::from_secs(CHILD_WAIT_SECONDS as u64 + 10);
 
 /// The running server, for the quit to wait on its work.
 pub struct ApiServer(pub Arc<ServerHandle>);
@@ -60,6 +67,13 @@ pub enum UiRequest {
         terminal: String,
         cwd: PathBuf,
         reply: oneshot::Sender<Result<DiffShowResult, ApiError>>,
+    },
+    /// A `child.*` call from the terminal `caller`, checked and run by the window: it holds
+    /// the panes, which tell a descendant of `caller` from a stranger, and the core client.
+    Child {
+        caller: String,
+        call: Call,
+        reply: oneshot::Sender<Result<serde_json::Value, ApiError>>,
     },
 }
 
@@ -218,6 +232,59 @@ impl AppHandler {
         .await
     }
 
+    /// Hands a `child.*` call to the window, past the checks that need no window: a pane's
+    /// terminal only, and a run names a program and an absolute folder.
+    async fn child(self, caller: Caller, call: Call) -> Response {
+        let Caller::Terminal(caller) = caller else {
+            return Response::failure(ErrorCode::BadRequest, "child calls name a pane's terminal");
+        };
+        if let Call::Run { cwd, argv, .. } = &call {
+            if argv.is_empty() {
+                return Response::failure(ErrorCode::BadRequest, "child.run needs a program");
+            }
+            if !cwd.is_absolute() {
+                return Response::failure(
+                    ErrorCode::BadRequest,
+                    format!("{} is not an absolute path", cwd.display()),
+                );
+            }
+        }
+        let waits = matches!(call, Call::Wait { .. } | Call::Run { wait: true, .. });
+        let deadline = if waits {
+            CHILD_WAIT_DEADLINE
+        } else {
+            CHILD_DEADLINE
+        };
+        let (reply, answer) = oneshot::channel();
+        let asked = async {
+            if self
+                .ui
+                .send(UiRequest::Child {
+                    caller,
+                    call,
+                    reply,
+                })
+                .await
+                .is_err()
+            {
+                return refusal(no_window());
+            }
+            match answer.await {
+                Ok(Ok(result)) => Response::success(result),
+                Ok(Err(error)) => refusal(error),
+                Err(_) => refusal(no_window()),
+            }
+        };
+        smol::future::or(asked, async {
+            smol::Timer::after(deadline).await;
+            Response::failure(
+                ErrorCode::Internal,
+                format!("the core did not answer in {} seconds", deadline.as_secs()),
+            )
+        })
+        .await
+    }
+
     async fn diff_get(self, caller: Caller, cwd: PathBuf) -> Response {
         let task = match self.task_for(&caller, cwd).await {
             Ok(task) => task,
@@ -313,6 +380,16 @@ impl Handler for AppHandler {
                 }
             }
             .boxed(),
+            (
+                caller,
+                call @ (Call::Run { .. }
+                | Call::Ls
+                | Call::Read { .. }
+                | Call::Wait { .. }
+                | Call::Send { .. }
+                | Call::Interrupt { .. }
+                | Call::Stop { .. }),
+            ) => this.child(caller, call).boxed(),
         }
     }
 
@@ -501,6 +578,122 @@ mod tests {
         assert!(block_on(handler.is_live("t1")));
         assert!(!block_on(handler.is_live("t2")));
         window.join().unwrap();
+    }
+
+    /// One call of each `child.*` method.
+    fn child_calls() -> Vec<Call> {
+        vec![
+            Call::Run {
+                cwd: "/r".into(),
+                argv: vec!["sleep".into(), "9".into()],
+                name: None,
+                pane: false,
+                rm: false,
+                outlive: false,
+                wait: false,
+            },
+            Call::Ls,
+            Call::Read {
+                child: "t4".into(),
+                lines: 10,
+            },
+            Call::Wait { child: "t4".into() },
+            Call::Send {
+                child: "t4".into(),
+                text: "go".into(),
+            },
+            Call::Interrupt { child: "t4".into() },
+            Call::Stop { child: "t4".into() },
+        ]
+    }
+
+    #[test]
+    fn child_calls_from_the_owner_are_refused() {
+        let (handler, requests) = handler();
+        for call in child_calls() {
+            let response = block_on(handler.handle(Caller::Owner, call.clone()));
+            assert_eq!(
+                response.error.unwrap().code,
+                ErrorCode::BadRequest,
+                "{call:?}"
+            );
+        }
+        assert!(requests.try_recv().is_err(), "nothing reaches the window");
+    }
+
+    #[test]
+    fn a_child_call_goes_to_the_window() {
+        let (handler, requests) = handler();
+        let calls = child_calls();
+        let count = calls.len();
+        let window = std::thread::spawn(move || {
+            let mut seen = Vec::new();
+            for _ in 0..count {
+                match requests.recv_blocking() {
+                    Ok(UiRequest::Child {
+                        caller,
+                        call,
+                        reply,
+                    }) => {
+                        seen.push((caller, call));
+                        let _ = reply.send(Ok(serde_json::json!({"text": "hi"})));
+                    }
+                    _ => panic!("a child call"),
+                }
+            }
+            seen
+        });
+        for call in calls.clone() {
+            let response = block_on(handler.handle(Caller::Terminal("t1".into()), call));
+            assert_eq!(response.result.unwrap()["text"], "hi");
+        }
+        let seen = window.join().unwrap();
+        let expected: Vec<(String, Call)> = calls.into_iter().map(|c| ("t1".into(), c)).collect();
+        assert_eq!(seen, expected);
+    }
+
+    #[test]
+    fn a_child_call_relays_the_window_refusal() {
+        let (handler, requests) = handler();
+        let window = std::thread::spawn(move || match requests.recv_blocking() {
+            Ok(UiRequest::Child { reply, .. }) => {
+                let _ = reply.send(Err(api_error(ErrorCode::NotAChild, "t9 is not your child")));
+            }
+            _ => panic!("a child call"),
+        });
+        let response = block_on(handler.handle(
+            Caller::Terminal("t1".into()),
+            Call::Stop { child: "t9".into() },
+        ));
+        assert_eq!(response.error.unwrap().code, ErrorCode::NotAChild);
+        window.join().unwrap();
+    }
+
+    #[test]
+    fn a_run_needs_a_program_and_an_absolute_folder() {
+        let (handler, requests) = handler();
+        let run = |cwd: &str, argv: Vec<String>| Call::Run {
+            cwd: cwd.into(),
+            argv,
+            name: None,
+            pane: false,
+            rm: false,
+            outlive: false,
+            wait: false,
+        };
+        for call in [run("/r", Vec::new()), run("relative", vec!["ls".into()])] {
+            let response = block_on(handler.handle(Caller::Terminal("t1".into()), call));
+            assert_eq!(response.error.unwrap().code, ErrorCode::BadRequest);
+        }
+        assert!(requests.try_recv().is_err(), "nothing reaches the window");
+    }
+
+    #[test]
+    fn a_child_call_without_a_window_is_internal() {
+        let (handler, requests) = handler();
+        drop(requests);
+        let response = block_on(handler.handle(Caller::Terminal("t1".into()), Call::Ls));
+        assert_eq!(response.error.unwrap().code, ErrorCode::Internal);
     }
 
     #[test]

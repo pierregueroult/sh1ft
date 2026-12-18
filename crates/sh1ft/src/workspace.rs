@@ -2,11 +2,12 @@
 //! tab is selected and which pane has its focus. The core decides which terminals exist;
 //! `ui.json` keeps the rest.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use sh1ft_api::ErrorCode;
 use sh1ft_hc::{CoreEvent, Status, TerminalInfo};
 
 use crate::appearance::AppearanceMode;
@@ -29,6 +30,8 @@ pub enum ViewState {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Pane {
     pub address: String,
+    /// The name it was started with, if any (`sh1ft run --name`).
+    pub name: Option<String>,
     pub title: String,
     pub cwd: Option<PathBuf>,
     /// The checkout and repository `cwd` belongs to: the sidebar groups tabs by them.
@@ -72,6 +75,11 @@ pub struct Pane {
 /// status.
 const AGENT_PROGRAMS: [&str; 3] = ["claude", "codex", "vibe"];
 
+/// Whether the foreground program `name` makes its terminal an agent.
+pub fn is_agent_program(name: &str) -> bool {
+    AGENT_PROGRAMS.contains(&name)
+}
+
 /// The shell's current folder when the core knows it, else the one it started in.
 fn current_cwd(
     info_cwd: Option<&PathBuf>,
@@ -87,6 +95,7 @@ impl Pane {
     fn new(address: &str) -> Pane {
         Pane {
             address: address.to_owned(),
+            name: None,
             title: String::new(),
             cwd: None,
             project: None,
@@ -110,6 +119,7 @@ impl Pane {
 
     /// `on_screen`: the pane has the focus, so a change of status is seen as it happens.
     fn update(&mut self, info: &TerminalInfo, on_screen: bool) {
+        self.name.clone_from(&info.name);
         self.title = info.title.clone();
         self.set_cwd(current_cwd(info.cwd.as_ref(), info.foreground.as_ref()));
         self.owned = info.labels.contains_key(LABEL);
@@ -132,10 +142,7 @@ impl Pane {
     /// The program in front: its name, and its argv unless it is the terminal's own program.
     fn set_foreground(&mut self, foreground: Option<&sh1ft_hc::Foreground>) {
         self.program = foreground.map(|f| f.name.clone());
-        self.agent |= self
-            .program
-            .as_deref()
-            .is_some_and(|p| AGENT_PROGRAMS.contains(&p));
+        self.agent |= self.program.as_deref().is_some_and(is_agent_program);
         let pid = self.pid;
         self.command = foreground
             .filter(|f| pid.is_some_and(|pid| i64::from(pid) != i64::from(f.pid)))
@@ -250,6 +257,8 @@ struct PendingSplit {
 
 /// Splits whose terminal never came are forgotten past this many.
 const PENDING_MAX: usize = 16;
+/// How many removed addresses the workspace remembers.
+const REMOVED_MAX: usize = 256;
 
 /// How far up a chain of parents is followed.
 const ANCESTRY_MAX: usize = 32;
@@ -273,6 +282,13 @@ pub struct Workspace {
     pending: Vec<PendingSplit>,
     /// The window is in the background: the focused pane is not on anyone's screen.
     away: bool,
+    /// The last [`REMOVED_MAX`] terminals the core removed, oldest first: within one core
+    /// lifetime it never reuses an address, so none of them may come back from a stale record.
+    /// A new connection, maybe to a new core counting from `t1` again, forgets them
+    /// ([`Workspace::forget_removed`]).
+    removed: VecDeque<String>,
+    /// How many snapshots were applied: a record older than the last one is stale.
+    snapshots: u64,
 }
 
 const VERSION: u32 = 3;
@@ -599,6 +615,12 @@ impl Workspace {
                 effects
             }
             CoreEvent::Removed { terminal } => {
+                if !self.removed.contains(terminal) {
+                    if self.removed.len() >= REMOVED_MAX {
+                        self.removed.pop_front();
+                    }
+                    self.removed.push_back(terminal.clone());
+                }
                 self.remove_pane(terminal);
                 self.settle()
             }
@@ -842,6 +864,20 @@ impl Workspace {
         }
     }
 
+    /// [`Workspace::expect_beside`] for a child started with a pane: beside `parent`, or its
+    /// nearest ancestor a tab holds when `parent` is itself a child out of the tree. Nothing
+    /// when neither sits in a task: the child waits under its task then.
+    pub fn expect_child_pane(&mut self, new: &str, parent: &str) {
+        let beside = if self.tab_of(parent).is_some() {
+            Some(parent.to_owned())
+        } else {
+            self.placed_ancestor(parent).map(str::to_owned)
+        };
+        if let Some(beside) = beside {
+            self.expect_beside(new, &beside, Dir::Row);
+        }
+    }
+
     fn push_pending(&mut self, new: &str, beside: String, dir: Dir) {
         if self.pending.len() >= PENDING_MAX {
             self.pending.remove(0);
@@ -989,6 +1025,7 @@ impl Workspace {
     /// dropped, finished ones dropped (and `Remove`d) unless they are children of a task,
     /// detached views attached again once their new shell runs.
     fn snapshot(&mut self, infos: &[TerminalInfo]) -> Vec<Effect> {
+        self.snapshots = self.snapshots.wrapping_add(1);
         let mut effects = Vec::new();
         let stale: Vec<String> = self
             .panes
@@ -1173,6 +1210,80 @@ impl Workspace {
     /// Whether `address` descends from `ancestor`; never from itself.
     pub fn is_descendant(&self, ancestor: &str, address: &str) -> bool {
         self.ancestors(address).contains(&ancestor)
+    }
+
+    /// Whether the record `child.run` returned for `address` is news: no pane has it yet and
+    /// the core has not removed it already (an `--rm` child gone before the run's answer).
+    fn is_unseen_start(&self, address: &str) -> bool {
+        self.pane(address).is_none() && !self.removed.iter().any(|a| a == address)
+    }
+
+    /// The count of snapshots applied, for [`Workspace::child_started`] to tell a record taken
+    /// before the last one.
+    pub fn snapshots(&self) -> u64 {
+        self.snapshots
+    }
+
+    /// Forgets the removed addresses: for a new connection, maybe to a new core that counts
+    /// from `t1` again.
+    pub fn forget_removed(&mut self) {
+        self.removed.clear();
+    }
+
+    /// `caller`'s `child.run` started `address`, asked when [`Workspace::snapshots`] was
+    /// `snapshots_then`; true when its record must be applied as a `created` event (the core's
+    /// own has not come yet). With `pane`, it opens beside the caller without changing the
+    /// selected task: now when the core's event came first, else through a split that waits
+    /// for that record. Nothing for one the core removed already, nor once a snapshot came
+    /// since: that is the core's truth, and a child it missed gets its own `created` after.
+    pub fn child_started(
+        &mut self,
+        address: &str,
+        caller: &str,
+        pane: bool,
+        snapshots_then: u64,
+    ) -> bool {
+        if self.pane(address).is_some() {
+            if pane {
+                self.open_child(address, false);
+            }
+            return false;
+        }
+        if self.snapshots != snapshots_then || !self.is_unseen_start(address) {
+            return false;
+        }
+        if pane {
+            self.expect_child_pane(address, caller);
+        }
+        true
+    }
+
+    /// The descendants of `ancestor` among the panes, finished ones included, in the order
+    /// they appeared.
+    pub fn descendants(&self, ancestor: &str) -> Vec<&Pane> {
+        self.panes
+            .iter()
+            .filter(|p| self.is_descendant(ancestor, &p.address))
+            .collect()
+    }
+
+    /// The address of the terminal `child` names for `caller`: an address first, else the
+    /// latest of the caller's descendants with that name. `NotAChild` unless what it resolves
+    /// to descends from `caller`, so an unknown terminal and a stranger read the same.
+    pub fn resolve_child(&self, caller: &str, child: &str) -> Result<String, ErrorCode> {
+        let resolved = match self.pane(child) {
+            Some(pane) => Some(pane.address.as_str()),
+            None => self
+                .descendants(caller)
+                .into_iter()
+                .rev()
+                .find(|p| p.name.as_deref() == Some(child))
+                .map(|p| p.address.as_str()),
+        };
+        match resolved {
+            Some(address) if self.is_descendant(caller, address) => Ok(address.to_owned()),
+            _ => Err(ErrorCode::NotAChild),
+        }
     }
 
     /// Opens a child as a pane of its task, right of its nearest ancestor there when that one
@@ -3222,5 +3333,202 @@ mod tests {
         assert_eq!(ws.tabs.len(), 1);
         assert!(ws.is_descendant("t7", "t8"));
         assert!(!ws.is_descendant("t8", "t8"));
+    }
+
+    #[test]
+    fn a_child_pane_opens_beside_its_nearest_placed_ancestor() {
+        let mut ws = Workspace::default();
+        ws.apply(&live(&["t1", "t5"]));
+        ws.select(ws.tabs[1].id);
+        let before = ws.selected;
+        created(&mut ws, "t2", "t1");
+        // t2 is out of the tree: its own child opens beside t1, the task's pane.
+        ws.expect_child_pane("t3", "t2");
+        created(&mut ws, "t3", "t2");
+        assert_eq!(ws.tabs[0].layout.leaves(), ["t1", "t3"]);
+        assert_eq!(ws.selected, before, "the selection stays");
+        // A parent no task holds, near or far: no split waits for its child.
+        ws.expect_child_pane("t9", "t8");
+        assert!(ws.pending.is_empty());
+    }
+
+    #[test]
+    fn a_started_child_resolves_before_its_created_event() {
+        let mut ws = Workspace::default();
+        ws.apply(&live(&["t1", "t5"]));
+        ws.select(ws.tabs[1].id);
+        // `child.run --pane`: the split waits, then the run's own record is applied.
+        ws.expect_child_pane("t2", "t1");
+        created(&mut ws, "t2", "t1");
+        assert_eq!(ws.resolve_child("t1", "t2"), Ok("t2".into()));
+        let before = ws.clone();
+        // The core's `created` event for it comes after.
+        created(&mut ws, "t2", "t1");
+        assert_eq!(ws.panes.iter().filter(|p| p.address == "t2").count(), 1);
+        assert_eq!(ws, before, "one pane, in the same place");
+        assert_eq!(ws.tabs[0].layout.leaves(), ["t1", "t2"]);
+    }
+
+    #[test]
+    fn a_removed_child_does_not_come_back_from_its_run_record() {
+        let mut ws = Workspace::default();
+        ws.apply(&live(&["t1"]));
+        assert!(ws.is_unseen_start("t2"));
+        // An `--rm` child: created, finished and removed before the run's answer.
+        created(&mut ws, "t2", "t1");
+        assert!(!ws.is_unseen_start("t2"), "known");
+        finished(&mut ws, "t2", Some(0));
+        ws.apply(&CoreEvent::Removed {
+            terminal: "t2".into(),
+        });
+        assert!(ws.pane("t2").is_none());
+        assert!(!ws.is_unseen_start("t2"), "removed");
+        // The window's guard skips the run's record, and no split waits for it.
+        assert!(!ws.child_started("t2", "t1", true, ws.snapshots()));
+        assert!(ws.pending.is_empty());
+        assert!(ws.pane("t2").is_none());
+    }
+
+    #[test]
+    fn a_new_connection_forgets_the_removed_addresses() {
+        let mut ws = Workspace::default();
+        ws.apply(&live(&["t1"]));
+        ws.apply(&CoreEvent::Removed {
+            terminal: "t2".into(),
+        });
+        assert!(!ws.child_started("t2", "t1", false, ws.snapshots()));
+        // The same core's resync (`missed`): it still never reuses t2.
+        ws.apply(&live(&["t1"]));
+        assert!(!ws.child_started("t2", "t1", false, ws.snapshots()));
+        // A new connection, maybe a new core counting from t1 again.
+        ws.forget_removed();
+        ws.apply(&live(&["t1"]));
+        assert!(ws.child_started("t2", "t1", false, ws.snapshots()));
+        created(&mut ws, "t2", "t1");
+        assert!(ws.pane("t2").is_some());
+    }
+
+    #[test]
+    fn a_snapshot_since_the_start_makes_the_run_record_stale() {
+        let mut ws = Workspace::default();
+        ws.apply(&live(&["t1"]));
+        let then = ws.snapshots();
+        // A resync while the run was on its way, without t2 (gone, its removal lost).
+        ws.apply(&live(&["t1"]));
+        assert!(!ws.child_started("t2", "t1", true, then));
+        assert!(ws.pending.is_empty());
+        assert!(ws.pane("t2").is_none());
+        // One the snapshot holds still opens with `pane`.
+        let then = ws.snapshots();
+        ws.apply(&CoreEvent::Snapshot(vec![
+            info("t1", "live"),
+            child("t3", "t1"),
+        ]));
+        assert!(!ws.child_started("t3", "t1", true, then));
+        assert_eq!(ws.tabs[0].layout.leaves(), ["t1", "t3"]);
+    }
+
+    #[test]
+    fn a_pane_child_whose_event_came_first_opens_beside_its_parent() {
+        let mut ws = Workspace::default();
+        ws.apply(&live(&["t1", "t5"]));
+        ws.select(ws.tabs[1].id);
+        let before = ws.selected;
+        // The core's `created` beat the run's answer: t2 waits hidden under t1's task.
+        created(&mut ws, "t2", "t1");
+        assert_eq!(ws.tabs[0].layout.leaves(), ["t1"]);
+        assert!(
+            !ws.child_started("t2", "t1", true, ws.snapshots()),
+            "nothing to apply"
+        );
+        assert_eq!(ws.tabs[0].layout.leaves(), ["t1", "t2"]);
+        assert_eq!(ws.selected, before, "the selection stays");
+        assert!(ws.pending.is_empty());
+    }
+
+    #[test]
+    fn a_pane_child_before_its_event_waits_for_its_record() {
+        let mut ws = Workspace::default();
+        ws.apply(&live(&["t1", "t5"]));
+        ws.select(ws.tabs[1].id);
+        let before = ws.selected;
+        assert!(
+            ws.child_started("t2", "t1", true, ws.snapshots()),
+            "its record is applied"
+        );
+        created(&mut ws, "t2", "t1");
+        assert_eq!(ws.tabs[0].layout.leaves(), ["t1", "t2"]);
+        assert_eq!(ws.selected, before);
+        assert!(ws.pending.is_empty());
+    }
+
+    #[test]
+    fn the_removed_list_is_bounded() {
+        let mut ws = Workspace::default();
+        ws.apply(&live(&["t1"]));
+        for i in 0..=REMOVED_MAX {
+            ws.apply(&CoreEvent::Removed {
+                terminal: format!("t{i}"),
+            });
+        }
+        assert_eq!(ws.removed.len(), REMOVED_MAX);
+        assert!(
+            ws.child_started("t0", "t1", false, ws.snapshots()),
+            "the oldest went"
+        );
+        assert!(!ws.child_started(&format!("t{REMOVED_MAX}"), "t1", false, ws.snapshots()));
+    }
+
+    fn named(ws: &mut Workspace, address: &str, parent: &str, name: &str) {
+        ws.apply(&CoreEvent::Created(TerminalInfo {
+            name: Some(name.into()),
+            ..child(address, parent)
+        }));
+    }
+
+    #[test]
+    fn a_child_call_resolves_names_and_refuses_strangers() {
+        let mut ws = Workspace::default();
+        // Two tasks: t1 with t2 (named web) and its child t3, and t5 with t6 (named web too).
+        ws.apply(&live(&["t1", "t5"]));
+        named(&mut ws, "t2", "t1", "web");
+        named(&mut ws, "t3", "t2", "tests");
+        named(&mut ws, "t6", "t5", "web");
+        assert_eq!(ws.tabs.len(), 2);
+        assert_eq!(ws.resolve_child("t1", "t2"), Ok("t2".into()));
+        assert_eq!(
+            ws.resolve_child("t1", "web"),
+            Ok("t2".into()),
+            "its own web"
+        );
+        assert_eq!(ws.resolve_child("t5", "web"), Ok("t6".into()));
+        assert_eq!(
+            ws.resolve_child("t1", "tests"),
+            Ok("t3".into()),
+            "a grandchild"
+        );
+        assert_eq!(ws.resolve_child("t2", "t3"), Ok("t3".into()));
+        let refused = Err(ErrorCode::NotAChild);
+        assert_eq!(
+            ws.resolve_child("t1", "t6"),
+            refused,
+            "another task's child"
+        );
+        assert_eq!(ws.resolve_child("t1", "t5"), refused, "another task");
+        assert_eq!(ws.resolve_child("t2", "t1"), refused, "its own parent");
+        assert_eq!(ws.resolve_child("t1", "t1"), refused, "itself");
+        assert_eq!(
+            ws.resolve_child("t3", "web"),
+            refused,
+            "a name up the chain"
+        );
+        assert_eq!(ws.resolve_child("t1", "t9"), refused, "unknown");
+        assert_eq!(ws.resolve_child("t1", "nobody"), refused, "unknown name");
+        // An address wins over a name: a child named after a stranger's address is not it.
+        named(&mut ws, "t7", "t1", "t6");
+        assert_eq!(ws.resolve_child("t1", "t6"), refused);
+        // A finished child still resolves.
+        finished(&mut ws, "t2", Some(0));
+        assert_eq!(ws.resolve_child("t1", "web"), Ok("t2".into()));
     }
 }

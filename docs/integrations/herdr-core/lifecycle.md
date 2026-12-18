@@ -113,6 +113,25 @@ and others read `XDG_CONFIG_HOME`: to check before setting them.
   git answers `internal` "git did not answer in 30 seconds" past that deadline; the git process
   already started still runs to its end on the blocking pool. `mr.open` has 120 s (its push runs
   pre-push hooks), one at a time per work tree (`busy`); see [forge.md](../forge.md).
+- The `child.*` calls (`run`, `ls`, `read`, `wait`, `send`, `interrupt`, `stop`) are a pane's
+  only (the owner gets `bad_request`); the handler passes them to the window
+  (`window::children`), which holds the panes and the core client. Every call but `run` and
+  `ls` names a child by address, else by the name of one of the caller's descendants
+  (`Workspace::resolve_child`), and acts only on what that resolves to when it descends from
+  the caller: anything else, unknown included, is `not_a_child` and nothing reaches the core.
+  `child.run` needs a program and an absolute folder; the child gets a pane's environment and
+  its own token, sh1ft's label, `parent` = the caller, and with `pane` a split waits for it
+  beside the caller (or its nearest ancestor a task holds) without selecting that task. The
+  record the run returns is applied as its `created` event at once (unless the window already
+  has it, or saw the core remove it: the workspace remembers the last 256 removed addresses,
+  never reused within one core lifetime, forgotten at each new connection; nor when a snapshot
+  came since the run started, the core's truth then, or the window has reconnected), so a call naming the child right after the answer finds it. With
+  `pane`, a child whose `created` came first opens beside the caller at once. A run whose wait fails
+  still answers with the child, `wait` null: the caller can `child.wait` it again.
+  `wait` (and `run` with `wait`) asks `terminal.wait` with a 170 s check-in (`working: true`
+  then), within 180 s; the rest within 10 s, else `internal`. A finished child is still read
+  and waited on (at once); `send` and `interrupt` refuse it (`bad_request`), `stop` succeeds
+  without the core. A core refusal is `bad_request` with its message, a lost core `internal`.
 - The `sh1ft` command (crate `sh1ft-cli`): `sh1ft hello`, `sh1ft diff` (`diff.show`),
   `sh1ft diff --print` (`diff.get`, prints the unified diff), `sh1ft mr open [--title T]
   [--description D] [--draft]` (prints the URL, then the project it is on); `--json` prints

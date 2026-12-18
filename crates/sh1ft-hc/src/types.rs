@@ -143,7 +143,8 @@ pub(crate) struct WaitResult {
 pub struct WaitOutcome {
     /// True when the wait checked in with the terminal still working.
     pub working: bool,
-    /// Why the wait ended (`exit`, `status`...); on a check-in, the status word it reports now.
+    /// Why the wait ended (`exit`, `output`...); the status word instead when a status ended
+    /// it (`idle`, `done`, `blocked`, `error`), or on a check-in the word it reports now.
     pub state: String,
     pub exit_code: Option<i32>,
     pub output: String,
@@ -153,10 +154,10 @@ impl WaitOutcome {
     pub(crate) fn new(result: WaitResult, output: String) -> Self {
         Self {
             working: !result.ended,
-            state: if result.ended {
-                result.reason
-            } else {
+            state: if !result.ended || result.reason == "status" {
                 result.status.unwrap_or(result.reason)
+            } else {
+                result.reason
             },
             exit_code: result.exit_code,
             output,
@@ -236,5 +237,22 @@ mod tests {
         let outcome = WaitOutcome::new(stale, String::new());
         assert!(!outcome.working);
         assert_eq!(outcome.state, "exit");
+    }
+
+    #[test]
+    fn a_wait_ended_by_a_status_gives_the_word() {
+        let stopped: WaitResult = serde_json::from_value(json!({
+            "terminal": "t4", "ended": true, "reason": "status", "status": "blocked",
+            "turn": 2, "children": []
+        }))
+        .unwrap();
+        let outcome = WaitOutcome::new(stopped, String::new());
+        assert!(!outcome.working);
+        assert_eq!(outcome.state, "blocked");
+        let wordless: WaitResult = serde_json::from_value(json!({
+            "terminal": "t4", "ended": true, "reason": "status", "turn": 2, "children": []
+        }))
+        .unwrap();
+        assert_eq!(WaitOutcome::new(wordless, String::new()).state, "status");
     }
 }

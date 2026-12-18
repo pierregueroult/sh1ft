@@ -100,6 +100,14 @@ fn timeout(call: &Call) -> Duration {
         Call::Hello => 10,
         Call::DiffShow { .. } | Call::DiffGet { .. } => 45,
         Call::MrOpen { .. } => 180,
+        // Past the app's own deadline on a wait, so the app answers first.
+        Call::Wait { .. } | Call::Run { wait: true, .. } => 190,
+        Call::Run { .. }
+        | Call::Ls
+        | Call::Read { .. }
+        | Call::Send { .. }
+        | Call::Interrupt { .. }
+        | Call::Stop { .. } => 15,
     })
 }
 

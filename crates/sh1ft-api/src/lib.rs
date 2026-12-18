@@ -7,6 +7,7 @@ mod wire;
 
 pub use client::{ClientError, call};
 pub use wire::{
-    ApiError, Call, DiffGetResult, DiffShowResult, ENV_SOCKET, ENV_TOKEN, ErrorCode, FileStat,
-    HelloResult, MrOpenResult, PROTOCOL_VERSION, Request, Response,
+    ApiError, Call, ChildInfo, DiffGetResult, DiffShowResult, ENV_SOCKET, ENV_TOKEN, ErrorCode,
+    FileStat, HelloResult, LsResult, MrOpenResult, PROTOCOL_VERSION, ReadResult, Request, Response,
+    RunResult, WaitReply,
 };
