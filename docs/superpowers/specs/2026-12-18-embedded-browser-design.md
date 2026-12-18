@@ -81,7 +81,7 @@ The owner chose how to get there (2026-12-18):
 
 - One `.dmg`, nothing else to install
   ([0003](../../architecture/decisions/0003-single-dmg-distribution.md)): Chromium ships inside
-  the app. The vision accepted about 150 MB more; step 1 measures the real cost (see "Which
+  the app. The vision accepted about 150 MB more; spike 03 measured the real cost (see "Which
   Chromium").
 - macOS first ([0004](../../architecture/decisions/0004-macos-first.md)), Apple Silicon only
   for the browser (owner, 2026-12-18): no x64 Chromium is shipped.
@@ -137,8 +137,10 @@ The owner chose how to get there (2026-12-18):
 - **CDP events for bugs**: `Runtime.consoleAPICalled`, `Log.entryAdded`,
   `Runtime.exceptionThrown` (promise rejections included), `Network.responseReceived`,
   `Network.loadingFailed`. **Frames**: `Page.startScreencast` sends a frame when the page repaints,
-  each acknowledged with `Page.screencastFrameAck`. Both from memory of the protocol pages, to be
-  checked against https://chromedevtools.github.io/devtools-protocol/ in step 1.
+  each acknowledged with `Page.screencastFrameAck`. Both checked in spike 03 against
+  https://chromedevtools.github.io/devtools-protocol/ and observed live: none of the five events is
+  deprecated; the screencast methods are experimental; `Security.certificateError` and its two
+  commands, used for certificates, are deprecated (see "Step 1 design").
 
 ## Approaches considered
 
@@ -199,9 +201,8 @@ sh1ft.app
   files and the answer carries their paths.
 - **No tokio** (builder's call): sh1ft runs on `smol`. The engine writes its own small CDP client
   over the pipe (the transport is a few hundred lines: NUL-framed JSON, ids, sessions, events) and
-  reuses only generated types, if their crate pulls no runtime. `chromiumoxide` itself is not used:
-  it is built around a WebSocket connection and has no pipe (its runtime needs to be checked
-  before reusing anything from it).
+  hand-writes the CDP types of the methods step 1 uses (see "Dependencies to ask for").
+  `chromiumoxide` itself is not used: it is built around a WebSocket connection and has no pipe.
 
 ### One browser per task
 
@@ -210,22 +211,25 @@ sh1ft.app
   pane of that task, or when the owner opens a browser pane from `+ Add`. Builder's call, against one
   shared Chromium with a browser context per task: a separate process contains a renderer crash
   or a runaway page to one task, kills cleanly, and keeps cookies apart without relying on
-  context isolation. The cost is memory, a few hundred MB per open browser; step 1 measures it.
+  context isolation. The cost is memory, spike 03 measured about 176 MiB of physical footprint per idle browser and about 408 MiB
+  while it screencasts.
 - **The task owns it, not a family.** A task holds several root panes (an agent, a shell, an
   editor), each its own token family, and a browser the owner opened from `+ Add` has no opening
   pane at all. So every pane of the task, root or child, drives the task's browser (a child agent
   reviewing in the same task uses the same browser, same tabs, same login). The server resolves
   the caller's task from its token's terminal through the window (a `UiRequest`, as `child.*`
-  calls do: the terminal's tab, or the tab of its root ancestor for a child on no layout), never from a `cwd` or anything the command sends, and compares it with the browser's
-  task. A pane of another task is refused with `not_your_browser`. A pane moved to another task
-  drives that task's browser from then on.
+  calls do: the terminal's tab, or the tab of its root ancestor for a child on no layout), never
+  from a `cwd` or anything the command sends, and compares it with the browser's
+  task. A pane of another task is refused with `not_your_browser`, which has no case in step 1 (no
+  call names a task) and comes with the first step whose calls can name one. A pane moved to
+  another task drives that task's browser from then on.
 - **It ends when its task closes**, when sh1ft quits, or with `sh1ft browser close`. Its profile
   folder is deleted when it ends, unless the agent saved a state (step 4).
 - **Idle browsers are stopped** (builder's call, from the performance audit): a browser with no
   command and no owner input for 15 minutes, whose pane is not on screen, is stopped the way a
   crash stops it (profile kept, reopened on the next call, the answer says so). At most 4
-  browsers live at once: opening a fifth stops the one idle the longest first. Step 1's spike
-  measures memory with 1, 4 and 8 browsers and may move both numbers.
+  browsers live at once: opening a fifth stops the one idle the longest first. Spike 03 measured
+  1, 4 and 8 browsers (177, 703 and 1,408 MiB) and moved neither number.
 - **A crash keeps the profile** (builder's call): when Chromium dies on its own, or sh1ft
   crashes, the profile folder stays, and the next `sh1ft browser` call of that task reopens the
   browser on it, so cookies and the login survive; open tabs and page state do not. The answer
@@ -261,8 +265,8 @@ sh1ft.app
   in place if the spike shows it is cheaper. The spike runs a moving page for 5 minutes at
   30 fps and fails if the process grows by more than 50 MB.
 - **Target**: smooth to watch, about 30 frames per second while the page moves, and an owner's
-  click visible in the pane within 100 ms on this machine. Step 1's spike measures GPUI's image
-  path against it; if it falls short, the fallbacks are, in order, a lower screencast size, a
+  click visible in the pane within 100 ms on this machine. Spike 03 measured GPUI's image
+  path against it (see "Step 1 design"); if it falls short, the fallbacks are, in order, a lower screencast size, a
   texture updated in place instead of a new image per frame, a lower rate.
 - **The bar**: the page's title and URL, back, forward, reload, the tab count when more than one,
   and the usual minimize, fill, close. Clicking the URL lets the owner type a new one.
@@ -314,7 +318,7 @@ painted by sh1ft over the frame: none of it is in the page, its DOM or the agent
   spotlight leave, the pill becomes "Rendre la main", and an agent's command that would act on
   the page is refused with `owner_has_control` (reading, snapshots and screenshots still work)
   until the owner gives it back. Clicking or typing in the page without taking control goes
-  through as described above and locks nothing. The key is chosen in step 1: not a bare Escape,
+  through as described above and locks nothing. The key is fixed in "Step 1 design": not a bare Escape,
   which pages use.
 - **Viewport chips.** At the bottom left of the frame: the viewport size and the color scheme
   (`1280×800`, `clair`), so the owner knows what the agent is testing at a glance.
@@ -329,10 +333,10 @@ painted by sh1ft over the frame: none of it is in the page, its DOM or the agent
   the pane is visible") holds. Chosen against a line of its own and a hover-only globe, because
   a task with children already holds two lines.
 
-When each part lands: the cursor, the ring, the labels, the spotlight, take control and the
-viewport chips in step 1 for the gestures that exist then (`open`, `goto`, `reload`), and as
-each later step adds gestures; intent and history in step 1; the bug counts in step 2, with the
-event log; the sidebar thumbnail in step 1.
+When each part lands: the cursor, the ring, the labels and the spotlight with step 3's first
+gesture that has a target (step 1's gestures have no element or point to show); step 1 draws the
+intent, the history, take control, the viewport chips and the sidebar thumbnail; the bug counts in
+step 2, with the event log.
 
 ### The command
 
@@ -457,6 +461,131 @@ The reference day becomes possible at the end of step 3 (log in with a form, cli
 read errors, screenshot) and comfortable at the end of step 4 (stay logged in, mobile and dark
 mode presets).
 
+## Step 1 design
+
+Status: approved by the owner (2026-12-18), every builder's proposal included. Every number
+comes from [spike 03](../../spikes/03-chromium-pipe.md) (Apple M3 Pro, a 100 Hz display). A value
+marked "builder's proposal" was the builder's call, approved as written; the others follow from
+the spike or from the decisions above.
+
+### The pinned release and how to move it
+
+- **Pin**: ungoogled-chromium-macos tag `159.0.8154.107-1.1`, asset
+  `ungoogled-chromium_159.0.8154.107-1.1_arm64-macos.dmg`, sha256
+  `a8317876f4aa44ea96097ad82989ac209b059c3055c84799a45126946d6539bb` (the release notes and the
+  GitHub asset digest agree; the download matched). Chromium 159 is the current stable major.
+  The asset is a dmg: no zip is published, so `cargo xtask chromium` mounts it, it does not unzip.
+- **Moving it** is its own change, in this order: take the release from the project's GitHub release
+  page; check the downloaded asset against the published checksum (it comes from the same release
+  page as the asset: it catches corruption, not a compromised release); run `codesign -dv
+  --verbose=4` and `spctl -a -vv` on the upstream app before stripping anything, which is what
+  authenticates it (the pinned one is `Developer ID Application: Qian Qian (B9A88FL5XJ)`, notarized,
+  `source=Notarized Developer ID`), and compare with what is written here; record the new tag, url,
+  upstream checksum and our own sha256 in `xtask/chromium.toml`; run the parity suite until green,
+  including the certificate tests (see "Certificates"). A pin that falls more than one stable
+  release behind is a switch condition (see "Which Chromium").
+
+### Bundle layout and size
+
+- `Contents/Helpers/Chromium.app`, signed inside-out before the outer app;
+  `Contents/Resources/chromium/LICENSE` and `credits.html`, taken from the release.
+- **Size**: the re-signed app is 380 MiB installed. The `.dmg` grows by **191 MB** (182 MiB):
+  11,134,584 bytes without Chromium against 201,995,182 bytes with it. That is under the 250 MB
+  line.
+
+### Signing
+
+- What the spike proved: signed as Chromium's `parts.py` does (hardened runtime with library
+  validation), an ad-hoc copy dies in dyld ("different Team IDs": ad-hoc code has no Team ID).
+  Adding `com.apple.security.cs.disable-library-validation` then fails on the `restrict` flag.
+  What launches ad hoc: hardened runtime, `disable-library-validation`, no `restrict`.
+- What the spike did not prove: Developer ID signing (this Mac has no identity) and a Gatekeeper
+  launch on a clean Mac (no second Mac; `spctl` rejects the ad-hoc test dmg, as expected).
+- **Builder's proposal**: while sh1ft is ad hoc
+  ([0003](../../architecture/decisions/0003-single-dmg-distribution.md)), `cargo xtask dmg` signs
+  Chromium ad hoc, with hardened runtime, Chromium's entitlements (`app-entitlements.plist` on the
+  app; `allow-jit` on the Renderer and GPU helpers, their Aperitif twins included; none on the
+  others), plus `disable-library-validation` on every component, and no `restrict`. The day sh1ft
+  has a Developer ID, sign with `parts.py`'s options, drop `disable-library-validation` unless a
+  launch fails, and run the clean-Mac check then. `disable-library-validation` removes dyld's
+  barrier against dylibs from another team or signed ad hoc: until then, a local process that can
+  write into the installed `Chromium.app` can run its code inside a process that carries the
+  bundle's identity, and the bundle's integrity rests only on file system permissions.
+
+### Frames
+
+- **Format**: JPEG, quality **75** (builder's proposal, chosen as the middle of 60, 75 and 85, not
+  judged by eye). On the heavy page at 1280x800 a frame is 190 KiB and decodes in 3.6 ms.
+- **Size** (builder's proposal, it follows from the Retina proposal below): `maxWidth` and
+  `maxHeight` of the screencast are the pane's size, in device pixels.
+- **Retina** (builder's proposal): the screencast ignores the emulated `deviceScaleFactor` (frames
+  stay 900x560 with a factor of 2). Chromium is launched with `--force-device-scale-factor=2`, and
+  the screencast asks for the pane's device-pixel size: 1800x1120 frames run at 59.8 drawn fps,
+  decode 6.9 ms median at q75 on the heavy page (spike table; 5.6 to 7.9 across qualities). This
+  adds a flag to the list in "Security". Screenshots honor the emulated factor either way. The
+  alternative is 1x frames scaled up, which is cheaper and blurs text.
+- **Rate** (builder's proposal): Chromium's default, one frame per repaint. Measured **59.3 to 60.0
+  drawn fps** at 1280x800, 900x560 and 1800x1120, light and heavy; 49.3 fps at 2560x1600 heavy (741
+  KiB, 14.0 ms decode). `everyNthFrame: 2` gives 30.0 fps and is the knob if CPU cost shows. The
+  target of "about 30 fps" above is met with room. On a display that is not a multiple of 60 Hz,
+  frames land unevenly (10 and 20 ms on the 100 Hz screen); the ProMotion 120 Hz screen was not
+  measured.
+- **Latency**: owner's click to a changed pixel, upper bound (the tick after the present), median /
+  p95 / max over 20 clicks: static page 35 / 45 / 56 ms, moving page 45 / 56 / 56 ms, heavy moving
+  page 51 / 61 / 95 ms. Under the 100 ms target. The handlers were called from the test, not by
+  real OS input.
+- **One image alive**: one `cx.drop_image` per replaced image is enough, no texture updated in
+  place. A frame counts as drawn and is acknowledged once its image is in the scene GPUI presents
+  (a paint-time marker after the image; `on_next_frame` alone runs before `draw` and reads 7 to 14
+  ms early). The previous image is dropped from there. Over 300 s at 60 fps the client's footprint
+  moved +4.8 MiB (30 fps: +5.5 MiB); without `drop_image` it grows 149 MiB a second.
+- **Decoder**: `image` 0.25 with `default-features = false, features = ["jpeg"]` (`zune-jpeg`), on
+  a background thread, then the BGRA swap as `repos/gpui/src/elements/img.rs` does. GPUI's asset
+  path is not used.
+
+### Certificates
+
+- **Mechanism**: `Security.certificateError`, answered with `Security.handleCertificateError` after
+  `Security.setOverrideCertificateErrors`, enabled per page session after `Security.enable`. The
+  engine compares the exact host of `requestURL` with `localhost`, `127.0.0.1` and `::1` (any port
+  on those three hosts): `continue` for those, `cancel` otherwise. The spike verified
+  `https://localhost:8732/` loads, `https://127.0.0.1:8732/` is refused when only `localhost` is
+  allowed, and a redirect from `localhost` to `127.0.0.1` is refused. Subresources raise the event
+  too.
+- **It is deprecated** (builder's proposal: use it anyway). Task 5's tests guard it, so a Chromium
+  that drops it fails the parity suite when the pin moves. The documented fallbacks, both untested:
+  a per-context proxy (`Target.createBrowserContext` with `proxyServer`) in front of the dev
+  server, or `--ignore-certificate-errors-spki-list` (pins a certificate, not a host).
+  `Security.setIgnoreCertificateErrors` cannot name a host and is not used.
+
+### Take control
+
+The key is `cmd-shift-return` (builder's proposal), never a bare Escape.
+
+### Limits and memory
+
+- **At most 4 browsers, 15 minutes idle off screen**: unchanged. Measured as physical footprint:
+  177, 703 and 1,408 MiB for 1, 4 and 8 browsers (about 176 MiB per idle browser, 9 processes each);
+  one browser screencasting the heavy page holds about 408 MiB once settled (403 to 436 MiB), the
+  same at 60 and 30 fps. Four screencasting browsers would cost about 1.6 GiB (4 x 408, not
+  measured); the idle stop and the rule "screencast only while visible" keep that to the browsers on
+  screen.
+- **Memory is measured as physical footprint** (`proc_pid_rusage`, `ri_phys_footprint`), never RSS,
+  for every later check, the leak check of Task 11 included: RSS of one browser's tree reads 798
+  MiB against a 177 MiB footprint, and it hid growth in the client.
+
+### Known differences from Chrome
+
+The user agent says `HeadlessChrome/159.0.0.0` and `navigator.webdriver` is `true`: some sites
+treat either as a bot. No H.264 or AAC. No side-by-side comparison with Chrome was made; the
+fixture app (grid, `:has()`, `oklch()`, `color-mix()`, a web font, ES modules) rendered as written.
+
+### Page dialogs
+
+Builder's proposal: until step 3 brings `dialog-accept` and `dialog-dismiss`, a page dialog is
+dismissed at once so `load` can fire, and the answer reports it (`dismissed_dialogs`, with the
+messages).
+
 ## How we know it works as well as Playwright
 
 - **A parity suite**: local fixture pages under `crates/sh1ft-browser/tests/fixtures/`, each a
@@ -519,9 +648,8 @@ Consequences:
   formats will not play. Accepted: front-end testing rarely needs them.
 - **Mode**: full Chromium in `--headless` (the real Chrome code path); A ships no
   `headless_shell`. B may build it later if memory or size calls for it.
-- **Size**: not measured for ungoogled-chromium; a Chromium arm64 snapshot zip is 190 MB, so
-  expect about that, above the vision's 150 MB. Step 1's spike measures what it adds to the
-  `.dmg`; the owner is told if it goes beyond 250 MB.
+- **Size**: measured in spike 03: the `.dmg` grows by **191 MB**, above the vision's 150 MB and
+  under the 250 MB line.
 - **Updates**: the pinned release moves like a vendored dependency, in its own change, with the
   parity suite green. Following Chromium's security releases is part of sh1ft's own releases.
 - **The spike checks first**, before any engine code: the pinned release starts headless on the
@@ -542,7 +670,8 @@ Consequences:
   reading its snapshot. Same standing as terminal output; recorded in `docs/risks.md` in step 1, since `open` reaches
   any URL from then on.
 - **Chromium flags**: `--user-data-dir` per task, `--use-mock-keychain`, `--no-first-run`,
-  `--no-default-browser-check`, no `--no-sandbox`, never `--ignore-certificate-errors`.
+  `--no-default-browser-check`, `--force-device-scale-factor=2` (Retina, see "Step 1 design"),
+  no `--no-sandbox`, never `--ignore-certificate-errors`.
 - **Certificate errors are accepted only for `localhost`, `127.0.0.1` and `::1`** (dev servers
   with self-signed certificates), never elsewhere (builder's call). Global switches
   (`--ignore-certificate-errors`, `Security.setIgnoreCertificateErrors`) cannot say that, so the
@@ -554,12 +683,15 @@ Consequences:
 
 ## Dependencies to ask for
 
-Expected, each asked of the owner when its step needs it:
+Each asked of the owner when its step needs it. Step 1 (builder's proposal, from spike 03):
 
-- `chromiumoxide_cdp` (generated CDP types), or a smaller generated set of our own from the
-  protocol's JSON: step 1 decides.
-- A JPEG decoder for frames (`zune-jpeg` or `image` with only its JPEG feature), unless GPUI's own
-  image loading decodes JPEG bytes directly: step 1 checks.
+- `image` 0.25 with `default-features = false, features = ["jpeg"]` in `sh1ft`, already compiled
+  through GPUI.
+- `libc` in `sh1ft-browser`, for `dup2` and `setpgid` in `pre_exec` (`std` cannot place fds 3 and
+  4), already in `Cargo.lock`.
+- CDP types written by hand for the roughly 25 methods step 1 uses, no `chromiumoxide_cdp`.
+
+Nothing else. Later steps list theirs in their own design.
 
 ## Builder's calls (made while writing, open to the owner's correction)
 
@@ -568,7 +700,7 @@ Expected, each asked of the owner when its step needs it:
 - Files land outside the working tree by default.
 - The bug line in every action's answer.
 - 10 s action timeout, 30 s connection retry on `open` and `goto`.
-- Certificate errors accepted for `localhost` only.
+- Certificate errors accepted for `localhost`, `127.0.0.1` and `::1` only.
 - The browser pane's leaf is per task (`browser:<task>`), not per terminal.
 - A crash keeps the profile; a normal end deletes it.
 - Cross-origin iframes in scope, flat CDP sessions from step 1.
