@@ -9,9 +9,12 @@ use gpui::{
 };
 
 use crate::awake::Mode;
+use crate::diff::review::sanitize;
 use crate::layout::Rect;
 use crate::panebar::bar_text;
-use crate::sections::{Section, TaskRow, pane_section, task_row, task_sections};
+use crate::sections::{
+    Section, TaskRow, child_label, child_waits, pane_section, task_row, task_sections,
+};
 use crate::sidebar::icon;
 use crate::theme::{self, Chrome, KbdSize};
 use crate::window::WorkspaceWindow;
@@ -35,14 +38,16 @@ const SHOW_GAP: f32 = 10.;
 const DOT: f32 = 6.;
 const DOT_RING: f32 = 1.;
 
-/// A shelf chip's words: its pane's bar title, and whether that pane waits for the owner (it
-/// would put its task in Needs you).
+/// A shelf chip's words: its pane's bar title (a child's name, else its agent or program), and
+/// whether that pane waits for the owner (it would put its task in Needs you).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Chip {
     pub title: String,
     /// The bar's muted line, when another chip has the same title.
     pub place: Option<String>,
     pub waits: bool,
+    /// A child command that failed: it stays until the owner closes it.
+    pub failed: bool,
 }
 
 /// The selected task's chips, in [`Workspace::shelf_chips`] order: the shelved panes, then the
@@ -51,18 +56,35 @@ pub(crate) fn chips(ws: &Workspace, now_ms: u64) -> Vec<Chip> {
     let texts: Vec<_> = ws
         .shelf_chips()
         .iter()
-        .map(|leaf| (leaf.clone(), bar_text(ws, leaf, now_ms)))
+        .map(|leaf| {
+            let mut text = bar_text(ws, leaf, now_ms);
+            let child = ws.pane(leaf).filter(|p| ws.is_child(&p.address));
+            if let Some(pane) = child {
+                text.title = sanitize(&child_label(pane));
+            }
+            (leaf.clone(), text, child)
+        })
         .collect();
     texts
         .iter()
-        .map(|(leaf, text)| {
-            let twin = texts.iter().filter(|(_, t)| t.title == text.title).count() > 1;
+        .map(|(leaf, text, child)| {
+            let twin = texts
+                .iter()
+                .filter(|(_, t, _)| t.title == text.title)
+                .count()
+                > 1;
+            // A child needs you only when blocked, as on its task's row.
+            let waits = match child {
+                Some(pane) => pane.agent && !pane.finished && child_waits(pane),
+                None => ws
+                    .pane(leaf)
+                    .is_some_and(|p| pane_section(p) == Some(Section::Attention)),
+            };
             Chip {
                 title: text.title.clone(),
                 place: Some(text.sub.clone()).filter(|sub| twin && !sub.is_empty()),
-                waits: ws
-                    .pane(leaf)
-                    .is_some_and(|p| pane_section(p) == Some(Section::Attention)),
+                waits,
+                failed: child.is_some_and(|p| p.failed_command()),
             }
         })
         .collect()
@@ -224,7 +246,15 @@ fn shelf_chip(
                     .bg(c.status(Some("blocked"))),
             )
         })
-        .child(div().text_color(c.text).child(chip_words.title))
+        // A failed command: its dot and its name in the error colour.
+        .when(chip_words.failed, |d| {
+            d.child(div().flex_none().size(px(6.)).rounded_full().bg(c.danger))
+        })
+        .child(
+            div()
+                .text_color(if chip_words.failed { c.danger } else { c.text })
+                .child(chip_words.title),
+        )
         .children(chip_words.place.map(|place| {
             div()
                 .text_size(px(theme::TEXT_XS))
@@ -429,6 +459,7 @@ mod tests {
                 title: "Claude Code".into(),
                 place: None,
                 waits: true,
+                failed: false,
             }]
         );
         // Filled: the other visible panes show as chips too, after the shelf.
@@ -477,6 +508,43 @@ mod tests {
         }
         let waits: Vec<bool> = chips(&ws, 0).iter().map(|c| c.waits).collect();
         assert_eq!(waits, [false, false], "seen, they have settled");
+    }
+
+    #[test]
+    fn a_child_chip_says_its_name_waits_when_blocked_and_marks_a_failure() {
+        let mut ws = Workspace::default();
+        ws.apply(&CoreEvent::Snapshot(vec![terminal("a", None)]));
+        let child = |address: &str, state: Option<&str>| TerminalInfo {
+            parent: Some("a".into()),
+            die_with_parent: true,
+            ..terminal(address, state)
+        };
+        ws.apply(&CoreEvent::Created(TerminalInfo {
+            name: Some("reviewer".into()),
+            ..child("b", Some("idle"))
+        }));
+        ws.apply(&CoreEvent::Created(child("c", Some("blocked"))));
+        ws.apply(&CoreEvent::Created(TerminalInfo {
+            argv: vec!["cargo".into(), "test".into()],
+            ..child("d", None)
+        }));
+        ws.apply(&CoreEvent::Finished {
+            terminal: "d".into(),
+            exit_code: Some(101),
+        });
+        let words: Vec<(String, bool, bool)> = chips(&ws, 0)
+            .into_iter()
+            .map(|c| (c.title, c.waits, c.failed))
+            .collect();
+        assert_eq!(
+            words,
+            [
+                ("reviewer".into(), false, false),
+                ("Claude Code".into(), true, false),
+                ("cargo".into(), false, true),
+            ],
+            "a fresh idle child does not need you; a failed command says so"
+        );
     }
 
     #[test]

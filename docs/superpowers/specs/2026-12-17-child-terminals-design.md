@@ -1,7 +1,8 @@
 # Child terminals: agents and commands under their parent task
 
 Date: 2026-12-17 - Status: approved by the owner (2026-12-17); sidebar look revised by the owner
-(2026-12-18, see "Sidebar look")
+(2026-12-18, see "Sidebar look"); children moved to their task's shelf by the owner (2026-12-18,
+see "Children on the shelf")
 
 Follows [the task view](2026-12-16-task-view-design.md) and prepares the coordinator of
 [the agent harness vision](2026-12-16-agent-harness-vision-design.md). Runs beside the agent
@@ -27,9 +28,12 @@ without stopping it.
 2. **Children belong to their parent's task**, never to a task of their own.
 3. **Child agents get a line each** under the task row, most urgent first, then `+ N done`.
 4. **Child commands share one compact line of chips**: running, succeeded, failed, then `+N`.
+   (Superseded on 2026-12-18: children are chips on their task's top-bar shelf, see "Children on
+   the shelf".)
 5. **A waiting child agent raises its task to "Needs you".** A failed command does not.
 6. **A click on a child line or chip opens its terminal as a pane** in the parent's task.
-7. **Closing a child's pane does not stop it**: it goes back to its line or chip.
+7. **Closing a child's pane does not stop it**: it goes back to its line or chip. (Superseded on
+   2026-12-18: `cmd-w` stops a child for good, see "Children on the shelf".)
 
 ## Non-goals
 
@@ -98,9 +102,11 @@ without stopping it.
 - **Origin does not matter:** any terminal whose parent is in a task is a child, whether an agent
   or the owner started it.
 - **Closing a child's pane** (`cmd-w`) takes it out of the tree only; it goes back under its
-  parent. Stopping it is an explicit gesture.
+  parent. Stopping it is an explicit gesture. (Superseded on 2026-12-18: `cmd-w` stops it, see
+  "Children on the shelf".)
 - **Finished commands** keep their chip while the core keeps their record; a command started with
-  `--rm` disappears when it exits.
+  `--rm` disappears when it exits. (Superseded on 2026-12-18: only a failed command keeps a shelf
+  chip, see "Children on the shelf".)
 - **Context text:** this lot adds the `sh1ft run` paragraph to `crates/sh1ft-cli/src/context.md`
   (agent context lot, commit `0399e70` on `feat/agent-context`), in English, imperative, placed
   before its last line (`Run sh1ft help for every command.`). The file is 1014 characters and its
@@ -150,7 +156,8 @@ task) stand.
   attention colour when K > 0. Right, the commands as a segmented bar, one cell per command
   (running: accent, succeeded: green, failed: error colour, stopped: neutral), with
   `N cmd` and `· K failed` below. A click on a live face or cell opens that child (a finished
-  one only shows its tip); hovering shows its name, provider, state and age.
+  one only shows its tip); hovering shows its name, provider, state and age. (Commands' bar
+  removed on 2026-12-18: commands live on the task's shelf, see "Children on the shelf".)
 - **A stopped command is not a failure:** a command ended by a signal (the owner's or the
   parent's stop) is neutral; only a non-zero exit is red.
 - **A command is named by its program** (the core record's foreground program or `argv[0]`
@@ -158,6 +165,7 @@ task) stand.
 - **The task keeps its own title:** a blocked child no longer renames the row; the row's state
   reads `1 child waiting` (`N children waiting`) in the attention colour instead.
 - **An opened child stays in the crew**, its face marked as open, instead of leaving the line.
+  (Since 2026-12-18 "open" means in the task's tree; a child on the shelf is not marked.)
 - **Faces:** every agent gets a generated face instead of its provider's logo, children and task
   rows alike (a shell keeps the shell tile). Style "little heads": a theme-tuned background colour,
   a light head shape (circle, square, triangle, diamond, each with its own light tint, kept
@@ -207,3 +215,60 @@ task) stand.
 - **`parent` on events:** the field is added to `TerminalInfo`; the builder checks that the
   pinned core (v0.1.23) sends it on `created` events, else reads it with `terminal.get` once per
   new terminal.
+
+## Children on the shelf (decided by the owner, 2026-12-18)
+
+The crew showed children but their terminals were nowhere until clicked, and commands crowded
+the row with a bar. The owner decided that every child is always open, as a pane of its parent's
+task, minimized to that task's shelf. This replaces approach A's "not itself a pane of a layout"
+and the hidden children: membership still comes from `parent`, the shelf now holds where a child
+sits.
+
+- **A child is always open:** a real pane of its parent's task, on the task's shelf (a chip in the
+  top bar) by default. It is never focused, selected or expanded on its own; a click on its chip
+  restores it beside its parent. Agents and commands alike.
+- **`sh1ft run --pane`** still opens it expanded beside its caller, without taking the focus.
+- **When a child finishes**, it leaves the shelf (and the tree) on its own if it went well: exit 0,
+  any agent that exited, a command stopped by a signal (no exit code). A failed command (non-zero
+  exit) stays, its chip and its name in the error colour, its pane showing its last screen, until
+  the owner closes it. Its record stays readable (`sh1ft ls`, `read`, `wait`) while the core keeps
+  it.
+- **`cmd-w` on a child's pane stops it for good:** the terminal is killed (when it still runs) and
+  the pane leaves the task, never put back. While an agent works or waits, or a command still
+  runs, a question asks first (`Stop <name>? It is working.`, Stop or Cancel); an idle agent or
+  a finished child closes at once. The palette's `Stop child terminal` is gone.
+- **Sidebar:** the commands' bar and its `N cmd · K failed` text are gone, and so is the row's
+  `N panes`. The agents' faces stay; a click on a face, or on the waiting line's `Open`, restores
+  and focuses that child's pane.
+- **Unchanged:** membership from `parent`, the descendants-only API, one repository per family,
+  `sh1ft ls/read/wait`, a blocked child raising its task to "Needs you" (open or on the shelf),
+  and the rule that only a blocked child does.
+
+### Builder's calls (open to the owner's correction)
+
+- **Reconnect:** a child keeps the place `ui.json` saved for it, in the tree or on the shelf; a
+  live child sh1ft did not know goes on its task's shelf. A failed command that ended while
+  sh1ft was closed comes back as a chip (with an empty screen: the core attaches no finished
+  terminal); one sh1ft already knew stays where the owner left it.
+- **Last screen:** the window attaches every running child, shelved or in an unselected task, as
+  soon as it appears, since the core refuses to attach a finished terminal. It costs one stream
+  per child.
+- **Chip words:** the child's name, else its agent's provider (`Claude Code`), else its command's
+  program (`cargo`, never the wrapping shell). A failed command adds a dot and its name in the
+  error colour. A child's chip shows the waiting dot only when blocked, as its task's row.
+- **A child the owner closed** is marked closed: no snapshot or event brings it back. Its record
+  is not removed at once (its parent may still `sh1ft read` it); sh1ft removes it when its task
+  closes, as any finished child.
+- **A moved child** (dragged to another task) belongs to the task holding it.
+- **Hidden children are gone:** there is no child outside its task any more, so `open_child`,
+  `hide_child` and `reveal` were removed; a child is brought in front by focusing it.
+- **A tree never empties onto a child:** when the last pane of a task's tree goes, the first
+  shelved pane of the task's own comes back in its place, never a child while one is there. A
+  tree cannot be empty (a task always shows a pane), so with only children left the one nearest
+  the task (fewest ancestors) comes back and holds the task's focus; the selected task does not
+  change.
+- **Labels are sanitized:** chip and dialog labels, as every label `sanitize` cleans, lose the
+  bidirectional controls and the line and paragraph separators as well as the control characters.
+  File content is not a label: the diff pane (lines, hunk headers, paths) and the quotes sent to
+  the agent show those characters as markers (`<U+202E>`, in the danger colour on a diff line), so
+  a change hiding behind one never looks clean.

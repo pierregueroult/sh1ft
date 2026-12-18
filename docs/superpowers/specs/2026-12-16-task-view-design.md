@@ -156,6 +156,8 @@ The owner saw five directions on the canvas:
   shelf chip carries the orange dot.
 - **Row facts** come only from what sh1ft already knows: `N panes`, the folder of a plain shell,
   `MR !N` once sh1ft opened or found the task's merge request. No test or CI status in this cut.
+  (`N panes` removed on 2026-12-18: children fill a task's shelf, see
+  [child terminals](2026-12-17-child-terminals-design.md#children-on-the-shelf-decided-by-the-owner-2026-12-18).)
 - **Shelf:** chips in the order panes were minimized. Restoring puts the pane back beside the pane
   it left, in the same direction; when that pane is gone, to the right of the focused pane. The
   last visible pane of a task cannot be minimized (the key does nothing, the button is dimmed).
