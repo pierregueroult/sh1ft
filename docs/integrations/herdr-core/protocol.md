@@ -49,13 +49,18 @@ count them as a person typing. Not done in the spike yet.
 | `terminal.kill` | end a terminal's program |
 | `events.subscribe` | snapshot then ordered `event` notifications (created, lost, restarted, finished, status, turn, title, size...), `heartbeat` every 15 s, `missed` + fresh snapshot when behind. Feeds the tab list and agent status (`sh1ft-hc` `subscribe`) |
 | `terminal.list`, `terminal.rm` | list (`{terminals: [...]}`, `all` adds finished ones); remove a finished terminal |
-| `terminal.read` | screen plus history as text (`Client::read`; `Client::wait` also reads the screen after `terminal.wait`) |
+| `terminal.read` | screen plus `lines` of history as text (`Client::read`; `Client::wait` also reads the screen after `terminal.wait`) |
 | `terminal.get`, `terminal.wait`, `terminal.interrupt` | one terminal's record; wait until it stops working (`ended: false` on timeout); press its stop key. `Client::get`, `wait`, `interrupt` |
 | `server.status`, `server.restart` | pid and version; hand programs to the next core and exit, the connection closes after the reply (`Client::closed` resolves). See [lifecycle](lifecycle.md) |
 
 Every terminal record carries `parent` (the terminal that started it, set once): `terminal.list`,
 `terminal.get`, `terminal.run` and the `created` event all serialize the same record
-(`TerminalInfo.parent`). `terminal.run` takes `parent`, `outlive_parent` and `rm`.
+(`TerminalInfo.parent`). `terminal.run` takes `parent` (the core defaults it to the caller's own
+terminal; sh1ft sends it explicitly), `outlive_parent` and `rm`. Without `outlive_parent` a child ends with its
+parent's program, and its record reports `die_with_parent: true`. The `die_with_parent` request
+parameter is ignored by the core, so the client never sends it. `sh1ft-hc` models these in
+`RunRequest` and `TerminalInfo`; `sh1ft ls` and the descendant check read `parent` from the
+records. `terminal.wait` is called with `timeout: 170`, under the core's default of 180 s.
 
 New terminals run with a default headless size of 200x120 until a viewer attaches and sets its own.
 The reported terminal `identity` is `ghostty 1.3.2-dev`.

@@ -87,14 +87,39 @@ Checked end to end on 2026-12-16 with Claude Code on a throwaway gitlab.com proj
 `sh1ft diff`, a comment sent with `r`, the agent's fix, `sh1ft mr open` (push and merge
 request), `m` in the diff pane finding the same merge request, a closed pane's token refused.
 
+## Agents can start child terminals
+
+The same command starts and drives terminals under the agent's own pane (children), for a dev
+server, a test run or another agent. All take `--json` for the raw result.
+
+| Command | Does |
+| --- | --- |
+| `sh1ft run [--name N] [--pane] [--rm] [--outlive] [--cwd DIR] [--wait] -- <argv...>` | start a child. `--pane` opens it beside the agent, `--rm` removes it right after it ends (once a waiting `--wait` has its exit code; then it is gone from `ls` and `read`), `--outlive` keeps it after the agent's program ends, `--wait` waits as `wait` does |
+| `sh1ft ls` | the pane's children: address, name, kind, state, exit code |
+| `sh1ft read <child> [--lines N]` | its screen and `N` lines of history (200 by default) |
+| `sh1ft wait <child>` | wait until it stops working (its turn is done, it is `blocked`, in error or has exited), then print its screen. After 170 s (`CHILD_WAIT_SECONDS`) a child still working makes the command print nothing and exit 1 with `<child> is still working`: run it again |
+| `sh1ft send <child> <text>` | type the text and press Enter; the text is one quoted argument |
+| `sh1ft interrupt <child>` | stop its current turn |
+| `sh1ft stop <child>` | end it |
+
+A `<child>` is an address (`t4`) or the name given to `run`. Only descendants of the calling
+pane are reachable: a sibling task's terminal, the pane itself, its own parent or a typo is
+refused with `not_a_child` and nothing reaches the core. A refusal by the core on a descendant
+(`send` or `interrupt` on a finished child, a name already taken) comes back as `bad_request`.
+By default a child ends with its parent's program.
+A pane and its descendants share one repository for `sh1ft mr open` and `sh1ft diff`
+([forge](forge.md), [lifecycle](herdr-core/lifecycle.md)). A child that is an agent shows in the
+sidebar as one, with its status. The methods behind the commands are in
+[protocol](herdr-core/protocol.md#methods-used-so-far).
+
 ## Agents know they run in sh1ft
 
 An agent learns the `sh1ft` command from a `SessionStart` hook that sh1ft adds to its user config
 ([decision 0006](../architecture/decisions/0006-managed-agent-hooks.md)). The hook runs
 `sh1ft context`, which prints a short text (`crates/sh1ft-cli/src/context.md`): open the diff
-with `sh1ft diff` once the work is committed, open merge requests with `sh1ft mr open`, never
-merge. Outside a pane that can reach sh1ft (no `SH1FT_SOCKET` or `SH1FT_TOKEN`) it prints
-nothing and exits 0; it never reads stdin and never calls the API.
+with `sh1ft diff` once the work is committed, open merge requests with `sh1ft mr open`, start
+helpers with `sh1ft run`, never merge. Outside a pane that can reach sh1ft (no `SH1FT_SOCKET` or
+`SH1FT_TOKEN`) it prints nothing and exits 0; it never reads stdin and never calls the API.
 
 The settings page shows, on each installed agent's row, "sh1ft context: not set up" with "Set
 up", or "set up" with "Remove". Nothing is written until then. The registered command, fixed

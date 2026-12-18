@@ -21,4 +21,12 @@ finds the one already open. Do not use `glab` or `gh` for this.
 It refuses uncommitted changes and never pushes the default branch. Never force push. Merging
 is always the person's own act: never merge yourself.
 
+## Helpers
+
+Start helpers as children of this pane: `sh1ft run [--name N] [--pane] [--wait] -- <cmd>`
+(`--pane` shows a dev server beside you, `--wait` prints the output once it stops). Then
+`sh1ft ls`, `read`, `wait`, `send`, `interrupt` and `stop <child>`. After about 3 minutes a
+wait gives up with `still working`: run `sh1ft wait` again. You reach only your own
+descendants. A child ends with your program unless you pass `--outlive`.
+
 Run `sh1ft help` for every command.
