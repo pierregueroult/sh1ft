@@ -39,8 +39,18 @@ The release pages show no year; 2026 follows from the Codex PR merge date (Octob
 
 ### Icons
 
-Each sidebar row shows its agent on a tile (`sections::agent_icon`, keyed on the OSC 7501 `app`
-through `sections::agent_name`):
+Every agent gets a generated face instead of its provider's logo (`face::face_of`), task rows
+and child agents alike: a background from ten colors tuned per theme (`Chrome::faces`), a light
+head tinted by its shape (circle, square, triangle pointing up, diamond: outlines kept apart so
+they still read at 18 px), two eyes (dots or dashes) and a mouth
+(smile, flat, small o). The parts come from FNV-1a over the terminal's name, else its address,
+then a small xorshift, so the same agent keeps its face across relaunches; nothing is stored or
+fetched. A shell (no status) keeps Phosphor `terminal-window` on a `raised` tile.
+
+The provider moves to a one-letter pip at the face's corner (`C` Claude Code, `X` Codex, `V`
+Vibe, `?` another agent, keyed on the OSC 7501 `app` through `sections::agent_icon`), and its
+full name to the hover and the pane's bar (`reviewer · Claude Code` for a terminal started with
+a name). The palette still shows the logos of `sections::agent_icon`:
 
 | Agent | Icon | Color |
 | --- | --- | --- |
@@ -60,7 +70,7 @@ The launcher's last row, "Start a task: <query>", opens a new task running `clau
 `vibe` (those found on the login shell's `PATH`) with the query as its prompt, or a plain shell
 when none is installed. `tab` on that row switches agent, `cmd-enter` runs it from anywhere in
 the list. The agent then reports its status through OSC 7501 like any other, and the row takes
-its icon from the table above. How it is launched and which queries are refused is in
+its face and pip as above. How it is launched and which queries are refused is in
 [config](config.md#actions).
 
 ## Agents can call sh1ft
@@ -77,14 +87,39 @@ Checked end to end on 2026-12-16 with Claude Code on a throwaway gitlab.com proj
 `sh1ft diff`, a comment sent with `r`, the agent's fix, `sh1ft mr open` (push and merge
 request), `m` in the diff pane finding the same merge request, a closed pane's token refused.
 
+## Agents can start child terminals
+
+The same command starts and drives terminals under the agent's own pane (children), for a dev
+server, a test run or another agent. All take `--json` for the raw result.
+
+| Command | Does |
+| --- | --- |
+| `sh1ft run [--name N] [--pane] [--rm] [--outlive] [--cwd DIR] [--wait] -- <argv...>` | start a child. `--pane` opens it beside the agent, `--rm` removes it right after it ends (once a waiting `--wait` has its exit code; then it is gone from `ls` and `read`), `--outlive` keeps it after the agent's program ends, `--wait` waits as `wait` does |
+| `sh1ft ls` | the pane's descendants, grandchildren included: address, name, kind, state, exit code |
+| `sh1ft read <child> [--lines N]` | its screen and `N` lines of history (200 by default) |
+| `sh1ft wait <child>` | wait until it stops working (its turn is done, it is `blocked`, in error or has exited), then print its screen. It exits with the child's own code when its program ended (non-zero clamped to 1-255, 1 for a child ended by a signal), so `sh1ft run --wait -- cargo test && ...` stops on a failure, and 0 when the child stopped working without ending (an agent's turn done or blocked). After 170 s (`CHILD_WAIT_SECONDS`) a child still working makes the command print nothing and exit 1 with `<child> is still working`: run it again. `--json` prints the raw result and exits 0 |
+| `sh1ft send <child> <text>` | type the text and press Enter; the text is one quoted argument |
+| `sh1ft interrupt <child>` | stop its current turn |
+| `sh1ft stop <child>` | end it |
+
+A `<child>` is an address (`t4`) or the name given to `run`. Only descendants of the calling
+pane are reachable: a sibling task's terminal, the pane itself, its own parent or a typo is
+refused with `not_a_child` and nothing reaches the core. A refusal by the core on a descendant
+(`send` or `interrupt` on a finished child, a name already taken) comes back as `bad_request`.
+By default a child ends with its parent's program.
+A pane and its descendants share one repository for `sh1ft mr open` and `sh1ft diff`
+([forge](forge.md), [lifecycle](herdr-core/lifecycle.md)). A child that is an agent shows in the
+sidebar as one, with its status. The methods behind the commands are in
+[protocol](herdr-core/protocol.md#methods-used-so-far).
+
 ## Agents know they run in sh1ft
 
 An agent learns the `sh1ft` command from a `SessionStart` hook that sh1ft adds to its user config
 ([decision 0006](../architecture/decisions/0006-managed-agent-hooks.md)). The hook runs
 `sh1ft context`, which prints a short text (`crates/sh1ft-cli/src/context.md`): open the diff
-with `sh1ft diff` once the work is committed, open merge requests with `sh1ft mr open`, never
-merge. Outside a pane that can reach sh1ft (no `SH1FT_SOCKET` or `SH1FT_TOKEN`) it prints
-nothing and exits 0; it never reads stdin and never calls the API.
+with `sh1ft diff` once the work is committed, open merge requests with `sh1ft mr open`, start
+helpers with `sh1ft run`, never merge. Outside a pane that can reach sh1ft (no `SH1FT_SOCKET` or
+`SH1FT_TOKEN`) it prints nothing and exits 0; it never reads stdin and never calls the API.
 
 The settings page shows, on each installed agent's row, "sh1ft context: not set up" with "Set
 up", or "set up" with "Remove". Nothing is written until then. The registered command, fixed

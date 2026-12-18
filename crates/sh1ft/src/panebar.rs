@@ -6,8 +6,8 @@ use std::time::Duration;
 
 use crate::diff::diff_target;
 use crate::diff::review::sanitize;
-use crate::sections::{age, agent_name, folder_label, state_label};
-use crate::workspace::{Workspace, display_title};
+use crate::sections::{age, agent_name, folder_label, short_label, state_label};
+use crate::workspace::{Pane, Workspace, display_title};
 
 /// A pane bar's words.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -37,7 +37,12 @@ fn bar_text_in(ws: &Workspace, leaf: &str, now_ms: u64, home: Option<&Path>) -> 
         };
     };
     let program = pane.program.as_deref().filter(|p| !p.is_empty());
-    let name = || program.map_or_else(|| display_title(pane, None), str::to_owned);
+    // The name it was started with (`sh1ft run --name web`) before its program (`node`).
+    let name = || {
+        named(pane)
+            .or_else(|| program.map(str::to_owned))
+            .unwrap_or_else(|| display_title(pane, None))
+    };
     if let Some(status) = pane.status.as_ref() {
         let agent = agent_name(&status.app);
         let mut sub = state_label(status);
@@ -45,8 +50,13 @@ fn bar_text_in(ws: &Workspace, leaf: &str, now_ms: u64, home: Option<&Path>) -> 
             sub.push(' ');
             sub.push_str(&age(Duration::from_millis(now_ms.saturating_sub(since))));
         }
+        let title = match (named(pane), agent.is_empty()) {
+            (Some(own), false) => format!("{own} · {}", sanitize(&agent)),
+            (_, false) => sanitize(&agent),
+            (_, true) => sanitize(&name()),
+        };
         return BarText {
-            title: sanitize(&if agent.is_empty() { name() } else { agent }),
+            title,
             sub: sanitize(&sub),
         };
     }
@@ -65,6 +75,15 @@ fn bar_text_in(ws: &Workspace, leaf: &str, now_ms: u64, home: Option<&Path>) -> 
         title: sanitize(&name()),
         sub: sanitize(&folder_label(pane.cwd.as_deref(), home)),
     }
+}
+
+/// The name a terminal was started with (`sh1ft run --name`), cleaned and cut short as the
+/// sidebar shows it.
+fn named(pane: &Pane) -> Option<String> {
+    pane.name
+        .as_deref()
+        .filter(|n| !n.is_empty())
+        .map(short_label)
 }
 
 /// The first argument of `argv` that is not an option: the file an editor opened.
@@ -110,6 +129,58 @@ mod tests {
                 title: "Claude Code".into(),
                 sub: "Needs permission 4m".into(),
             }
+        );
+    }
+
+    #[test]
+    fn a_named_agent_bar_says_its_name_and_provider() {
+        let mut ws = Workspace::default();
+        ws.apply(&CoreEvent::Snapshot(vec![TerminalInfo {
+            name: Some("reviewer\u{1b}[2J of the whole lot".into()),
+            status: Some(Status {
+                state: "working".into(),
+                app: "claude-code".into(),
+                ..Status::default()
+            }),
+            ..terminal("a", None)
+        }]));
+        assert_eq!(
+            bar_text_in(&ws, "a", 0, None).title,
+            "reviewer[2J of t… · Claude Code"
+        );
+    }
+
+    #[test]
+    fn a_named_command_bar_says_its_name_not_its_program() {
+        let mut ws = Workspace::default();
+        ws.apply(&CoreEvent::Snapshot(vec![
+            TerminalInfo {
+                name: Some("web".into()),
+                ..terminal("a", Some(Path::new("/Users/me/code/sh1ft")))
+            },
+            TerminalInfo {
+                name: Some("helper".into()),
+                status: Some(Status {
+                    state: "working".into(),
+                    ..Status::default()
+                }),
+                ..terminal("b", None)
+            },
+        ]));
+        ws.panes[0].program = Some("node".into());
+        ws.panes[1].program = Some("bash".into());
+        let home = Some(Path::new("/Users/me"));
+        assert_eq!(
+            bar_text_in(&ws, "a", 0, home),
+            BarText {
+                title: "web".into(),
+                sub: "sh1ft".into(),
+            }
+        );
+        assert_eq!(
+            bar_text_in(&ws, "b", 0, home).title,
+            "helper",
+            "a status without a known agent"
         );
     }
 

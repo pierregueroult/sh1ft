@@ -29,8 +29,34 @@ pub enum Caller {
     /// The owner's own gestures in the UI. Built only in-process: the server never makes one,
     /// whatever a request carries.
     Owner,
-    /// The terminal whose token the request carried.
-    Terminal(String),
+    /// The pane whose token the request carried.
+    Terminal(Pane),
+}
+
+/// A pane's terminal, and the token its request carried: the token, not the address (which a
+/// new core may give again), says which family the request acts for.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Pane {
+    pub terminal: String,
+    pub token: String,
+}
+
+impl Pane {
+    pub fn new(terminal: impl Into<String>, token: impl Into<String>) -> Pane {
+        Pane {
+            terminal: terminal.into(),
+            token: token.into(),
+        }
+    }
+}
+
+/// The token stands for a pane: only its terminal shows in a log or a panic message.
+impl std::fmt::Debug for Pane {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Pane")
+            .field("terminal", &self.terminal)
+            .finish_non_exhaustive()
+    }
 }
 
 /// What answers the requests that passed the server's checks.
@@ -335,6 +361,9 @@ async fn answer(bytes: &[u8], shared: &Shared) -> Response {
     }
     shared
         .handler
-        .handle(Caller::Terminal(terminal), request.call)
+        .handle(
+            Caller::Terminal(Pane::new(terminal, request.token)),
+            request.call,
+        )
         .await
 }

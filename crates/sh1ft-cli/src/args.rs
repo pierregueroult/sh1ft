@@ -1,6 +1,7 @@
-//! The command line: `sh1ft <hello|diff|mr open|context|help> [options]`.
+//! The command line: `sh1ft <command> [options]`, see [`USAGE`].
 
-/// What the command line asks for. `json` prints the raw result.
+/// What the command line asks for. `json` prints the raw result. `child` is a child terminal's
+/// address (`t4`) or name, as the app resolves it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
     Hello {
@@ -20,6 +21,42 @@ pub enum Command {
     Context {
         agent: Option<String>,
     },
+    /// `cwd` as typed: the caller resolves it against the current folder.
+    Run {
+        argv: Vec<String>,
+        name: Option<String>,
+        pane: bool,
+        rm: bool,
+        outlive: bool,
+        cwd: Option<String>,
+        wait: bool,
+        json: bool,
+    },
+    Ls {
+        json: bool,
+    },
+    Read {
+        child: String,
+        lines: u32,
+        json: bool,
+    },
+    Wait {
+        child: String,
+        json: bool,
+    },
+    Send {
+        child: String,
+        text: String,
+        json: bool,
+    },
+    Interrupt {
+        child: String,
+        json: bool,
+    },
+    Stop {
+        child: String,
+        json: bool,
+    },
     Help,
 }
 
@@ -35,11 +72,27 @@ commands:
   diff [--print]             open the diff of this pane's task beside it; --print writes it here
   mr open [--title T] [--description D] [--draft]
                              push the branch and open its merge request
+  run [--name N] [--pane] [--rm] [--outlive] [--cwd DIR] [--wait] -- <program> [args...]
+                             start a child terminal of this pane; --pane opens it beside,
+                             --rm removes it once it ends, --outlive keeps it after this
+                             pane's program, --wait prints its output once it stops working
+  ls                         this pane's descendants: address, name, kind, state, exit code
+  read <child> [--lines N]   a child's screen and N lines of history (200)
+  wait <child>               wait until a child stops working, then print its screen;
+                             exits with the child's code when its program ended
+  send <child> <text>        type text into a child and press Enter; quote the text,
+                             it is one argument
+  interrupt <child>          stop a child's current turn
+  stop <child>               end a child
   context [--agent A]        what agents in sh1ft should know (run by their hooks)
   help                       this text
 
+<child> is an address (t4) or the name given to run
 every command but context takes --json to print the raw result
 ";
+
+/// How many lines of history `read` asks for without `--lines`.
+const DEFAULT_LINES: u32 = 200;
 
 /// What a command accepts after its name.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -48,6 +101,40 @@ enum Verb {
     Diff,
     MrOpen,
     Context,
+    Run,
+    Ls,
+    Read,
+    Wait,
+    Send,
+    Interrupt,
+    Stop,
+}
+
+impl Verb {
+    /// The words it takes besides options.
+    fn operands(self) -> &'static [&'static str] {
+        match self {
+            Verb::Hello | Verb::Diff | Verb::MrOpen | Verb::Context | Verb::Run | Verb::Ls => &[],
+            Verb::Read | Verb::Wait | Verb::Interrupt | Verb::Stop => &["child"],
+            Verb::Send => &["child", "text"],
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Verb::Hello => "hello",
+            Verb::Diff => "diff",
+            Verb::MrOpen => "mr open",
+            Verb::Context => "context",
+            Verb::Run => "run",
+            Verb::Ls => "ls",
+            Verb::Read => "read",
+            Verb::Wait => "wait",
+            Verb::Send => "send",
+            Verb::Interrupt => "interrupt",
+            Verb::Stop => "stop",
+        }
+    }
 }
 
 /// The options seen so far.
@@ -59,6 +146,17 @@ struct Options {
     title: Option<String>,
     description: Option<String>,
     agent: Option<String>,
+    name: Option<String>,
+    pane: bool,
+    rm: bool,
+    outlive: bool,
+    cwd: Option<String>,
+    wait: bool,
+    lines: Option<String>,
+    /// The words that are not options, in order.
+    operands: Vec<String>,
+    /// `run`'s program and its arguments, everything after `--`.
+    argv: Vec<String>,
 }
 
 /// The arguments after the program's name.
@@ -74,6 +172,13 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
             Some(other) => return Err(format!("unknown mr command '{other}': try 'mr open'")),
             None => return Err("mr needs a command: try 'mr open'".to_owned()),
         },
+        Some("run") => Verb::Run,
+        Some("ls") => Verb::Ls,
+        Some("read") => Verb::Read,
+        Some("wait") => Verb::Wait,
+        Some("send") => Verb::Send,
+        Some("interrupt") => Verb::Interrupt,
+        Some("stop") => Verb::Stop,
         Some(other) => return Err(format!("unknown command '{other}'")),
     };
     let mut options = Options::default();
@@ -81,8 +186,19 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
         if matches!(arg, "--help" | "-h") {
             return Ok(Command::Help);
         }
+        // Past `--` nothing is an option: `run`'s program, or words that start with `--`.
+        if arg == "--" {
+            let after = rest.by_ref().map(str::to_owned);
+            if verb == Verb::Run {
+                options.argv.extend(after);
+            } else {
+                options.operands.extend(after);
+            }
+            break;
+        }
         let Some(flag) = arg.strip_prefix("--") else {
-            return Err(format!("unexpected argument '{arg}'"));
+            options.operands.push(arg.to_owned());
+            continue;
         };
         let (name, inline) = match flag.split_once('=') {
             Some((name, value)) => (name, Some(value)),
@@ -98,8 +214,30 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
             (Verb::MrOpen, "description") => {
                 value(&mut options.description, name, inline, &mut rest)?;
             }
+            (Verb::Run, "name") => value(&mut options.name, name, inline, &mut rest)?,
+            (Verb::Run, "pane") => switch(&mut options.pane, arg, inline)?,
+            (Verb::Run, "rm") => switch(&mut options.rm, arg, inline)?,
+            (Verb::Run, "outlive") => switch(&mut options.outlive, arg, inline)?,
+            (Verb::Run, "cwd") => value(&mut options.cwd, name, inline, &mut rest)?,
+            (Verb::Run, "wait") => switch(&mut options.wait, arg, inline)?,
+            (Verb::Read, "lines") => value(&mut options.lines, name, inline, &mut rest)?,
             _ => return Err(format!("unknown option '--{name}'")),
         }
+    }
+    command_of(verb, options)
+}
+
+/// The command once every argument is read.
+fn command_of(verb: Verb, options: Options) -> Result<Command, String> {
+    let wanted = verb.operands();
+    if let Some(stray) = options.operands.get(wanted.len()) {
+        return Err(match verb {
+            Verb::Run => format!("unexpected argument '{stray}': the program goes after '--'"),
+            _ => format!("unexpected argument '{stray}'"),
+        });
+    }
+    if let Some(missing) = wanted.get(options.operands.len()) {
+        return Err(format!("{} needs a {missing}", verb.name()));
     }
     if let Some(agent) = options.agent.as_deref()
         && !CONTEXT_AGENTS.contains(&agent)
@@ -107,6 +245,8 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
         return Err(format!("unknown agent '{agent}': try claude or codex"));
     }
     let json = options.json;
+    let mut operands = options.operands.into_iter();
+    let mut operand = || operands.next().unwrap_or_default();
     Ok(match verb {
         Verb::Context => Command::Context {
             agent: options.agent,
@@ -122,6 +262,52 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
             draft: options.draft,
             json,
         },
+        Verb::Run => {
+            if options.argv.is_empty() {
+                return Err("run needs a program after '--'".to_owned());
+            }
+            Command::Run {
+                argv: options.argv,
+                name: options.name,
+                pane: options.pane,
+                rm: options.rm,
+                outlive: options.outlive,
+                cwd: options.cwd,
+                wait: options.wait,
+                json,
+            }
+        }
+        Verb::Ls => Command::Ls { json },
+        Verb::Read => Command::Read {
+            child: operand(),
+            lines: lines(options.lines.as_deref())?,
+            json,
+        },
+        Verb::Wait => Command::Wait {
+            child: operand(),
+            json,
+        },
+        Verb::Send => Command::Send {
+            child: operand(),
+            text: operand(),
+            json,
+        },
+        Verb::Interrupt => Command::Interrupt {
+            child: operand(),
+            json,
+        },
+        Verb::Stop => Command::Stop {
+            child: operand(),
+            json,
+        },
+    })
+}
+
+/// `--lines`, a whole number, or the default.
+fn lines(given: Option<&str>) -> Result<u32, String> {
+    given.map_or(Ok(DEFAULT_LINES), |n| {
+        n.parse()
+            .map_err(|_| format!("'--lines' takes a whole number, not '{n}'"))
     })
 }
 
@@ -259,6 +445,114 @@ mod tests {
             parsed(&["diff", "--agent", "claude"]).is_err(),
             "--agent is context's"
         );
+        // Under the child commands' rules: no word but its options, even past `--`.
+        assert!(parsed(&["context", "claude"]).is_err(), "no operand");
+        assert!(parsed(&["context", "--", "claude"]).is_err(), "no operand past --");
+        assert!(USAGE.lines().any(|l| l.trim_start().starts_with("context")));
+    }
+
+    #[test]
+    fn run_takes_its_program_after_the_double_dash() {
+        assert_eq!(
+            parsed(&["run", "--pane", "--name", "web", "--", "pnpm", "dev"]),
+            Ok(Command::Run {
+                argv: vec!["pnpm".into(), "dev".into()],
+                name: Some("web".into()),
+                pane: true,
+                rm: false,
+                outlive: false,
+                cwd: None,
+                wait: false,
+                json: false
+            })
+        );
+    }
+
+    #[test]
+    fn run_without_a_program_is_a_usage_error() {
+        assert!(parsed(&["run"]).is_err());
+        assert!(parsed(&["run", "--pane", "--"]).is_err());
+        assert!(
+            parsed(&["run", "pnpm", "dev"]).is_err(),
+            "the program goes after --"
+        );
+    }
+
+    #[test]
+    fn send_takes_the_child_then_the_text() {
+        assert_eq!(
+            parsed(&["send", "t4", "go on"]),
+            Ok(Command::Send {
+                child: "t4".into(),
+                text: "go on".into(),
+                json: false
+            })
+        );
+    }
+
+    #[test]
+    fn child_commands() {
+        assert_eq!(parsed(&["ls", "--json"]), Ok(Command::Ls { json: true }));
+        assert_eq!(
+            parsed(&["read", "web"]),
+            Ok(Command::Read {
+                child: "web".into(),
+                lines: 200,
+                json: false
+            })
+        );
+        assert_eq!(
+            parsed(&["read", "--lines=20", "t4"]),
+            Ok(Command::Read {
+                child: "t4".into(),
+                lines: 20,
+                json: false
+            })
+        );
+        assert!(parsed(&["read", "t4", "--lines", "many"]).is_err());
+        assert!(parsed(&["wait"]).unwrap_err().contains("child"));
+        assert!(
+            parsed(&["stop", "t4", "t5"]).is_err(),
+            "one child at a time"
+        );
+        assert!(parsed(&["send", "t4"]).unwrap_err().contains("text"));
+        // Past `--`, a text that looks like an option is still the text.
+        assert_eq!(
+            parsed(&["send", "t4", "--", "--help"]),
+            Ok(Command::Send {
+                child: "t4".into(),
+                text: "--help".into(),
+                json: false
+            })
+        );
+        // And the program's own options are its own.
+        assert_eq!(
+            parsed(&["run", "--wait", "--cwd", "web", "--", "ls", "-h", "--json"]),
+            Ok(Command::Run {
+                argv: vec!["ls".into(), "-h".into(), "--json".into()],
+                name: None,
+                pane: false,
+                rm: false,
+                outlive: false,
+                cwd: Some("web".into()),
+                wait: true,
+                json: false
+            })
+        );
+        assert!(
+            parsed(&["ls", "--lines", "3"]).is_err(),
+            "--lines is read's"
+        );
+    }
+
+    #[test]
+    fn usage_lists_the_child_commands() {
+        for command in ["run", "ls", "read", "wait", "send", "interrupt", "stop"] {
+            assert!(
+                USAGE.lines().any(|l| l.trim_start().starts_with(command)),
+                "{command}"
+            );
+        }
     }
 
     #[test]

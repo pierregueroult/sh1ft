@@ -1,7 +1,8 @@
 //! `sh1ft`: the command agents and people run inside sh1ft panes to reach the app's local API.
 //!
 //! Exit codes: 0 success, 1 refused or failed (`sh1ft: <message> (<code>)` on stderr), 2 usage,
-//! 3 not inside a sh1ft pane. `context` never exits 3: outside a pane it prints nothing.
+//! 3 not inside a sh1ft pane. `context` never exits 3: outside a pane it prints nothing. A wait
+//! (`wait`, `run --wait`) that sees its child's program end exits with the child's code instead.
 
 mod args;
 mod output;
@@ -52,7 +53,10 @@ fn run() -> u8 {
     };
     match sh1ft_api::call(&PathBuf::from(socket), &request, timeout(&request.call)) {
         Ok(response) => match output::render(&command, response) {
-            Ok(out) => print(&out),
+            Ok(out) => match print(&out.text) {
+                0 => out.code,
+                failed => failed,
+            },
             Err(message) => refused(&message),
         },
         Err(error) => refused(&format!("sh1ft: {error}")),
@@ -91,6 +95,46 @@ fn call_of(command: &Command, cwd: PathBuf) -> Call {
             description: description.clone(),
             draft: *draft,
         },
+        // `--cwd` relative to the current folder; an absolute one replaces it.
+        Command::Run {
+            argv,
+            name,
+            pane,
+            rm,
+            outlive,
+            cwd: dir,
+            wait,
+            ..
+        } => Call::Run {
+            cwd: match dir {
+                Some(dir) => cwd.join(dir),
+                None => cwd,
+            },
+            argv: argv.clone(),
+            name: name.clone(),
+            pane: *pane,
+            rm: *rm,
+            outlive: *outlive,
+            wait: *wait,
+        },
+        Command::Ls { .. } => Call::Ls,
+        Command::Read { child, lines, .. } => Call::Read {
+            child: child.clone(),
+            lines: *lines,
+        },
+        Command::Wait { child, .. } => Call::Wait {
+            child: child.clone(),
+        },
+        Command::Send { child, text, .. } => Call::Send {
+            child: child.clone(),
+            text: text.clone(),
+        },
+        Command::Interrupt { child, .. } => Call::Interrupt {
+            child: child.clone(),
+        },
+        Command::Stop { child, .. } => Call::Stop {
+            child: child.clone(),
+        },
     }
 }
 
@@ -100,6 +144,15 @@ fn timeout(call: &Call) -> Duration {
         Call::Hello => 10,
         Call::DiffShow { .. } | Call::DiffGet { .. } => 45,
         Call::MrOpen { .. } => 180,
+        // Past the app's own deadline on a wait, so the app answers first.
+        Call::Wait { .. } | Call::Run { wait: true, .. } => 190,
+        // The app may take 5 s to find the caller's family, then 10 s to start the child.
+        Call::Run { .. } => 20,
+        Call::Ls
+        | Call::Read { .. }
+        | Call::Send { .. }
+        | Call::Interrupt { .. }
+        | Call::Stop { .. } => 15,
     })
 }
 
@@ -123,4 +176,36 @@ fn refused(message: &str) -> u8 {
 fn usage(message: &str) -> u8 {
     eprintln!("sh1ft: {message}\n\n{}", args::USAGE);
     USAGE
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run(wait: bool) -> Call {
+        Call::Run {
+            cwd: "/r".into(),
+            argv: vec!["pnpm".into(), "dev".into()],
+            name: None,
+            pane: false,
+            rm: false,
+            outlive: false,
+            wait,
+        }
+    }
+
+    #[test]
+    fn child_timeouts_outlast_the_app() {
+        assert_eq!(timeout(&run(false)), Duration::from_secs(20));
+        assert_eq!(timeout(&run(true)), Duration::from_secs(190));
+        assert_eq!(
+            timeout(&Call::Wait { child: "t4".into() }),
+            Duration::from_secs(190)
+        );
+        assert_eq!(timeout(&Call::Ls), Duration::from_secs(15));
+        assert_eq!(
+            timeout(&Call::Stop { child: "t4".into() }),
+            Duration::from_secs(15)
+        );
+    }
 }

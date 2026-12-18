@@ -157,17 +157,29 @@ pub fn resolve(cwd: &Path) -> Result<Task, GitError> {
 }
 
 /// The canonical `git-common-dir` of the work tree holding `path`: the repository every
-/// worktree of it shares. Unlike [`resolve`], a detached HEAD is fine; outside a work tree is
-/// `NotInRepo`.
+/// worktree of it shares. Unlike [`resolve`], a detached HEAD is fine. `NotInRepo` only for a
+/// folder git says is in no repository; anything else git refuses (a missing folder, a file,
+/// no work tree, a repository it does not trust) is `Failed`, never taken for "no repository".
 pub fn common_dir(path: &Path) -> Result<PathBuf, GitError> {
-    let out = output(git(path).args([
+    if !path.is_dir() {
+        return Err(GitError::Failed(format!(
+            "{} is not a folder",
+            path.display()
+        )));
+    }
+    // The C locale, so git's refusal reads the same in any language.
+    let out = output(git(path).env("LC_ALL", "C").args([
         "rev-parse",
         "--path-format=absolute",
         "--show-toplevel",
         "--git-common-dir",
     ]))?;
     if !out.status.success() {
-        return Err(GitError::NotInRepo);
+        let message = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+        if out.status.code() == Some(128) && message.contains("not a git repository") {
+            return Err(GitError::NotInRepo);
+        }
+        return Err(GitError::Failed(message));
     }
     let mut lines = out.stdout.split(|b| *b == b'\n');
     let (Some(root), Some(common_dir)) = (lines.next(), lines.next()) else {

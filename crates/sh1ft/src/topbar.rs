@@ -4,7 +4,8 @@
 use std::path::PathBuf;
 
 use gpui::{
-    BoxShadow, Context, Div, FontWeight, MouseButton, Stateful, canvas, div, point, prelude::*, px,
+    BoxShadow, Context, Div, FontWeight, MouseButton, SharedString, Stateful, canvas, div, point,
+    prelude::*, px,
 };
 
 use crate::awake::Mode;
@@ -327,14 +328,17 @@ pub(crate) fn sidebar_button(
 }
 
 /// The text a hovered control shows, with the caps of its shortcut when it has one.
-struct Tooltip {
-    label: &'static str,
+pub(crate) struct Tooltip {
+    label: SharedString,
     caps: Option<Vec<String>>,
 }
 
 impl Tooltip {
-    fn new(label: &'static str, caps: Option<Vec<String>>) -> Tooltip {
-        Tooltip { label, caps }
+    pub(crate) fn new(label: impl Into<SharedString>, caps: Option<Vec<String>>) -> Tooltip {
+        Tooltip {
+            label: label.into(),
+            caps,
+        }
     }
 }
 
@@ -354,7 +358,7 @@ impl gpui::Render for Tooltip {
             .border_color(c.hairline)
             .text_size(px(theme::TEXT_XS))
             .text_color(c.text)
-            .child(self.label)
+            .child(self.label.clone())
             .children(
                 self.caps
                     .as_ref()
@@ -522,6 +526,7 @@ mod tests {
             fact: None,
             agent: Some("Claude Code".into()),
             agent_icon: AgentIcon::Claude,
+            seed: "t1".into(),
             project_key: "/w/sh1ft/.git".into(),
         };
         assert_eq!(

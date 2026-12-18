@@ -104,21 +104,68 @@ and others read `XDG_CONFIG_HOME`: to check before setting them.
 - A call naming a folder (`diff.show`, `diff.get`, `mr.open`; the command sends its own working
   folder, absolute) acts only on that folder's repository when it is the one bound to the
   token (`api::handlers::task_for`), else `outside_task`; any worktree of it is the same
-  repository. The binding is the repository of the terminal's spawn folder (`TerminalInfo.cwd`
+  repository. The handler acts through the token the request presented (`Caller::Terminal`
+  carries it), never a lookup by address: a token from an old core may still name an
+  address a new core gave again. The binding is the repository of the terminal's spawn folder (`TerminalInfo.cwd`
   from `terminal.list`, asked by the window; never `foreground.cwd`, which is the command
   itself when it runs; read with `sh1ft_git::common_dir`, so a detached HEAD there still
-  binds), else, when that folder is in no repository (a shell opened in `$HOME`)
-  or the window cannot say within 5 s, the repository of the first request that names one.
-  Outside a repository: `not_in_repo`; on a detached HEAD: `detached_head`. A call that runs
+  binds), else, when git says that folder is in no repository (a shell opened in `$HOME`),
+  the repository of the first request that names one. When the spawn folder cannot be told
+  (the window cannot say within 5 s, the folder is gone or renamed, git refuses it), the
+  request is refused, `internal` "this pane's repository could not be resolved: try again",
+  and binds nothing. Outside a repository: `not_in_repo`; on a detached HEAD: `detached_head`. A call that runs
   git answers `internal` "git did not answer in 30 seconds" past that deadline; the git process
   already started still runs to its end on the blocking pool. `mr.open` has 120 s (its push runs
   pre-push hooks), one at a time per work tree (`busy`); see [forge.md](../forge.md).
+- The `child.*` calls (`run`, `ls`, `read`, `wait`, `send`, `interrupt`, `stop`) are a pane's
+  only (the owner gets `bad_request`); the handler passes them to the window
+  (`window::children`), which holds the panes and the core client. Every call but `run` and
+  `ls` names a child by address, else by the name of one of the caller's descendants
+  (`Workspace::resolve_child`), and acts only on what that resolves to when it descends from
+  the caller: anything else, unknown included, is `not_a_child` and nothing reaches the core.
+  `child.run` needs a program and an absolute folder; the child gets a pane's environment and
+  its own token, sh1ft's label, `parent` = the caller, and with `pane` a split waits for it
+  beside the caller (or its nearest ancestor a task holds) without selecting that task. The
+  record the run returns is applied as its `created` event at once (unless the window already
+  has it, or saw the core remove it: the workspace remembers the last 256 removed addresses,
+  never reused within one core lifetime, forgotten at each new connection; nor when a snapshot
+  came since the run started, the core's truth then, or the window has reconnected), so a call naming the child right after the answer finds it. With
+  `pane`, a child whose `created` came first opens beside the caller at once. A run whose wait fails
+  still answers with the child, `wait` null: the caller can `child.wait` it again.
+  A pane and its children (theirs included) are one family with one repository, kept in a
+  family record keyed by the root's token (`api::tokens`, persisted with the tokens); each
+  child's token names it, every read and bind of a member goes to it, and the first repository
+  any member binds is the family's. The record outlives the root pane (its token is then no
+  credential) while a member lives, so an `outlive` child keeps its access, and goes with the
+  last member. So a child's `cwd` never chooses the repository its calls act on. A
+  run in a family not bound yet binds it first to the caller's spawn folder's repository, or
+  when that is in no repository the run `cwd`'s, as the caller's own first request would;
+  neither in one leaves it unbound until a member's first request. A member whose family
+  record is missing (a damaged file) is refused (`unauthorized`), never bound alone. A run whose caller's folder
+  is unknown (the window or git cannot say within 5 s, looked up before the run's own
+  deadline) is refused, `internal`. "In no repository" is only git's own answer for an existing
+  folder (`sh1ft_git::common_dir`); a missing folder or any other git refusal is unknown.
+  `wait` (and `run` with `wait`) asks `terminal.wait` with a 170 s check-in (`working: true`
+  then), within 180 s; the rest within 10 s, else `internal`. A finished child is still read
+  and waited on (at once); `send` and `interrupt` refuse it (`bad_request`), `stop` succeeds
+  without the core. A core refusal is `bad_request` with its message, a lost core `internal`.
 - The `sh1ft` command (crate `sh1ft-cli`): `sh1ft hello`, `sh1ft diff` (`diff.show`),
   `sh1ft diff --print` (`diff.get`, prints the unified diff), `sh1ft mr open [--title T]
-  [--description D] [--draft]` (prints the URL, then the project it is on); `--json` prints
+  [--description D] [--draft]` (prints the URL, then the project it is on), and the child
+  commands: `sh1ft run [--name N] [--pane] [--rm] [--outlive] [--cwd DIR] [--wait] -- <argv>`
+  (`child.run`, `--cwd` resolved against the current folder; prints `address  name`, or with
+  `--wait` the child's output), `sh1ft ls` (`child.ls`, one `address  name  agent|command
+  state  exit` line per child, `-` for none), `sh1ft read <child> [--lines N]` (200 by
+  default), `sh1ft wait <child>`, `sh1ft send <child> <text>`, `sh1ft interrupt <child>` and
+  `sh1ft stop <child>`, where `<child>` is an address or a name; `--` ends the options, a
+  child's text is printed without control characters, and a wait that checks in with the child
+  still working exits 1 with `sh1ft: <child> is still working`. `--json` prints
   the raw result instead of plain text, never colored. Exit codes: 0 success, 1 refused or
   failed (`sh1ft: <message> (<code>)` on stderr), 2 usage, 3 no `SH1FT_SOCKET` or
-  `SH1FT_TOKEN` (`sh1ft: run this inside a sh1ft pane`).
+  `SH1FT_TOKEN` (`sh1ft: run this inside a sh1ft pane`). A wait (`sh1ft wait`,
+  `sh1ft run --wait`) that sees the child's program end prints its screen and exits with the
+  child's code instead (non-zero clamped to 1-255, 1 without a code, as after a signal); a child
+  that stopped working without ending exits 0; with `--json` it always exits 0.
 - A test that is killed (a hung mutation run) skips its `Drop` and leaves its isolated core
   running under `/tmp/hc*`: stop it with that folder's `HC_SOCKET`, `HC_SESSION` (the name under
   `state/herdr-core/`) and `XDG_STATE_HOME`, then `herdr-core server stop`.

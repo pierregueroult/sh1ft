@@ -21,10 +21,11 @@ use crate::fuzzy;
 use crate::keymap::{Command, command};
 use crate::panebar::bar_text;
 use crate::sections::{
-    agent_pane, focused_terminal, recorded_mr, repo_name, task_sections, task_title,
+    agent_pane, focused_terminal, own_agent, own_terminal, recorded_mr, repo_name, task_sections,
+    task_title,
 };
 use crate::tab::Tab;
-use crate::window::RestorePane;
+use crate::window::{RestorePane, StopChild};
 use crate::workspace::{Pane, Workspace, now_ms};
 
 /// One line of the palette.
@@ -285,7 +286,7 @@ pub(crate) const ACTIONS: [(&str, &str); 34] = [
 ];
 
 /// Everything the palette lists from the workspace and the config: the open tasks in sidebar
-/// order with their actions, every pane of every task, then the commands: actions, the appearance modes (only for a
+/// order with their actions, every pane of every task, then the commands: actions, the stop of a focused child, the appearance modes (only for a
 /// light/dark pair, the only theme they pick a side of), the shelf's chips to restore, then the
 /// config.
 pub fn entries(workspace: &Workspace, problems: usize, theme: &ThemeChoice) -> Vec<Entry> {
@@ -338,6 +339,7 @@ pub fn entries(workspace: &Workspace, problems: usize, theme: &ThemeChoice) -> V
         .into_iter()
         .chain(panes)
         .chain(actions)
+        .chain(stop_child(workspace))
         .chain(appearance)
         .chain(restores)
         .chain([Entry::OpenConfig, Entry::AddGitLabToken])
@@ -345,16 +347,28 @@ pub fn entries(workspace: &Workspace, problems: usize, theme: &ThemeChoice) -> V
         .collect()
 }
 
+/// `Stop child terminal` while the focused pane is a child: `cmd-w` only hides its pane.
+fn stop_child(ws: &Workspace) -> Option<Entry> {
+    let address = ws.focused_address().filter(|a| ws.is_child(a))?;
+    Some(Entry::Action {
+        name: "stop_child",
+        label: "Stop child terminal".into(),
+        run: Command::Action(Box::new(StopChild(address.to_owned()))),
+    })
+}
+
 /// A task's row, then its actions: Open the merge request only when one is recorded for the
 /// terminal its row speaks for, so the scoped list never changes under the user; Reply to the
 /// agent only when the task has one; Shelve only with more than one pane in view. The row's
-/// folder is its project's, else the folder of the task's focused terminal.
+/// repo and branch come from the same terminal as its title and merge request, the task's own
+/// (a child opened in it never lends them); its folder is that project's, else the folder of
+/// the task's own focused terminal.
 fn task_entries(ws: &Workspace, tab: &Tab) -> Vec<Entry> {
-    let pane = agent_pane(ws, tab).or_else(|| focused_terminal(ws, tab));
+    let pane = own_agent(ws, tab).or_else(|| own_terminal(ws, tab));
     let project = pane.and_then(|p| p.project.as_ref());
     let folder = project
         .map(|p| p.checkout.as_path())
-        .or_else(|| focused_terminal(ws, tab).and_then(|p| p.cwd.as_deref()))
+        .or_else(|| own_terminal(ws, tab).and_then(|p| p.cwd.as_deref()))
         .map(folder_name);
     let row = Entry::Tab {
         id: tab.id,
@@ -1264,6 +1278,43 @@ mod tests {
         }
     }
 
+    /// The `stop_child` entry: its label and the terminal it stops.
+    fn stop_entry(ws: &Workspace) -> Option<(String, String)> {
+        entries(ws, 0, &Config::default().theme)
+            .into_iter()
+            .find_map(|e| match e {
+                Entry::Action {
+                    name: "stop_child",
+                    label,
+                    run: Command::Action(a),
+                } => a
+                    .as_any()
+                    .downcast_ref::<crate::window::StopChild>()
+                    .map(|s| (label, s.0.clone())),
+                _ => None,
+            })
+    }
+
+    #[test]
+    fn the_palette_stops_only_a_focused_child() {
+        use sh1ft_hc::{CoreEvent, TerminalInfo};
+        let mut ws = three_tasks();
+        assert_eq!(stop_entry(&ws), None, "no child focused");
+        ws.apply(&CoreEvent::Created(TerminalInfo {
+            address: "d".into(),
+            state: "live".into(),
+            parent: Some("a".into()),
+            die_with_parent: true,
+            ..TerminalInfo::default()
+        }));
+        assert_eq!(stop_entry(&ws), None, "a hidden child is not focused");
+        assert!(ws.open_child("d", true));
+        assert_eq!(
+            stop_entry(&ws),
+            Some(("Stop child terminal".into(), "d".into()))
+        );
+    }
+
     #[test]
     fn typing_filters_and_moving_wraps() {
         let mut p = Palette::new(entries(&Workspace::default(), 0, &Config::default().theme));
@@ -1693,6 +1744,58 @@ mod tests {
         let mut p = launcher(&ws);
         p.type_text("vaulnaire");
         assert_eq!(found(&p, Group::Tasks).len(), 1, "{:?}", p.groups());
+    }
+
+    /// A blocked child opened beside its parent lends the task's entry neither its repo nor its
+    /// branch: they stay the task's own, as its title and merge request do.
+    #[test]
+    fn an_opened_child_lends_its_task_entry_nothing() {
+        use sh1ft_hc::{CoreEvent, Status, TerminalInfo};
+        let project = |checkout: &str, repo: &str, branch: &str| {
+            Some(crate::sections::Project {
+                checkout: checkout.into(),
+                repo: repo.into(),
+                branch: Some(branch.into()),
+            })
+        };
+        let mut ws = Workspace::default();
+        ws.apply(&CoreEvent::Snapshot(vec![TerminalInfo {
+            address: "a".into(),
+            state: "live".into(),
+            ..TerminalInfo::default()
+        }]));
+        ws.apply(&CoreEvent::Created(TerminalInfo {
+            address: "b".into(),
+            state: "live".into(),
+            parent: Some("a".into()),
+            status: Some(Status {
+                state: "blocked".into(),
+                app: "claude-code".into(),
+                ..Status::default()
+            }),
+            ..TerminalInfo::default()
+        }));
+        for (address, own) in [
+            (
+                "a",
+                project("/w/brumelonde", "/r/brumelonde/.git", "feat/spa"),
+            ),
+            (
+                "b",
+                project("/w/marnegrise", "/r/marnegrise/.git", "fix/rooms"),
+            ),
+        ] {
+            if let Some(pane) = ws.panes.iter_mut().find(|p| p.address == address) {
+                pane.project = own;
+            }
+        }
+        assert!(ws.open_child("b", true));
+        let entries = task_entries(&ws, &ws.tabs[0]);
+        let Some(Entry::Tab { repo, branch, .. }) = entries.first() else {
+            panic!("the task's row first: {entries:?}");
+        };
+        assert_eq!(repo.as_deref(), Some("brumelonde"));
+        assert_eq!(branch.as_deref(), Some("feat/spa"));
     }
 
     /// A shell task has no agent to reply to; a task with one does.

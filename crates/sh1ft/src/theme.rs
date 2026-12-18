@@ -133,6 +133,34 @@ fn luma(c: Rgb) -> f32 {
 /// The most project colors a theme gives.
 const PROJECTS: usize = 6;
 
+/// The background colors an agent's face picks from.
+pub const FACE_COLORS: usize = 10;
+
+/// The faces' backgrounds on a light theme: deep enough for the light head to stand out.
+const FACES_LIGHT: [u32; FACE_COLORS] = [
+    0x1f5f73, 0xc96442, 0xd9a441, 0x3d7a4a, 0x7a4cc2, 0xb3362b, 0x2f8f9d, 0xe07a5f, 0x5b6c8f,
+    0x8c6a4f,
+];
+
+/// The same hues on a dark theme: lighter and calmer, so a face reads against a dark card
+/// without glaring.
+const FACES_DARK: [u32; FACE_COLORS] = [
+    0x3f8296, 0xb8694c, 0xb98f45, 0x4f8a5b, 0x8566c0, 0xb0514a, 0x3f969f, 0xc27a64, 0x6c7ca0,
+    0x957a62,
+];
+
+/// A face's head, one light tint per head shape (circle, square, triangle, diamond) so the shape
+/// reads twice at 18 px, and its eyes and mouth: the same on every theme, the background
+/// carries it.
+const FACE_HEADS: [u32; 4] = [0xfdfbf7, 0xf7e2a6, 0xf8d4ca, 0xcfe9de];
+const FACE_INK: u32 = 0x24211d;
+
+/// A face color from its `0xrrggbb` value.
+fn face_color(rgb: u32) -> Hsla {
+    let [_, r, g, b] = rgb.to_be_bytes();
+    hsla(Rgb { r, g, b })
+}
+
 /// The chrome's colors: the roles a theme's `ui` block names, each derived from the terminal
 /// colors when the theme leaves it out.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -169,6 +197,11 @@ pub struct Chrome {
     /// The project colors; only the first `project_count` are used.
     pub projects: [Hsla; PROJECTS],
     project_count: usize,
+    /// The agents' face backgrounds, tuned for a light or a dark theme.
+    pub faces: [Hsla; FACE_COLORS],
+    /// A face's head by shape, in [`crate::face::Head`]'s order, and its eyes and mouth.
+    pub face_heads: [Hsla; 4],
+    pub face_ink: Hsla,
 }
 
 impl Chrome {
@@ -275,6 +308,9 @@ pub fn chrome(a: &Appearance, ui: &UiColors) -> Chrome {
         shadow,
         projects,
         project_count,
+        faces: (if dark { FACES_DARK } else { FACES_LIGHT }).map(face_color),
+        face_heads: FACE_HEADS.map(face_color),
+        face_ink: face_color(FACE_INK),
     }
 }
 

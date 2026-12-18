@@ -369,6 +369,59 @@ fn close_pane_keeps_the_sibling_focused(cx: &mut TestAppContext) {
     );
 }
 
+/// `cmd-w` on a child's pane puts it back under its task, its terminal running on; once its
+/// program ends, its record stays for its chip and its view goes.
+#[gpui::test]
+fn closing_a_child_pane_hides_it_and_its_end_frees_its_view(cx: &mut TestAppContext) {
+    let (iso, window, cx) = open(cx);
+    cx.dispatch_action(NewTab);
+    wait_until(cx, &window, "a first tab", |w, _| {
+        w.selected_view().is_some()
+    });
+    let parent = window.read_with(cx, |w, _| {
+        w.workspace().focused_address().unwrap().to_owned()
+    });
+    let out = iso.hc(&["run", "--bg", "--parent", &parent, "--", "/bin/sh"]);
+    assert!(out.status.success(), "{out:?}");
+    wait_until(cx, &window, "a child under the task", |w, _| {
+        let ws = w.workspace();
+        ws.children_of(ws.tabs[0].id).len() == 1
+    });
+    let child = window.read_with(cx, |w, _| {
+        let ws = w.workspace();
+        ws.children_of(ws.tabs[0].id)[0].address.clone()
+    });
+    window.update_in(cx, |w, window, cx| w.open_child(&child, window, cx));
+    wait_until(
+        cx,
+        &window,
+        "the child open, focused, with its view",
+        |w, _| {
+            leaves(w) == [parent.clone(), child.clone()]
+                && w.workspace().focused_address() == Some(child.as_str())
+                && w.has_view(&child)
+        },
+    );
+    cx.dispatch_action(ClosePane);
+    wait_until(cx, &window, "the child back under its task", |w, _| {
+        leaves(w) == [parent.clone()] && w.workspace().runs(&child)
+    });
+    let listed = iso.hc(&["ls"]);
+    assert!(
+        String::from_utf8_lossy(&listed.stdout).contains(&child),
+        "the child still runs: {listed:?}"
+    );
+    assert!(iso.hc(&["kill", &child]).status.success());
+    wait_until(cx, &window, "the child finished, its view gone", |w, _| {
+        let ws = w.workspace();
+        ws.pane(&child).is_some_and(|p| p.finished) && !w.has_view(&child)
+    });
+    window.update_in(cx, |w, window, cx| w.open_child(&child, window, cx));
+    window.read_with(cx, |w, _| {
+        assert_eq!(leaves(w), std::slice::from_ref(&parent))
+    });
+}
+
 /// Reads `stty size` from a pane through a file: (rows, cols).
 fn stty_size(
     iso: &Isolated,
@@ -1363,7 +1416,7 @@ fn each_pane_gets_its_api_token(cx: &mut TestAppContext) {
     // quit's clear drops it.
     cx.update(|_, cx| {
         let issued = cx.global::<ApiTokens>().issue();
-        issued.bind("t-without-pane").unwrap();
+        issued.bind("t-without-pane", None).unwrap();
     });
     assert!(token_of(&file, "t-without-pane").is_some());
     cx.dispatch_action(Quit);

@@ -20,6 +20,7 @@ use crate::topbar::{SIDEBAR_BUTTON, sidebar_button};
 use crate::window::WorkspaceWindow;
 use crate::workspace::{SidebarPrefs, Workspace};
 
+mod avatar;
 mod tasks;
 mod width;
 
@@ -125,7 +126,7 @@ pub(crate) fn sidebar(input: SidebarInput, cx: &mut Context<WorkspaceWindow>) ->
     // Under the default width the caps would squeeze the project name to a stub: the number
     // keys still work, and the palette shows them.
     let caps = width >= theme::SIDEBAR_WIDTH;
-    let (top, bottom) = tasks::tasks(workspace, open, keymap, caps, &motion, &c, cx);
+    let (top, bottom) = tasks::tasks(workspace, open, keymap, caps, width, &motion, &c, cx);
     // Measured afresh on every paint, after the folds read a row's height: a row folded away
     // leaves no bounds behind.
     motion.rows.borrow_mut().clear();
