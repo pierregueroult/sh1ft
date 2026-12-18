@@ -2,7 +2,10 @@
 //! No colors: agents read it as often as people do.
 
 use serde::de::DeserializeOwned;
-use sh1ft_api::{DiffGetResult, DiffShowResult, HelloResult, MrOpenResult, Response};
+use sh1ft_api::{
+    ChildInfo, DiffGetResult, DiffShowResult, HelloResult, LsResult, MrOpenResult, ReadResult,
+    Response, RunResult, WaitReply,
+};
 
 use crate::args::Command;
 
@@ -21,7 +24,14 @@ pub fn render(command: &Command, response: Response) -> Result<String, String> {
     match command {
         Command::Hello { json: true }
         | Command::Diff { json: true, .. }
-        | Command::MrOpen { json: true, .. } => Ok(format!("{result}\n")),
+        | Command::MrOpen { json: true, .. }
+        | Command::Run { json: true, .. }
+        | Command::Ls { json: true }
+        | Command::Read { json: true, .. }
+        | Command::Wait { json: true, .. }
+        | Command::Send { json: true, .. }
+        | Command::Interrupt { json: true, .. }
+        | Command::Stop { json: true, .. } => Ok(format!("{result}\n")),
         Command::Hello { json: false } => {
             let hello: HelloResult = read(result)?;
             Ok(format!(
@@ -54,8 +64,72 @@ pub fn render(command: &Command, response: Response) -> Result<String, String> {
                 printable(&mr.project)
             ))
         }
+        Command::Run { wait: false, .. } => {
+            let run: RunResult = read(result)?;
+            Ok(format!("{}\n", named(&run.child)))
+        }
+        Command::Run { wait: true, .. } => {
+            let run: RunResult = read(result)?;
+            let address = one_line(&run.child.address);
+            match run.wait {
+                Some(reply) => waited(&address, reply),
+                None => Err(format!(
+                    "sh1ft: {address} started but the wait did not finish: try 'sh1ft wait {address}'"
+                )),
+            }
+        }
+        Command::Ls { .. } => {
+            let ls: LsResult = read(result)?;
+            Ok(ls.children.iter().map(child_line).collect())
+        }
+        Command::Read { .. } => Ok(screen(&read::<ReadResult>(result)?.text)),
+        Command::Wait { child, .. } => waited(&one_line(child), read(result)?),
+        Command::Send { child, .. } => Ok(format!("sent to {}\n", one_line(child))),
+        Command::Interrupt { child, .. } => Ok(format!("interrupted {}\n", one_line(child))),
+        Command::Stop { child, .. } => Ok(format!("stopped {}\n", one_line(child))),
         Command::Help | Command::Context { .. } => Ok(String::new()),
     }
+}
+
+/// A child's address, then its name when it has one.
+fn named(child: &ChildInfo) -> String {
+    match &child.name {
+        Some(name) => format!("{}  {}", one_line(&child.address), one_line(name)),
+        None => one_line(&child.address),
+    }
+}
+
+/// `address  name  agent|command  state  exit`, `-` for a missing name or exit code.
+fn child_line(child: &ChildInfo) -> String {
+    let name = child.name.as_deref().map_or("-".to_owned(), one_line);
+    let kind = if child.agent { "agent" } else { "command" };
+    let exit = child
+        .exit_code
+        .map_or("-".to_owned(), |code| code.to_string());
+    format!(
+        "{}  {name}  {kind}  {}  {exit}\n",
+        one_line(&child.address),
+        one_line(&child.state)
+    )
+}
+
+/// The text a wait ended on, or a refusal while `child` still works: it exits 1 so a script
+/// can wait again.
+fn waited(child: &str, reply: WaitReply) -> Result<String, String> {
+    if reply.working {
+        return Err(format!("sh1ft: {child} is still working"));
+    }
+    Ok(screen(&reply.output))
+}
+
+/// A child's screen for this terminal: no escape sequence of its own, and a final newline so
+/// the prompt starts on a line of its own.
+fn screen(text: &str) -> String {
+    let mut out = printable(text);
+    if !out.is_empty() && !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out
 }
 
 /// `text` without control characters but newlines and tabs: a refusal can quote git, whose
@@ -64,6 +138,12 @@ fn printable(text: &str) -> String {
     text.chars()
         .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
         .collect()
+}
+
+/// A field printed on one line among others (an address, a name, a state): its newlines and
+/// tabs become spaces, so it never shifts or splits a line.
+fn one_line(text: &str) -> String {
+    printable(text).replace(['\n', '\t'], " ")
 }
 
 fn read<T: DeserializeOwned>(result: serde_json::Value) -> Result<T, String> {
@@ -150,6 +230,90 @@ mod tests {
         };
         let out = render(&show, ok(json!({"opened": true})));
         assert_eq!(out.unwrap(), "diff opened beside this pane\n");
+    }
+
+    #[test]
+    fn a_wait_still_working_says_so() {
+        let reply = json!({"working": true, "state": "working", "exit_code": null, "output": ""});
+        let command = Command::Wait {
+            child: "t4".into(),
+            json: false,
+        };
+        assert_eq!(
+            render(&command, ok(reply)),
+            Err("sh1ft: t4 is still working".to_owned())
+        );
+    }
+
+    #[test]
+    fn child_forms() {
+        let child = json!({"address": "t4", "name": "web", "agent": false, "state": "running",
+            "exit_code": null, "parent": "t1"});
+        let run = |wait: bool| Command::Run {
+            argv: vec!["pnpm".into(), "dev".into()],
+            name: Some("web".into()),
+            pane: false,
+            rm: false,
+            outlive: false,
+            cwd: None,
+            wait,
+            json: false,
+        };
+        let started = ok(json!({"child": child, "wait": null}));
+        assert_eq!(render(&run(false), started.clone()).unwrap(), "t4  web\n");
+        assert!(
+            render(&run(true), started)
+                .unwrap_err()
+                .contains("sh1ft wait t4")
+        );
+        let done = json!({"working": false, "state": "exit", "exit_code": 0, "output": "ok"});
+        let out = render(&run(true), ok(json!({"child": child, "wait": done})));
+        assert_eq!(out.unwrap(), "ok\n");
+        let still = json!({"working": true, "state": "working", "exit_code": null, "output": ""});
+        let out = render(&run(true), ok(json!({"child": child, "wait": still})));
+        assert_eq!(out, Err("sh1ft: t4 is still working".to_owned()));
+        let review = json!({"address": "t5", "name": null, "agent": true, "state": "finished",
+            "exit_code": 2, "parent": "t1"});
+        let out = render(
+            &Command::Ls { json: false },
+            ok(json!({"children": [child, review]})),
+        );
+        assert_eq!(
+            out.unwrap(),
+            "t4  web  command  running  -\nt5  -  agent  finished  2\n"
+        );
+        let read = Command::Read {
+            child: "web".into(),
+            lines: 200,
+            json: false,
+        };
+        let out = render(&read, ok(json!({"text": "up\u{1b}]0;x\u{7}"})));
+        assert_eq!(out.unwrap(), "up]0;x\n");
+        let stop = Command::Stop {
+            child: "web".into(),
+            json: false,
+        };
+        assert_eq!(render(&stop, ok(json!({}))).unwrap(), "stopped web\n");
+    }
+
+    #[test]
+    fn line_fields_stay_on_one_line() {
+        let child = json!({"address": "t4", "name": "web\nt9  evil", "agent": false,
+            "state": "run\tning", "exit_code": null, "parent": "t1"});
+        let out = render(
+            &Command::Ls { json: false },
+            ok(json!({"children": [child]})),
+        );
+        assert_eq!(out.unwrap(), "t4  web t9  evil  command  run ning  -\n");
+        let still = json!({"working": true, "state": "working", "exit_code": null, "output": ""});
+        let wait = Command::Wait {
+            child: "a\nb".into(),
+            json: false,
+        };
+        assert_eq!(
+            render(&wait, ok(still)),
+            Err("sh1ft: a b is still working".to_owned())
+        );
     }
 
     #[test]

@@ -151,7 +151,15 @@ and others read `XDG_CONFIG_HOME`: to check before setting them.
   without the core. A core refusal is `bad_request` with its message, a lost core `internal`.
 - The `sh1ft` command (crate `sh1ft-cli`): `sh1ft hello`, `sh1ft diff` (`diff.show`),
   `sh1ft diff --print` (`diff.get`, prints the unified diff), `sh1ft mr open [--title T]
-  [--description D] [--draft]` (prints the URL, then the project it is on); `--json` prints
+  [--description D] [--draft]` (prints the URL, then the project it is on), and the child
+  commands: `sh1ft run [--name N] [--pane] [--rm] [--outlive] [--cwd DIR] [--wait] -- <argv>`
+  (`child.run`, `--cwd` resolved against the current folder; prints `address  name`, or with
+  `--wait` the child's output), `sh1ft ls` (`child.ls`, one `address  name  agent|command
+  state  exit` line per child, `-` for none), `sh1ft read <child> [--lines N]` (200 by
+  default), `sh1ft wait <child>`, `sh1ft send <child> <text>`, `sh1ft interrupt <child>` and
+  `sh1ft stop <child>`, where `<child>` is an address or a name; `--` ends the options, a
+  child's text is printed without control characters, and a wait that checks in with the child
+  still working exits 1 with `sh1ft: <child> is still working`. `--json` prints
   the raw result instead of plain text, never colored. Exit codes: 0 success, 1 refused or
   failed (`sh1ft: <message> (<code>)` on stderr), 2 usage, 3 no `SH1FT_SOCKET` or
   `SH1FT_TOKEN` (`sh1ft: run this inside a sh1ft pane`).
