@@ -241,7 +241,7 @@ value toward a target that changes. `motion.rs` is that piece, in house, with no
   drawn last so a card sliding past never covers it.
 - **Reduce motion** (`motion::reduced`): macOS "Reduce motion", read live through `macos.rs`
   (GPUI has no API for it), or `motion::hold_still()`, which the window tests call so they read
-  final bounds. Every move then becomes a fade at the destination, and the highlight snaps.
+  final bounds. Every move then becomes a fade at the destination.
 
 ### Drag and drop
 

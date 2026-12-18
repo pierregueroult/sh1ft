@@ -2,9 +2,9 @@
 //! the task needs from you.
 
 use gpui::{
-    Bounds, BoxShadow, Context, CursorStyle, FontWeight, Hsla, IntoElement, MouseButton,
-    MouseDownEvent, ParentElement, Pixels, Point, SharedString, Styled, Transformation, canvas,
-    div, fill, point, prelude::*, px, radians, size,
+    Context, CursorStyle, FontWeight, Hsla, IntoElement, MouseButton, MouseDownEvent,
+    ParentElement, Pixels, Point, SharedString, Styled, Transformation, div, prelude::*, px,
+    radians,
 };
 
 use std::cell::RefCell;
@@ -14,7 +14,7 @@ use std::time::Instant;
 
 use crate::keymap::KeymapView;
 use crate::layout::Rect;
-use crate::motion::{Arm, Tracks, Tween};
+use crate::motion::{Arm, Tween};
 use crate::theme::{self, Chrome, KbdSize};
 use crate::topbar::{SIDEBAR_BUTTON, sidebar_button};
 use crate::window::WorkspaceWindow;
@@ -65,7 +65,7 @@ pub(crate) struct SidebarInput<'a> {
     /// The width drawn this frame, under `width` while it slides: the rows are clipped, never
     /// laid out again.
     pub drawn: f32,
-    /// The sections folding or unfolding, and the selection's highlight.
+    /// The sections folding or unfolding.
     pub motion: SidebarMotion<'a>,
 }
 
@@ -77,18 +77,8 @@ pub(crate) struct SidebarMotion<'a> {
     /// Each section toggled lately: whether it opened, and when.
     pub folds: &'a HashMap<String, (bool, Instant)>,
     pub now: Instant,
-    pub highlight: Highlight,
-}
-
-/// The selected row's card, painted under the rows so it slides from one to the next.
-#[derive(Clone, Default)]
-pub(crate) struct Highlight {
-    /// Its rect by list, in window coordinates.
-    pub tracks: Rc<RefCell<Tracks<Rect>>>,
+    /// The rows' bounds: a fold sizes its rows from one.
     pub rows: RowBounds,
-    pub selected: Option<u64>,
-    /// Set the frame the selection changed: the card slides there.
-    pub arm: Option<Arm>,
 }
 
 /// How far a section's fold is, while it plays: whether it opens, and its eased progress.
@@ -132,19 +122,18 @@ pub(crate) fn sidebar(input: SidebarInput, cx: &mut Context<WorkspaceWindow>) ->
         drawn,
         motion,
     } = input;
-    let highlight = motion.highlight.clone();
     // Under the default width the caps would squeeze the project name to a stub: the number
     // keys still work, and the palette shows them.
     let caps = width >= theme::SIDEBAR_WIDTH;
     let (top, bottom) = tasks::tasks(workspace, open, keymap, caps, &motion, &c, cx);
     // Measured afresh on every paint, after the folds read a row's height: a row folded away
     // leaves no bounds behind.
-    motion.highlight.rows.borrow_mut().clear();
+    motion.rows.borrow_mut().clear();
     let docked = !bottom.is_empty();
     // What needs you and the shells scroll at the top; what works and has settled is docked at
     // the bottom, under a hairline above "New task", and scrolls on its own when it grows.
-    let top = list("list", top, highlight.clone(), &c).flex_shrink();
-    let bottom = list("docked", bottom, highlight, &c).flex_shrink();
+    let top = list("list", top).flex_shrink();
+    let bottom = list("docked", bottom).flex_shrink();
     let notice = notice.map(|(text, problems)| {
         div()
             .id("notice")
@@ -369,62 +358,14 @@ fn collapse_button(
 }
 
 /// A column of sections that scrolls when it runs out of room.
-fn list(
-    id: &'static str,
-    items: Vec<gpui::AnyElement>,
-    highlight: Highlight,
-    c: &Chrome,
-) -> gpui::Stateful<gpui::Div> {
-    let (card, shadow) = (c.card, c.shadow);
-    // First, so it paints under the rows; it reads their bounds from this frame's prepaint.
-    let under = canvas(
-        |_, _, _| {},
-        move |_, _, window, _| {
-            let Some(row) = highlight
-                .selected
-                .and_then(|id| highlight.rows.borrow().get(&id).copied())
-            else {
-                return;
-            };
-            // Only the list whose visible part holds the row draws it.
-            let mask = window.content_mask().bounds;
-            let mid = point(px(row.x + row.w / 2.), px(row.y + row.h / 2.));
-            let mut tracks = highlight.tracks.borrow_mut();
-            if !mask.contains(&mid) {
-                tracks.retain(|key| key != id);
-                return;
-            }
-            let now = Instant::now();
-            let r = tracks.drive(id, row, now, highlight.arm);
-            if tracks.running(now) {
-                window.request_animation_frame();
-            }
-            let bounds = Bounds::new(point(px(r.x), px(r.y)), size(px(r.w), px(r.h)));
-            let radius = px(theme::RADIUS);
-            window.paint_shadows(
-                bounds,
-                radius.into(),
-                &[BoxShadow {
-                    color: shadow,
-                    offset: point(px(0.), px(1.)),
-                    blur_radius: px(1.),
-                    spread_radius: px(0.),
-                }],
-            );
-            window.paint_quad(fill(bounds, card).corner_radii(radius));
-        },
-    )
-    .absolute()
-    .size_full();
+fn list(id: &'static str, items: Vec<gpui::AnyElement>) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
-        .relative()
         .min_h_0()
         .flex()
         .flex_col()
         .gap(px(SECTION_GAP))
         .overflow_y_scroll()
-        .child(under)
         .children(items)
 }
 

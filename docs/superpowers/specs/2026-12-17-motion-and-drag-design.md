@@ -102,7 +102,7 @@ Durations and curves are the builder's starting values, tuned by eye on the real
 | --- | --- | --- |
 | Sidebar open, close (button, key, collapse on release of a drag) | Its width between 0 and its width, the panes following; its rows keep their width and are clipped, never reflowed | 200 ms |
 | A section folds or unfolds | Its rows' height, the chevron turning a quarter | 160 ms |
-| Another task is selected | The selection highlight slides to the new row; the content fades in from the window background | 160 ms, fade 120 ms |
+| Another task is selected | Nothing moves: the selected row shows its card and the task's panes show at once (owner's call after the real pass: the slide and the fade added nothing) | none |
 | A pane is added (split, `+ Add`, a pending split placed, gesture drop) | The others move to their new rects; the new pane grows from the edge it splits and fades in | 220 ms |
 | A pane closes | The others grow into the space; the closed one is not drawn | 180 ms |
 | Minimize | The card shrinks and flies to the rect its shelf chip will take, fading; the chip shows as it lands; the others grow | 240 ms |
@@ -120,7 +120,7 @@ Rules:
 - **Terminals** are laid out at the size of their destination rect from the first frame (approach A).
   A pane that leaves (closing, minimizing, folding into the shelf) keeps its last size and is clipped.
 - **Reduce motion**: when macOS "Reduce motion" is on, every movement is replaced by a 120 ms fade at
-  the destination, or nothing for the focus ring and the selection highlight. Read live
+  the destination, or nothing for the focus ring. Read live
   (`NSWorkspace.accessibilityDisplayShouldReduceMotion`, through `macos.rs`: GPUI has no API for
   it), so turning it on takes effect without a relaunch.
 - **No frame when idle**: animation frames are asked only while a motion runs.

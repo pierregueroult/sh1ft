@@ -4,8 +4,8 @@
 use std::path::PathBuf;
 
 use gpui::{
-    AnyElement, Context, FontWeight, IntoElement, ParentElement, SharedString, Styled, canvas, div,
-    prelude::*, px,
+    AnyElement, BoxShadow, Context, FontWeight, IntoElement, ParentElement, SharedString, Styled,
+    canvas, div, point, prelude::*, px,
 };
 
 use super::{
@@ -94,7 +94,7 @@ pub(super) fn tasks(
     c: &Chrome,
     cx: &mut Context<WorkspaceWindow>,
 ) -> (Vec<AnyElement>, Vec<AnyElement>) {
-    let rows_measured = &motion.highlight.rows;
+    let rows_measured = &motion.rows;
     // Rows share one height: a measured one sizes a fold, else a close guess.
     let row_h = rows_measured
         .borrow()
@@ -228,7 +228,14 @@ fn task_row(
         .px(px(theme::ROW_INSET))
         .py(px(ROW_PAD_Y))
         .rounded(px(theme::RADIUS))
-        // The selected row's card is the list's highlight, painted under the rows.
+        .when(selected, |card| {
+            card.bg(c.card).shadow(vec![BoxShadow {
+                color: c.shadow,
+                offset: point(px(0.), px(1.)),
+                blur_radius: px(1.),
+                spread_radius: px(0.),
+            }])
+        })
         .when(!selected, |card| card.hover(move |s| s.bg(hover)))
         .cursor_pointer()
         .on_click(cx.listener(move |w, _, window, cx| w.select_tab(id, window, cx)))
@@ -294,7 +301,7 @@ fn task_row(
         )
 }
 
-/// Records a row's bounds at each prepaint, for the list's highlight and the folds.
+/// Records a row's bounds at each prepaint, for the folds.
 fn measured(id: u64, rows: RowBounds) -> impl IntoElement {
     canvas(
         move |b, _, _| {

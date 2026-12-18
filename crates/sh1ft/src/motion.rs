@@ -90,7 +90,6 @@ const fn arm(ms: u64) -> Arm {
 impl Arm {
     pub const SIDEBAR: Arm = arm(200);
     pub const FOLD: Arm = arm(160);
-    pub const HIGHLIGHT: Arm = arm(160);
     pub const FADE: Arm = Arm {
         dur: Duration::from_millis(120),
         ease: Ease::Out,

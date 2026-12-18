@@ -193,9 +193,8 @@ pub struct WorkspaceWindow {
     slide: sidebar::Slide,
     /// Each section toggled lately: whether it opened, and when.
     folds: HashMap<String, (bool, Instant)>,
-    /// The selected row's highlight, and the task it sat on last frame.
-    highlight: sidebar::Highlight,
-    highlighted: Option<u64>,
+    /// The sidebar rows' bounds at the last paint.
+    row_bounds: sidebar::RowBounds,
     /// Bumped each time the palette opens: it eases in afresh.
     palette_opened: u64,
     palette_was: bool,
@@ -420,8 +419,7 @@ impl WorkspaceWindow {
             frame_time: Instant::now(),
             slide: sidebar::Slide::new(width),
             folds: HashMap::new(),
-            highlight: sidebar::Highlight::default(),
-            highlighted: None,
+            row_bounds: sidebar::RowBounds::default(),
             palette_opened: 0,
             palette_was: false,
             drop: None,
@@ -2446,15 +2444,6 @@ impl Render for WorkspaceWindow {
             .gap(px(theme::GAP))
             .child(crate::topbar::top_bar(self, &c, cx))
             .child(body);
-        // The highlight slides to a newly selected row; under Reduce motion it moves at once.
-        let selected = self.workspace.selected;
-        let moved = selected != self.highlighted && self.highlighted.is_some();
-        self.highlighted = selected;
-        let highlight = sidebar::Highlight {
-            selected,
-            arm: (moved && !panes::reduce_motion()).then_some(Arm::HIGHLIGHT),
-            ..self.highlight.clone()
-        };
         let palette_open = self.palette.is_some();
         if palette_open && !self.palette_was {
             self.palette_opened += 1;
@@ -2606,7 +2595,7 @@ impl Render for WorkspaceWindow {
                         motion: sidebar::SidebarMotion {
                             folds: &self.folds,
                             now,
-                            highlight: highlight.clone(),
+                            rows: self.row_bounds.clone(),
                         },
                     },
                     cx,
