@@ -1,6 +1,7 @@
-//! Build tasks for sh1ft. Usage: `cargo xtask <core|bundle|dmg>`.
+//! Build tasks for sh1ft. Usage: `cargo xtask <core|chromium|bundle|dmg>`.
 
 mod bundle;
+mod chromium;
 mod core;
 mod dmg;
 mod zig;
@@ -20,9 +21,10 @@ fn main() -> ExitCode {
     let task = std::env::args().nth(1);
     let result = match task.as_deref() {
         Some("core") => core::run(&root).map(|bin| println!("{}", bin.display())),
+        Some("chromium") => chromium::run(&root).map(|app| println!("{}", app.display())),
         Some("bundle") => bundle::run(&root).map(|app| println!("{}", app.display())),
         Some("dmg") => dmg::run(&root).map(|dmg| println!("{}", dmg.display())),
-        _ => Err("usage: cargo xtask core|bundle|dmg".to_owned()),
+        _ => Err("usage: cargo xtask core|chromium|bundle|dmg".to_owned()),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,

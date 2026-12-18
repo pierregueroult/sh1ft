@@ -481,14 +481,18 @@ the spike or from the decisions above.
   --verbose=4` and `spctl -a -vv` on the upstream app before stripping anything, which is what
   authenticates it (the pinned one is `Developer ID Application: Qian Qian (B9A88FL5XJ)`, notarized,
   `source=Notarized Developer ID`), and compare with what is written here; record the new tag, url,
-  upstream checksum and our own sha256 in `xtask/chromium.toml`; run the parity suite until green,
+  upstream checksum, our own sha256 and the signer's `team_id` in `xtask/chromium.toml` (the build
+  refuses an unpacked app whose signature does not chain to that team's Developer ID Application
+  certificate); run the parity suite until green,
   including the certificate tests (see "Certificates"). A pin that falls more than one stable
   release behind is a switch condition (see "Which Chromium").
 
 ### Bundle layout and size
 
 - `Contents/Helpers/Chromium.app`, signed inside-out before the outer app;
-  `Contents/Resources/chromium/LICENSE` and `credits.html`, taken from the release.
+  `Contents/Resources/chromium/LICENSE`, committed in the repo (Chromium's and
+  ungoogled-chromium's BSD-3 licenses at the pinned tags); credits at `chrome://credits` inside
+  the binary.
 - **Size**: the re-signed app is 380 MiB installed. The `.dmg` grows by **191 MB** (182 MiB):
   11,134,584 bytes without Chromium against 201,995,182 bytes with it. That is under the 250 MB
   line.

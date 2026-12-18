@@ -25,10 +25,12 @@ The end user installs only the sh1ft `.dmg`. Everything the app runs ships insid
     Info.plist                       dev.sh1ft.app
     MacOS/sh1ft                      release client
     Resources/AppIcon.icns           the app icon (`CFBundleIconFile`)
+    Resources/chromium/LICENSE       Chromium's and ungoogled-chromium's licenses
     Helpers/bin/sh1ft-cli            the `sh1ft` command, linked into each pane's PATH
     Helpers/Herdr Core.app/Contents/
       Info.plist                     dev.sh1ft.herdr-core, LSUIElement: no Dock icon
       MacOS/herdr-core               from `cargo xtask core`
+    Helpers/Chromium.app             pinned ungoogled-chromium, from `cargo xtask chromium`
   ```
 
   The core is a helper app so it carries its own bundle id and stays out of the Dock; the client
@@ -36,12 +38,20 @@ The end user installs only the sh1ft `.dmg`. Everything the app runs ships insid
   (`SH1FT_HC_BIN` overrides it in development). The launchd job relaunches the core from that
   path. Checked on 2026-12-07: app copied out of the mounted dmg and opened through Launch
   Services, the core ran from inside the bundle and only `dev.sh1ft.app` was registered as an app.
+- **Chromium as a helper app.** The embedded browser runs
+  `../Helpers/Chromium.app/Contents/MacOS/Chromium` from the client's own executable
+  (`SH1FT_CHROMIUM` overrides it in debug builds only, from the engine work onward); it adds
+  191 MB to the dmg (spike 03).
 - **No self-update of the bundled core.** `hc update` must never replace the bundled binary;
   updates ship with the app.
-- **libghostty-vt linked statically.** `libghostty-vt-sys` links `libghostty-vt.a`: no dylib to ship.
+- **libghostty-vt linked statically.** `libghostty-vt-sys` links `libghostty-vt.a`: no dylib to
+  ship.
 - **Zig is build-time only.** Two versions are needed on the build machine
   ([toolchain](../../build/toolchain.md)).
-- **Signing and notarization: not done.** The binaries carry only the linker's ad-hoc signature
-  and the bundle is not signed. A dmg downloaded from the web gets quarantined and Gatekeeper
-  refuses the app until it is signed with a Developer ID (helper first, then the app, hardened
-  runtime) and notarized. A dmg built and opened on the same machine runs.
+- **Signing and notarization: ad hoc only.** `cargo xtask dmg` signs the bundle ad hoc,
+  inside-out: `Chromium.app` component by component (hardened runtime, Chromium's entitlements
+  plus `disable-library-validation`, no `restrict`; see the [toolchain](../../build/toolchain.md)),
+  then `sh1ft-cli`, `Herdr Core.app` and `sh1ft.app`. A dmg downloaded from the web gets
+  quarantined and Gatekeeper refuses the app until it is signed with a Developer ID (helpers
+  first, then the app, hardened runtime) and notarized. A dmg built and opened on the same
+  machine runs.
