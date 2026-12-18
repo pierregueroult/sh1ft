@@ -90,6 +90,20 @@ fn sync_assertion(held: &mut Option<AssertionId>, wanted: bool, kind: &str) {
     }
 }
 
+/// macOS "Reduce motion" (Accessibility, Display), read each time: turning it on takes effect
+/// without a relaunch.
+pub fn reduce_motion() -> bool {
+    let Some(class) = AnyClass::get(c"NSWorkspace") else {
+        return false;
+    };
+    // SAFETY: AppKit's documented class method and property, read on the main thread.
+    let reduce: Bool = unsafe {
+        let workspace: Retained<AnyObject> = msg_send![class, sharedWorkspace];
+        msg_send![&*workspace, accessibilityDisplayShouldReduceMotion]
+    };
+    reduce.as_bool()
+}
+
 /// The Dock icon's badge: the number of agents waiting, none at 0.
 pub fn set_badge(count: usize) {
     let Some(app) = AnyClass::get(c"NSApplication") else {

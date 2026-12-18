@@ -40,15 +40,16 @@ pub enum Direction {
 }
 
 impl Direction {
-    fn axis(self) -> Dir {
+    /// The split a pane placed on this side makes: side by side, or stacked.
+    pub fn axis(self) -> Dir {
         match self {
             Direction::Left | Direction::Right => Dir::Row,
             Direction::Up | Direction::Down => Dir::Column,
         }
     }
 
-    /// Right and down grow the ratio.
-    fn forward(self) -> bool {
+    /// Right and down grow the ratio, and put a placed pane second.
+    pub fn forward(self) -> bool {
         matches!(self, Direction::Right | Direction::Down)
     }
 }
@@ -181,6 +182,38 @@ impl Layout {
             Layout::Leaf(_) => false,
             Layout::Split { a, b, .. } => {
                 a.insert(at, dir, new, after) || b.insert(at, dir, new, after)
+            }
+        }
+    }
+
+    /// Exchanges two panes' places; every split keeps its ratio. False unless both are in the
+    /// tree and differ.
+    pub fn swap(&mut self, a: &str, b: &str) -> bool {
+        if a == b || !self.contains(a) || !self.contains(b) {
+            return false;
+        }
+        self.rename(&|leaf| {
+            if leaf == a {
+                Some(b.to_owned())
+            } else if leaf == b {
+                Some(a.to_owned())
+            } else {
+                None
+            }
+        });
+        true
+    }
+
+    fn rename(&mut self, to: &dyn Fn(&str) -> Option<String>) {
+        match self {
+            Layout::Leaf(leaf) => {
+                if let Some(new) = to(leaf) {
+                    *leaf = new;
+                }
+            }
+            Layout::Split { a, b, .. } => {
+                a.rename(to);
+                b.rename(to);
             }
         }
     }
@@ -659,5 +692,31 @@ mod tests {
         let json = serde_json::to_string(&layout).unwrap();
         let back: Layout = serde_json::from_str(&json).unwrap();
         assert_eq!(back, layout);
+    }
+
+    #[test]
+    fn swap_exchanges_two_leaves_and_keeps_ratios() {
+        let mut l = three();
+        if let Layout::Split { ratio, .. } = &mut l {
+            *ratio = 0.3;
+        }
+        assert!(l.swap("a", "c"));
+        let mut want = split(
+            Dir::Row,
+            leaf("c"),
+            split(Dir::Column, leaf("b"), leaf("a")),
+        );
+        if let Layout::Split { ratio, .. } = &mut want {
+            *ratio = 0.3;
+        }
+        assert_eq!(l, want);
+    }
+
+    #[test]
+    fn swapping_an_absent_leaf_does_nothing() {
+        let mut l = three();
+        assert!(!l.swap("a", "zz"));
+        assert!(!l.swap("a", "a"));
+        assert_eq!(l, three());
     }
 }

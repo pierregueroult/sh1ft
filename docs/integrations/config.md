@@ -94,7 +94,7 @@ applies nothing; the other files still apply.
 ## Actions
 
 `new_tab`, `close_pane`, `close_tab`, `split_right`, `split_down`, `focus_left|down|up|right`,
-`resize_left|down|up|right`, `zoom`, `next_tab`, `prev_tab`, `copy_mode`, `search`, `palette`,
+`resize_left|down|up|right`, `move_pane_left|down|up|right`, `zoom`, `next_tab`, `prev_tab`, `copy_mode`, `search`, `palette`,
 `copy`, `paste`, `reload_config`, `open_config`, `open_keymap`, `settings`, `quit`,
 `next_waiting`, `keep_awake`, `show_diff`, `add_pane`, `minimize_pane`, `toggle_sidebar`;
 `["goto_tab", N]` (the task numbered N, 1 to 9), `["restore_pane", N]` (the Nth chip of the
@@ -215,6 +215,7 @@ ignored but kept. The saved side is read before the first frame.
 | `cmd-d` / `cmd-shift-d` | split right / split down |
 | `cmd-alt-<arrow>` | focus |
 | `cmd-ctrl-<arrow>` | resize |
+| `cmd-alt-shift-<arrow>` | move: the focused pane swaps places with its neighbor (`Move pane left`...) |
 | `cmd-shift-enter` | fill: the focused pane takes the task, again to undo (`Fill pane`) |
 | `cmd-shift-]`, `cmd-shift-[`, `ctrl-tab`, `ctrl-shift-tab` | next / previous tab |
 | `cmd-1` .. `cmd-9` | go to the task holding that number |
@@ -253,7 +254,7 @@ The cmd keys above stay bound. After the prefix:
 | `[` | copy mode | `/` | search |
 | `:` | palette | `r` | reload config |
 | `a` | next agent waiting | `+` | `+ Add` |
-| `m` | minimize the pane | | |
+| `m` | minimize the pane | `ctrl-h` `ctrl-j` `ctrl-k` `ctrl-l` | move the pane (repeatable) |
 | `1` .. `9` | go to task 1 .. 9 | `&` `é` `"` `'` `(` `§` `è` `!` `ç` | the same on AZERTY |
 
 The shelf's chips have no key after the prefix: click them, use `cmd-alt-<n>`, or pick

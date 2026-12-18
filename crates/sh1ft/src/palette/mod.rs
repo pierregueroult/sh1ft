@@ -247,7 +247,7 @@ fn folder_name(path: &Path) -> String {
 }
 
 /// The actions the palette offers, by binding name, with their label.
-pub(crate) const ACTIONS: [(&str, &str); 30] = [
+pub(crate) const ACTIONS: [(&str, &str); 34] = [
     ("new_tab", "New task"),
     ("show_diff", "Show diff"),
     ("split_right", "Split right"),
@@ -265,6 +265,10 @@ pub(crate) const ACTIONS: [(&str, &str); 30] = [
     ("resize_right", "Resize pane right"),
     ("resize_up", "Resize pane up"),
     ("resize_down", "Resize pane down"),
+    ("move_pane_left", "Move pane left"),
+    ("move_pane_right", "Move pane right"),
+    ("move_pane_up", "Move pane up"),
+    ("move_pane_down", "Move pane down"),
     ("next_tab", "Next task"),
     ("prev_tab", "Previous task"),
     ("search", "Find"),

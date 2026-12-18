@@ -1,12 +1,22 @@
 //! A tab's body: each pane's view at its place in the layout, and the dividers between them.
 
 use gpui::{
-    BoxShadow, Context, Div, ElementId, FontWeight, MouseButton, Stateful, div, point, prelude::*,
-    px,
+    Animation, AnimationExt, AnyElement, BoxShadow, Context, Div, ElementId, FontWeight,
+    MouseButton, Stateful, canvas, div, point, prelude::*, px,
 };
+
+mod drag;
+mod motion;
+
+pub(crate) use drag::{Ghost, PaneDrag, RowDrag, Zone, target as drop_target, uncard};
+
+pub(crate) use motion::{PaneMotion, reduce_motion};
+
+use std::time::Instant;
 
 use crate::diff::diff_target;
 use crate::layout::{Dir, Rect};
+use crate::motion::Arm;
 use crate::panebar::bar_text;
 use crate::sidebar::icon;
 use crate::tab::Tab;
@@ -143,78 +153,250 @@ pub(crate) fn terminal_rect(card: Rect) -> Rect {
     }
 }
 
-pub(crate) fn body(
-    w: &WorkspaceWindow,
-    tab: &Tab,
-    area: Rect,
-    c: &Chrome,
-    cx: &mut Context<WorkspaceWindow>,
-) -> Stateful<Div> {
-    let rects = if tab.zoomed {
+/// Where a card is drawn while it moves, and the size its terminal is laid out at: the
+/// destination's, from the first frame, so the program is resized once per motion and the moving
+/// card clips it (or shows its own background past it).
+pub(crate) fn frames(drawn: Rect, last: Rect) -> (Rect, (f32, f32)) {
+    let term = terminal_rect(card(last));
+    (card(drawn), (term.w, term.h))
+}
+
+/// The layout rects of `tab` inside `area`: its focused pane alone when it is filled.
+pub(crate) fn tab_rects(tab: &Tab, area: Rect) -> Vec<(String, Rect)> {
+    if tab.zoomed {
         vec![(tab.focused.clone(), area)]
     } else {
         tab.layout.rects(area)
+    }
+}
+
+/// What the panes are drawn from this frame: the area they are drawn in (narrower or wider while
+/// the sidebar slides), the area the layout settles in, the motion armed by the change that
+/// led here, and the time.
+pub(crate) struct Frame<'a> {
+    pub drawn: Rect,
+    pub last: Rect,
+    pub arm: Option<Arm>,
+    pub now: Instant,
+    pub motion: &'a mut PaneMotion,
+}
+
+pub(crate) fn body(
+    w: &WorkspaceWindow,
+    tab: &Tab,
+    frame: Frame,
+    c: &Chrome,
+    cx: &mut Context<WorkspaceWindow>,
+) -> AnyElement {
+    let Frame {
+        drawn: area,
+        last,
+        arm,
+        now: instant,
+        motion,
+    } = frame;
+    let arm = motion.begin(tab.id, arm);
+    let rects = tab_rects(tab, area);
+    let chips = w.workspace().shelf_chips();
+    let origin = motion.panes_origin.get();
+    // A pane gone from the layout with none new: the others close the gap, a little faster.
+    let closed = rects.iter().all(|(a, _)| motion.cards.get(a).is_some())
+        && rects.len() < motion.cards.len();
+    let arm = match arm {
+        Some(Arm::PANES) if closed => Some(Arm::CLOSE),
+        arm => arm,
     };
+    // A card that left for the shelf flies to its chip, from where it was drawn.
+    let shown = |key: &str| rects.iter().any(|(address, _)| address == key);
+    if let Some(arm) = arm {
+        let gone: Vec<String> = motion
+            .cards
+            .keys()
+            .filter(|key| !shown(key) && chips.iter().any(|chip| chip == key))
+            .map(str::to_owned)
+            .collect();
+        for key in gone {
+            let from = card(motion.cards.get(&key).map_or(area, |t| t.at(instant)));
+            let to = motion.chip_rect(&key, origin).unwrap_or(Rect {
+                x: area.x + area.w,
+                y: area.y - theme::TOP_BAR,
+                w: 0.,
+                h: 0.,
+            });
+            motion.flights.enter(&key, from, to, instant, arm);
+        }
+    }
+    motion.flights.retain(|key| !shown(key));
+    motion.flights.retain_running(instant);
+    // A chip is measured only once drawn, a frame after its card took off: the flight follows it
+    // there, keeping its pace.
+    let flying: Vec<String> = motion.flights.keys().map(str::to_owned).collect();
+    for key in flying {
+        if let Some(chip) = motion.chip_rect(&key, origin) {
+            motion.flights.drive(&key, chip, instant, None);
+        }
+    }
+    motion.settle(instant);
+    // A card coming in grows from the pane it split, or comes down from its chip.
+    if let Some(arm) = arm {
+        for (address, target) in &rects {
+            if motion.cards.get(address).is_some() {
+                continue;
+            }
+            let from = if motion.chips_seen.contains(address) {
+                motion.chip_rect(address, origin).unwrap_or(*target)
+            } else {
+                let sibling = tab.layout.sibling(address);
+                motion::grow_from(*target, sibling.map(|(_, dir, second)| (dir, second)))
+            };
+            motion.cards.enter(address, from, *target, instant, arm);
+            motion.entered.insert(address.clone());
+        }
+    }
+    motion.chips_seen = chips;
+    let lasts: std::collections::HashMap<String, Rect> = tab_rects(tab, last).into_iter().collect();
+    motion.cards.retain(shown);
+    motion.entered.retain(|key| shown(key));
     // With more than one card on screen, the focused one wears the accent ring; the others, and
     // a card alone, a shadow.
     let split = rects.len() > 1;
     let last = tab.visible().len() <= 1;
     let now = crate::workspace::now_ms();
     let mut ring = None;
-    let panes = rects.into_iter().map(|(address, r)| {
-        let r = card(r);
-        let focused = split && address == tab.focused;
-        if focused {
-            ring = Some(focus_ring(r, c));
-        }
-        let bar = bar(
-            w,
-            &address,
-            r.w,
-            Buttons {
-                filled: tab.zoomed,
-                last,
-            },
-            now,
-            c,
-            cx,
-        );
-        let content = div()
-            .debug_selector(|| format!("pane-body:{address}"))
-            .flex_1()
-            .min_h_0()
-            .children(w.leaf_view(&address));
-        div()
-            // Named by its pane: its buttons' ids stay its own when the layout changes.
-            .id(ElementId::Name(address.clone().into()))
-            .debug_selector(|| "pane-card".into())
-            .absolute()
-            .left(px(r.x))
-            .top(px(r.y))
-            .w(px(r.w))
-            .h(px(r.h))
-            .flex()
-            .flex_col()
-            .rounded(px(theme::PANE_RADIUS))
-            .when(!focused, |card| {
-                card.shadow(vec![BoxShadow {
-                    color: c.shadow,
-                    offset: point(px(0.), px(1.)),
-                    blur_radius: px(1.),
-                    spread_radius: px(0.),
-                }])
-            })
-            .overflow_hidden()
-            // A click in a pane gives it the focus.
-            .on_any_mouse_down(cx.listener(move |w, _, window, cx| {
-                if w.workspace().focused_leaf() != Some(address.as_str()) {
-                    w.select_address(&address, window, cx);
-                }
-            }))
-            .child(bar)
-            .child(content)
-    });
+    let (dragged, drop) = w.pane_drag();
+    // A pane is dragged by its bar only where it has somewhere to go.
+    let draggable = !tab.zoomed && tab.visible().len() > 1;
+    // The focused card is drawn last: the pane being moved passes over the ones making room.
+    let mut rects = rects;
+    rects.sort_by_key(|(address, _)| *address == tab.focused);
+    let panes: Vec<_> = rects
+        .into_iter()
+        .map(|(address, target)| {
+            let at = motion.cards.drive(&address, target, instant, arm);
+            let to = lasts.get(&address).copied().unwrap_or(target);
+            let opacity = motion.opacity(&address, instant);
+            (address, frames(at, to), opacity)
+        })
+        .collect();
+    // The flights, over the cards that stay: the card growing into the room left never hides
+    // the one on its way to the shelf.
+    let flights: Vec<_> = motion
+        .flights
+        .keys()
+        .filter_map(|key| {
+            let flight = motion.flights.get(key)?;
+            let term = terminal_rect(flight.from());
+            let opacity = motion.opacity(key, instant);
+            Some(flying_card(
+                w,
+                key,
+                flight.at(instant),
+                (term.w, term.h),
+                opacity,
+                c,
+            ))
+        })
+        .collect();
+    let panes = panes
+        .into_iter()
+        .map(|(address, (r, (term_w, term_h)), opacity)| {
+            let focused = split && address == tab.focused;
+            if focused {
+                // The ring rides on its card: it never moves on its own.
+                ring = Some(focus_ring(r, c));
+            }
+            let title: gpui::SharedString = bar_text(w.workspace(), &address, now).title.into();
+            let drag = PaneDrag {
+                leaf: address.clone(),
+                tab: tab.id,
+            };
+            let bar = bar(
+                w,
+                &address,
+                r.w,
+                Buttons {
+                    filled: tab.zoomed,
+                    last,
+                },
+                now,
+                c,
+                cx,
+            )
+            .id(ElementId::Name(format!("bar:{address}").into()))
+            .when(draggable, |bar| {
+                let c = *c;
+                bar.cursor_grab().on_drag(drag, move |_, at, _, cx| {
+                    cx.new(|_| drag::Ghost {
+                        icon: "icons/terminal-window.svg",
+                        title: title.clone(),
+                        at,
+                        c,
+                    })
+                })
+            });
+            // The dragged card stays dimmed in its place until the drop.
+            let opacity = if dragged == Some(address.as_str()) {
+                opacity * DRAGGED_OPACITY
+            } else {
+                opacity
+            };
+            // At its destination's size: the card clips it while it moves.
+            let content = div()
+                .debug_selector(|| format!("pane-body:{address}"))
+                .flex_none()
+                .w(px(term_w))
+                .h(px(term_h))
+                .children(w.leaf_view(&address));
+            div()
+                // Named by its pane: its buttons' ids stay its own when the layout changes.
+                .id(ElementId::Name(address.clone().into()))
+                .debug_selector(|| "pane-card".into())
+                .absolute()
+                .left(px(r.x))
+                .top(px(r.y))
+                .w(px(r.w))
+                .h(px(r.h))
+                .flex()
+                .flex_col()
+                .rounded(px(theme::PANE_RADIUS))
+                .when(!focused, |card| {
+                    card.shadow(vec![BoxShadow {
+                        color: c.shadow,
+                        offset: point(px(0.), px(1.)),
+                        blur_radius: px(1.),
+                        spread_radius: px(0.),
+                    }])
+                })
+                .overflow_hidden()
+                .opacity(opacity)
+                // A click in a pane gives it the focus.
+                .on_any_mouse_down(cx.listener(move |w, _, window, cx| {
+                    if w.workspace().focused_leaf() != Some(address.as_str()) {
+                        w.select_address(&address, window, cx);
+                    }
+                }))
+                .child(bar)
+                .child(content)
+        });
     let panes: Vec<_> = panes.collect();
+    // Where the dragged pane would go: the target's card, or its half on that side.
+    let preview = drop.and_then(|(target, zone)| {
+        let r = lasts.get(target)?;
+        Some(drag::preview(card(*r), *zone))
+    });
+    let preview = match preview {
+        Some(p) => {
+            let arm = (!reduce_motion()).then_some(Arm::PREVIEW);
+            Some(drop_preview(
+                motion.preview.drive("preview", p, instant, arm),
+                c,
+            ))
+        }
+        None => {
+            motion.preview.clear();
+            None
+        }
+    };
     let dividers = if tab.zoomed {
         Vec::new()
     } else {
@@ -252,16 +434,104 @@ pub(crate) fn body(
                 }),
             )
     });
+    let measure = motion.panes_origin.clone();
+    let fade = motion.fade;
     div()
         .id("panes")
         .relative()
         .flex_1()
         .min_h_0()
+        // Where the panes area lies in the window: chips are measured in window coordinates.
+        .child(
+            canvas(
+                move |bounds, _, _| measure.set((bounds.origin.x.into(), bounds.origin.y.into())),
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .size_full(),
+        )
         .children(panes)
+        .children(preview)
         // Over the cards, so a neighbor's shadow stays under it; under the dividers, which keep
         // their grip on the gap.
         .children(ring)
+        .children(flights)
         .children(dividers)
+        .on_drag_move::<PaneDrag>(cx.listener(|w, e: &gpui::DragMoveEvent<PaneDrag>, _, cx| {
+            let drag = e.drag(cx).clone();
+            let at = e.event.position;
+            let inside = e.bounds.contains(&at);
+            let local = (
+                f32::from(at.x - e.bounds.origin.x),
+                f32::from(at.y - e.bounds.origin.y),
+            );
+            w.drag_pane_over(&drag, inside.then_some(local), cx);
+        }))
+        .on_drop::<PaneDrag>(
+            cx.listener(|w, drag: &PaneDrag, window, cx| w.drop_pane(drag, window, cx)),
+        )
+        .on_drag_move::<RowDrag>(cx.listener(|w, e: &gpui::DragMoveEvent<RowDrag>, _, cx| {
+            let at = e.event.position;
+            let local = (
+                f32::from(at.x - e.bounds.origin.x),
+                f32::from(at.y - e.bounds.origin.y),
+            );
+            w.drag_row_over(e.bounds.contains(&at).then_some(local), cx);
+        }))
+        .on_drop::<RowDrag>(
+            cx.listener(|w, drag: &RowDrag, window, cx| w.drop_dragged_row(drag, window, cx)),
+        )
+        // Any change under Reduce motion fades in instead of moving.
+        .with_animation(
+            ElementId::NamedInteger("panes-in".into(), fade),
+            Animation::new(Arm::FADE.dur).with_easing(gpui::ease_out_quint()),
+            |panes, t| panes.opacity(t),
+        )
+        .into_any_element()
+}
+
+/// A card on its way to the shelf: its bar's title and its terminal, clipped by the shrinking
+/// card and fading out. Nothing in it answers the pointer.
+fn flying_card(
+    w: &WorkspaceWindow,
+    leaf: &str,
+    r: Rect,
+    (term_w, term_h): (f32, f32),
+    opacity: f32,
+    c: &Chrome,
+) -> Div {
+    let title = bar_text(w.workspace(), leaf, crate::workspace::now_ms()).title;
+    div()
+        .absolute()
+        .left(px(r.x))
+        .top(px(r.y))
+        .w(px(r.w))
+        .h(px(r.h))
+        .flex()
+        .flex_col()
+        .rounded(px(theme::PANE_RADIUS))
+        .bg(c.card)
+        .overflow_hidden()
+        .opacity(opacity)
+        .child(
+            div()
+                .flex_none()
+                .h(px(theme::PANE_BAR))
+                .px(px(10.))
+                .flex()
+                .items_center()
+                .text_size(px(theme::TEXT_SM))
+                .text_color(c.text)
+                .whitespace_nowrap()
+                .child(title),
+        )
+        .child(
+            div()
+                .flex_none()
+                .w(px(term_w))
+                .h(px(term_h))
+                .children(w.leaf_view(leaf)),
+        )
 }
 
 /// A pane's bar: grip, title, muted line, then the diff's file arrows, minimize, fill, close.
@@ -349,6 +619,26 @@ fn bar(
         .children(counts)
         .children(arrows.into_iter().flatten())
         .children(controls)
+}
+
+/// How opaque a dragged card stays in its place.
+const DRAGGED_OPACITY: f32 = 0.4;
+
+/// Where a dragged pane would land: the accent, faint inside and ringed.
+fn drop_preview(r: Rect, c: &Chrome) -> Div {
+    let mut fill = c.accent;
+    fill.a *= 0.15;
+    div()
+        .debug_selector(|| "drop-preview".into())
+        .absolute()
+        .left(px(r.x))
+        .top(px(r.y))
+        .w(px(r.w))
+        .h(px(r.h))
+        .rounded(px(theme::PANE_RADIUS))
+        .bg(fill)
+        .border(px(1.5))
+        .border_color(c.accent)
 }
 
 /// The bar's own box: 28 px high, the card's color, its top corners rounded as the card's. GPUI
@@ -480,6 +770,32 @@ mod tests {
     use gpui::{Bounds, Pixels, Render, TestAppContext, Window};
 
     use super::*;
+
+    #[test]
+    fn the_terminal_size_comes_from_the_destination() {
+        let last = Rect {
+            x: 0.,
+            y: 0.,
+            w: 400.,
+            h: 300.,
+        };
+        let drawn = Rect { w: 50., ..last };
+        let (card_at, size) = frames(drawn, last);
+        let term = terminal_rect(card(last));
+        assert_eq!(size, (term.w, term.h));
+        assert_eq!(card_at, card(drawn));
+    }
+
+    #[test]
+    fn a_settled_pane_draws_where_it_lies() {
+        let r = Rect {
+            x: 10.,
+            y: 20.,
+            w: 300.,
+            h: 200.,
+        };
+        assert_eq!(frames(r, r).0, card(r));
+    }
 
     #[test]
     fn bar_buttons_read_minimize_fill_close() {

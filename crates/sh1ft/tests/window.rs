@@ -66,6 +66,8 @@ fn new_terminal_appears_selected_and_attached(cx: &mut TestAppContext) {
 }
 
 fn open(cx: &mut TestAppContext) -> (Isolated, Entity<WorkspaceWindow>, &mut VisualTestContext) {
+    // Every frame drawn at rest: the assertions read where the layout puts things.
+    sh1ft::motion::hold_still();
     cx.executor().allow_parking();
     cx.update(sh1ft::window::bind_keys);
     let iso = Isolated::new();
@@ -132,6 +134,7 @@ fn open_on<'a>(
     cx: &'a mut TestAppContext,
     iso: &Isolated,
 ) -> (Entity<WorkspaceWindow>, &'a mut VisualTestContext) {
+    sh1ft::motion::hold_still();
     let client = block_on(ensure_core(&hc_bin(), &iso.paths, &iso.env)).unwrap();
     let ui_path = iso.dir.path().join("ui.json");
     let settings = WindowSettings {
@@ -2154,4 +2157,65 @@ fn the_focus_ring_lies_outside_the_card(cx: &mut TestAppContext) {
     let viewport = cx.update(|window, _| window.viewport_size());
     assert_eq!(ring.right(), viewport.width - px(MAIN_PAD - RING));
     assert_eq!(ring.bottom(), viewport.height - px(MAIN_PAD - RING));
+}
+
+#[gpui::test]
+fn a_row_drop_moves_the_tasks_focused_pane_beside_the_target(cx: &mut TestAppContext) {
+    let (_iso, window, cx) = open(cx);
+    let (first, second) = tab_split_right(cx, &window);
+    cx.dispatch_action(NewTab);
+    wait_until(cx, &window, "a second task", |w, _| {
+        w.workspace().tabs.len() == 2 && w.selected_view().is_some()
+    });
+    let (task, moved) = window.read_with(cx, |w, _| {
+        let ws = w.workspace();
+        (
+            ws.selected_tab().unwrap().id,
+            ws.focused_leaf().unwrap().to_owned(),
+        )
+    });
+    window.update_in(cx, |w, window, cx| {
+        w.drop_row(task, &first, sh1ft::layout::Direction::Right, window, cx)
+    });
+    let (panes, tabs, focused) = window.read_with(cx, |w, _| {
+        let ws = w.workspace();
+        (
+            leaves(w),
+            ws.tabs.len(),
+            ws.focused_leaf().map(str::to_owned),
+        )
+    });
+    assert_eq!(panes, [first.clone(), moved.clone(), second.clone()]);
+    assert_eq!(tabs, 1, "the emptied task is gone");
+    assert_eq!(focused, Some(moved));
+
+    // The task left with its pane: dropping its row again changes nothing.
+    window.update_in(cx, |w, window, cx| {
+        w.drop_row(task, &second, sh1ft::layout::Direction::Left, window, cx)
+    });
+    assert_eq!(window.read_with(cx, |w, _| leaves(w)), panes);
+}
+
+#[gpui::test]
+fn a_title_change_moves_no_pane(cx: &mut TestAppContext) {
+    let (iso, window, cx) = open(cx);
+    let (first, _second) = tab_split_right(cx, &window);
+    cx.run_until_parked();
+    let fades = window.read_with(cx, |w, _| w.pane_fades());
+    assert!(
+        iso.hc(&["send", &first, "printf '\\033]0;renamed-pane\\007'"])
+            .status
+            .success()
+    );
+    wait_until(cx, &window, "the pane takes its new title", |w, _| {
+        w.workspace()
+            .pane(&first)
+            .is_some_and(|p| p.title.contains("renamed-pane"))
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        window.read_with(cx, |w, _| w.pane_fades()),
+        fades,
+        "an event that leaves the layout as it was neither moves nor fades the panes"
+    );
 }

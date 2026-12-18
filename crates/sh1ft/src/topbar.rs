@@ -4,10 +4,11 @@
 use std::path::PathBuf;
 
 use gpui::{
-    BoxShadow, Context, Div, FontWeight, MouseButton, Stateful, div, point, prelude::*, px,
+    BoxShadow, Context, Div, FontWeight, MouseButton, Stateful, canvas, div, point, prelude::*, px,
 };
 
 use crate::awake::Mode;
+use crate::layout::Rect;
 use crate::panebar::bar_text;
 use crate::sections::{Section, TaskRow, pane_section, task_row, task_sections};
 use crate::sidebar::icon;
@@ -94,10 +95,35 @@ pub(crate) fn top_bar(w: &WorkspaceWindow, c: &Chrome, cx: &mut Context<Workspac
     let waits = !task_sections(ws).attention.is_empty();
     let show =
         collapsed.then(|| show_button(waits, w.keymap().action_caps("toggle_sidebar"), c, cx));
+    let leaves = ws.shelf_chips();
+    let (motion, instant) = w.pane_motion();
+    // Measured afresh on every paint: a chip that left the shelf leaves no bounds behind.
+    motion.chip_bounds.borrow_mut().clear();
     let chips = chips(ws, now)
         .into_iter()
+        .zip(leaves)
         .enumerate()
-        .map(|(i, chip)| shelf_chip(i, chip, c, cx));
+        .map(|(i, (chip, leaf))| {
+            // A chip shows as its card lands on it.
+            let opacity = motion.landing(&leaf, instant).unwrap_or(1.);
+            let bounds = motion.chip_bounds.clone();
+            shelf_chip(i, chip, c, cx).opacity(opacity).child(
+                canvas(
+                    move |b, _, _| {
+                        let r = Rect {
+                            x: b.origin.x.into(),
+                            y: b.origin.y.into(),
+                            w: b.size.width.into(),
+                            h: b.size.height.into(),
+                        };
+                        bounds.borrow_mut().insert(leaf, r);
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .size_full(),
+            )
+        });
     div()
         .flex_none()
         .flex()

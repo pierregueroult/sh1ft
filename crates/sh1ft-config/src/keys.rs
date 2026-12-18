@@ -36,6 +36,10 @@ pub const ACTIONS: &[&str] = &[
     "minimize_pane",
     "restore_pane",
     "toggle_sidebar",
+    "move_pane_left",
+    "move_pane_down",
+    "move_pane_up",
+    "move_pane_right",
 ];
 
 /// The actions that take a number from 1 to 9: `["goto_tab", 3]`, `["restore_pane", 1]`.

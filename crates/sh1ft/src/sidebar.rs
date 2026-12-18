@@ -3,10 +3,18 @@
 
 use gpui::{
     Context, CursorStyle, FontWeight, Hsla, IntoElement, MouseButton, MouseDownEvent,
-    ParentElement, Pixels, Point, SharedString, Styled, div, prelude::*, px,
+    ParentElement, Pixels, Point, SharedString, Styled, Transformation, div, prelude::*, px,
+    radians,
 };
 
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
+use std::time::Instant;
+
 use crate::keymap::KeymapView;
+use crate::layout::Rect;
+use crate::motion::{Arm, Tween};
 use crate::theme::{self, Chrome, KbdSize};
 use crate::topbar::{SIDEBAR_BUTTON, sidebar_button};
 use crate::window::WorkspaceWindow;
@@ -54,6 +62,35 @@ pub(crate) struct SidebarInput<'a> {
     pub keymap: &'a KeymapView,
     /// The width it draws at.
     pub width: f32,
+    /// The width drawn this frame, under `width` while it slides: the rows are clipped, never
+    /// laid out again.
+    pub drawn: f32,
+    /// The sections folding or unfolding.
+    pub motion: SidebarMotion<'a>,
+}
+
+/// Each task row's bounds in the window at the last prepaint, by its task.
+pub(crate) type RowBounds = Rc<RefCell<HashMap<u64, Rect>>>;
+
+/// What moves in the sidebar this frame.
+pub(crate) struct SidebarMotion<'a> {
+    /// Each section toggled lately: whether it opened, and when.
+    pub folds: &'a HashMap<String, (bool, Instant)>,
+    pub now: Instant,
+    /// The rows' bounds: a fold sizes its rows from one.
+    pub rows: RowBounds,
+}
+
+/// How far a section's fold is, while it plays: whether it opens, and its eased progress.
+/// `None` once done, and for a section never toggled, so nothing moves at launch.
+pub(crate) fn folding(
+    folds: &HashMap<String, (bool, Instant)>,
+    key: &str,
+    now: Instant,
+) -> Option<(bool, f32)> {
+    let &(opening, at) = folds.get(key)?;
+    (now.saturating_duration_since(at) < Arm::FOLD.dur)
+        .then(|| (opening, Arm::FOLD.progress(at, now)))
 }
 
 /// Whether a section or folder is open: as last toggled, else `default`.
@@ -82,11 +119,16 @@ pub(crate) fn sidebar(input: SidebarInput, cx: &mut Context<WorkspaceWindow>) ->
         notice,
         keymap,
         width,
+        drawn,
+        motion,
     } = input;
     // Under the default width the caps would squeeze the project name to a stub: the number
     // keys still work, and the palette shows them.
     let caps = width >= theme::SIDEBAR_WIDTH;
-    let (top, bottom) = tasks::tasks(workspace, open, keymap, caps, &c, cx);
+    let (top, bottom) = tasks::tasks(workspace, open, keymap, caps, &motion, &c, cx);
+    // Measured afresh on every paint, after the folds read a row's height: a row folded away
+    // leaves no bounds behind.
+    motion.rows.borrow_mut().clear();
     let docked = !bottom.is_empty();
     // What needs you and the shells scroll at the top; what works and has settled is docked at
     // the bottom, under a hairline above "New task", and scrolls on its own when it grows.
@@ -109,7 +151,7 @@ pub(crate) fn sidebar(input: SidebarInput, cx: &mut Context<WorkspaceWindow>) ->
             .child(text)
     });
     // Flush on the window's fill, as shadcn's inset variant: no panel of its own.
-    div()
+    let sidebar = div()
         .id("sidebar")
         .debug_selector(|| "sidebar".into())
         .flex_none()
@@ -157,7 +199,45 @@ pub(crate) fn sidebar(input: SidebarInput, cx: &mut Context<WorkspaceWindow>) ->
                         .children(notice)
                         .child(new_tab(keymap.action_caps("new_tab"), &c, cx)),
                 ),
-        )
+        );
+    div()
+        .flex_none()
+        .w(px(drawn))
+        .h_full()
+        .overflow_hidden()
+        .child(sidebar)
+}
+
+/// The width the sidebar is drawn at: it slides when shown or hidden, and follows the pointer at
+/// once while its edge is held.
+#[derive(Debug)]
+pub(crate) struct Slide {
+    tween: Tween<f32>,
+    armed: bool,
+}
+
+impl Slide {
+    pub fn new(width: f32) -> Self {
+        Slide {
+            tween: Tween::settled(width, Instant::now()),
+            armed: false,
+        }
+    }
+
+    /// The next change of width slides.
+    pub fn arm(&mut self) {
+        self.armed = true;
+    }
+
+    /// The width drawn this frame, for a sidebar that settles at `target`.
+    pub fn draw(&mut self, target: f32, now: Instant) -> f32 {
+        let arm = std::mem::take(&mut self.armed).then_some(Arm::SIDEBAR);
+        self.tween.drive(target, now, arm)
+    }
+
+    pub fn running(&self, now: Instant) -> bool {
+        self.tween.running(now)
+    }
 }
 
 /// The drag handle's width: it sits inside the sidebar's right inset, clear of the focus ring a
@@ -325,7 +405,7 @@ pub(super) fn header(
     key: String,
     label: String,
     count: usize,
-    open: bool,
+    open: f32,
     c: &Chrome,
     cx: &mut Context<WorkspaceWindow>,
 ) -> impl IntoElement {
@@ -349,16 +429,16 @@ pub(super) fn icon(name: &'static str, size: f32, color: Hsla) -> impl IntoEleme
         .text_color(color)
 }
 
-pub(super) fn chevron(open: bool, color: Hsla) -> impl IntoElement {
-    icon(
-        if open {
-            "icons/caret-down.svg"
-        } else {
-            "icons/caret-right.svg"
-        },
-        12.,
-        color,
-    )
+/// A caret that turns from right to down as `open` goes from 0 to 1.
+pub(super) fn chevron(open: f32, color: Hsla) -> impl IntoElement {
+    gpui::svg()
+        .path("icons/caret-right.svg")
+        .flex_none()
+        .size(px(12.))
+        .text_color(color)
+        .with_transformation(Transformation::rotate(radians(
+            open * std::f32::consts::FRAC_PI_2,
+        )))
 }
 
 /// "New task", as Dia's: a label flush left, with the caps of the key that runs it.
@@ -387,7 +467,46 @@ fn new_tab(
 
 #[cfg(test)]
 mod tests {
-    use super::urgent;
+    use std::time::{Duration, Instant};
+
+    use std::collections::HashMap;
+
+    use super::{Slide, folding, urgent};
+
+    #[test]
+    fn a_fold_animates_only_right_after_its_toggle() {
+        let t0 = Instant::now();
+        let mut folds = HashMap::new();
+        assert_eq!(folding(&folds, "working", t0), None, "never toggled: still");
+        folds.insert("working".to_owned(), (true, t0));
+        let (opening, t) = folding(&folds, "working", t0 + Duration::from_millis(80)).unwrap();
+        assert!(opening);
+        assert!(t > 0. && t < 1., "half way: {t}");
+        assert_eq!(
+            folding(&folds, "working", t0 + Duration::from_millis(200)),
+            None
+        );
+        assert_eq!(folding(&folds, "settled", t0), None);
+    }
+
+    #[test]
+    fn a_toggle_arms_the_sidebar_and_a_drag_does_not() {
+        let t0 = Instant::now();
+        let mut slide = Slide::new(240.);
+        assert_eq!(slide.draw(240., t0), 240.);
+        // A toggle: the width eases from where it was drawn to 0.
+        slide.arm();
+        assert_eq!(slide.draw(0., t0), 240.);
+        let half = slide.draw(0., t0 + Duration::from_millis(100));
+        assert!(half > 0. && half < 240., "still sliding: {half}");
+        assert!(slide.running(t0 + Duration::from_millis(100)));
+        assert_eq!(slide.draw(0., t0 + Duration::from_millis(300)), 0.);
+        // A drag: every move is drawn at once.
+        let t1 = t0 + Duration::from_secs(1);
+        assert_eq!(slide.draw(300., t1), 300.);
+        assert_eq!(slide.draw(310., t1), 310.);
+        assert!(!slide.running(t1));
+    }
 
     #[test]
     fn tab_status_is_the_most_urgent_pane() {

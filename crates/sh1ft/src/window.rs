@@ -31,7 +31,8 @@ use crate::core::{
 use crate::diff::view::DiffView;
 use crate::diff::{self, diff_leaf, diff_target};
 use crate::keymap::{Command, KeymapView, Prefix, PrefixOutcome};
-use crate::layout::{Dir, Direction, Rect};
+use crate::layout::{Dir, Direction, Layout, Rect};
+use crate::motion::Arm;
 use crate::palette::{self, Entry, Palette as PaletteState, Shown};
 use crate::panes::{self, DividerDrag};
 use crate::recipe::{Launch, Recipe, launch_argv};
@@ -74,6 +75,10 @@ actions!(
         ResizeDown,
         ResizeUp,
         ResizeRight,
+        MovePaneLeft,
+        MovePaneDown,
+        MovePaneUp,
+        MovePaneRight,
         Zoom,
         NextTab,
         PrevTab,
@@ -135,6 +140,13 @@ pub struct CoreLaunch {
     pub env: HashMap<String, String>,
 }
 
+/// The state a change starts from: [`WorkspaceWindow::after_change`] saves and animates what
+/// differs.
+struct Before {
+    saved: Saved,
+    shown: Option<(u64, Layout, bool)>,
+}
+
 pub struct WorkspaceWindow {
     client: Client,
     workspace: Workspace,
@@ -173,6 +185,22 @@ pub struct WorkspaceWindow {
     dragging: Option<DividerDrag>,
     /// The sidebar's edge while held.
     sidebar_drag: Option<SidebarDrag>,
+    /// Where the selected task's cards are drawn while they move to their layout.
+    motion: panes::PaneMotion,
+    /// When the frame being drawn started: what every motion of that frame is read at.
+    frame_time: Instant,
+    /// The sidebar's drawn width, which slides to [`WorkspaceWindow::sidebar_width`].
+    slide: sidebar::Slide,
+    /// Each section toggled lately: whether it opened, and when.
+    folds: HashMap<String, (bool, Instant)>,
+    /// The sidebar rows' bounds at the last paint.
+    row_bounds: sidebar::RowBounds,
+    /// Bumped each time the palette opens: it eases in afresh.
+    palette_opened: u64,
+    palette_was: bool,
+    /// While a pane is dragged: the pane and the zone it would drop in, and the pane dragged.
+    drop: Option<(String, panes::Zone)>,
+    drag_source: Option<String>,
     /// The window's width at the last layout, which the sidebar's drawn width depends on.
     viewport: f32,
     /// The prefix machine; None in the default keyboard mode.
@@ -265,6 +293,13 @@ impl SidebarDrag {
     }
 }
 
+/// `sidebar` shown, for the width it slides shut from.
+fn opened(sidebar: &SidebarPrefs) -> SidebarPrefs {
+    let mut open = sidebar.clone();
+    open.collapsed = false;
+    open
+}
+
 /// The sidebar's width on screen in a window `viewport` wide: its saved width, narrowed to
 /// leave the terminals room, 0 when collapsed.
 fn shown_width(sidebar: &SidebarPrefs, viewport: f32) -> f32 {
@@ -282,11 +317,8 @@ fn viewport_width(window: &Window) -> f32 {
 /// Where the terminals' area starts in the window: right of the sidebar (the main area's padding
 /// when it is collapsed), under the main area's padding, the top bar and a gap.
 fn center_origin_for(sidebar_width: f32) -> (f32, f32) {
-    let x = if sidebar_width > 0. {
-        sidebar_width
-    } else {
-        theme::MAIN_PAD
-    };
+    // Never under the padding: a sidebar sliding shut hands over to it without a jump.
+    let x = sidebar_width.max(theme::MAIN_PAD);
     (x, theme::MAIN_PAD + theme::TOP_BAR + theme::GAP)
 }
 
@@ -357,7 +389,8 @@ impl WorkspaceWindow {
         let focus = cx.focus_handle();
         focus.focus(window);
         let viewport = viewport_width(window);
-        let center = center_of(window, shown_width(&workspace.sidebar, viewport));
+        let width = shown_width(&workspace.sidebar, viewport);
+        let center = center_of(window, width);
         WorkspaceWindow {
             client,
             workspace,
@@ -382,6 +415,15 @@ impl WorkspaceWindow {
             viewport,
             dragging: None,
             sidebar_drag: None,
+            motion: panes::PaneMotion::default(),
+            frame_time: Instant::now(),
+            slide: sidebar::Slide::new(width),
+            folds: HashMap::new(),
+            row_bounds: sidebar::RowBounds::default(),
+            palette_opened: 0,
+            palette_was: false,
+            drop: None,
+            drag_source: None,
             confirm: None,
             palette: None,
             palette_loads: Vec::new(),
@@ -687,7 +729,7 @@ impl WorkspaceWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<bool> {
-        let before = self.saved_state();
+        let before = self.before_change();
         let opened = self.workspace.open_diff(terminal)?;
         if !self.diffs.contains_key(terminal) {
             let status = self.workspace.pane(terminal).and_then(|p| p.status.clone());
@@ -1373,6 +1415,11 @@ impl WorkspaceWindow {
     /// The selected tab's layout area, from the center's top left corner. It reaches half a gap
     /// past each edge: every pane gives up half a gap on each side (`panes::card`), so the outer
     /// cards line up with the center's edges and two neighbors sit a whole gap apart.
+    /// The panes' motion and the time of the frame being drawn, for the shelf chips.
+    pub(crate) fn pane_motion(&self) -> (&panes::PaneMotion, Instant) {
+        (&self.motion, self.frame_time)
+    }
+
     pub(crate) fn center_area(&self) -> Rect {
         let half = theme::GAP / 2.;
         Rect {
@@ -1441,7 +1488,7 @@ impl WorkspaceWindow {
         if *event == sh1ft_hc::CoreEvent::Closed {
             return self.core_lost(generation, window, cx);
         }
-        let before = self.saved_state();
+        let before = self.before_change();
         // Without the API there is no token to drop: no list to keep.
         let panes_before: Vec<String> = if cx.has_global::<ApiTokens>() {
             self.workspace
@@ -1496,6 +1543,12 @@ impl WorkspaceWindow {
         self.after_change(before, window, cx);
     }
 
+    /// How many times the panes faded in at their place (tests: each a change of layout under
+    /// Reduce motion).
+    pub fn pane_fades(&self) -> u64 {
+        self.motion.fades()
+    }
+
     /// The tasks the sidebar draws, by id, top to bottom.
     pub fn sidebar_rows(&self) -> Vec<u64> {
         sidebar::drawn(&self.workspace, &self.workspace.sidebar)
@@ -1505,6 +1558,14 @@ impl WorkspaceWindow {
         self.workspace
             .sidebar
             .toggle(key, sidebar::opens_by_default(key));
+        // Under Reduce motion the fold snaps.
+        if !panes::reduce_motion() {
+            let opening = self
+                .workspace
+                .sidebar
+                .is_open(key, sidebar::opens_by_default(key));
+            self.folds.insert(key.to_owned(), (opening, Instant::now()));
+        }
         if let Some(path) = &self.settings.ui_path {
             let _ = self.workspace.save(path);
         }
@@ -1514,6 +1575,7 @@ impl WorkspaceWindow {
     /// Hides the sidebar, or shows it again at its last width; `ui.json` keeps the state.
     pub(crate) fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
         self.sidebar_drag = None;
+        self.arm_slide();
         self.workspace.sidebar.toggle_collapsed();
         if let Some(path) = &self.settings.ui_path {
             let _ = self.workspace.save(path);
@@ -1521,14 +1583,43 @@ impl WorkspaceWindow {
         cx.notify();
     }
 
+    /// The sidebar's next change of width slides, or fades the panes under Reduce motion.
+    fn arm_slide(&mut self) {
+        if !self.motion.fade_instead() {
+            self.slide.arm();
+        }
+    }
+
     /// What `ui.json` keeps.
     fn saved_state(&self) -> Saved {
         self.workspace.saved()
     }
 
+    /// What a change is measured against: what `ui.json` keeps, and the panes shown.
+    fn before_change(&self) -> Before {
+        Before {
+            saved: self.saved_state(),
+            shown: self.shown_layout(),
+        }
+    }
+
+    /// The selected task's panes as laid out: its id, its tree, whether one fills it.
+    fn shown_layout(&self) -> Option<(u64, Layout, bool)> {
+        self.workspace
+            .selected_tab()
+            .map(|t| (t.id, t.layout.clone(), t.zoomed))
+    }
+
     /// Gives the selected tab's panes their views, focuses the focused one, dims the others,
     /// saves what changed, redraws.
-    fn after_change(&mut self, before: Saved, window: &mut Window, cx: &mut Context<Self>) {
+    fn after_change(&mut self, before: Before, window: &mut Window, cx: &mut Context<Self>) {
+        // A change of layout eases into place. A core event that leaves it as it was (a title,
+        // a status, a size) arms nothing: during a divider drag or a window resize, which never
+        // come here, it would make the cards lag behind, and under Reduce motion fade them.
+        if self.shown_layout() != before.shown {
+            self.motion.arm(Arm::PANES);
+        }
+        let before = before.saved;
         let viewless: Vec<String> = self
             .workspace
             .selected_tab()
@@ -1792,6 +1883,162 @@ impl WorkspaceWindow {
         self.select_with(window, cx, |ws| ws.focus_dir(dir, area));
     }
 
+    /// Swaps the focused pane with its neighbor across `dir`; both glide to their places.
+    fn move_pane(&mut self, dir: Direction, window: &mut Window, cx: &mut Context<Self>) {
+        let area = self.center_area();
+        self.motion.arm(Arm::DROP);
+        self.select_with(window, cx, |ws| {
+            ws.move_focused(dir, area);
+        });
+    }
+
+    /// Where a dragged pane would drop: the pane under `at` (the panes area's coordinates, `None`
+    /// off the area) and the zone there, in the task it comes from only.
+    pub(crate) fn drag_pane_over(
+        &mut self,
+        drag: &panes::PaneDrag,
+        at: Option<(f32, f32)>,
+        cx: &mut Context<Self>,
+    ) {
+        let area = self.center_area();
+        let drop = at.and_then(|(x, y)| {
+            let tab = self
+                .workspace
+                .selected_tab()
+                .filter(|t| t.id == drag.tab && !t.zoomed)?;
+            panes::drop_target(&tab.layout.rects(area), &drag.leaf, x, y, true)
+        });
+        let source = Some(drag.leaf.clone());
+        if drop != self.drop || source != self.drag_source {
+            self.drop = drop;
+            self.drag_source = source;
+            cx.notify();
+        }
+    }
+
+    /// Drops a dragged pane where the preview shows: swapped with the pane under it, or beside
+    /// it. It glides from the preview to its place, the others to theirs.
+    pub(crate) fn drop_pane(
+        &mut self,
+        drag: &panes::PaneDrag,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let preview = self.end_preview();
+        let Some((target, zone)) = self.drop.take() else {
+            cx.notify();
+            return;
+        };
+        if self.workspace.selected_tab().map(|t| t.id) != Some(drag.tab) {
+            cx.notify();
+            return;
+        }
+        self.land_from(&drag.leaf, preview);
+        let leaf = drag.leaf.clone();
+        self.select_with(window, cx, |ws| {
+            match zone {
+                panes::Zone::Swap => ws.swap_leaves(&leaf, &target),
+                panes::Zone::Side(side) => ws.move_beside(&leaf, &target, side),
+            };
+        });
+    }
+
+    /// Ends a drag's preview: where it was drawn last, if it was.
+    fn end_preview(&mut self) -> Option<Rect> {
+        self.drag_source = None;
+        let preview = self
+            .motion
+            .preview
+            .get("preview")
+            .map(|t| t.at(Instant::now()));
+        self.motion.preview.clear();
+        preview
+    }
+
+    /// Arms the drop's motion, with `leaf` gliding from the preview's card to its place.
+    fn land_from(&mut self, leaf: &str, preview: Option<Rect>) {
+        if let Some(from) = preview.filter(|_| !panes::reduce_motion()) {
+            let from = panes::uncard(from);
+            let now = Instant::now();
+            self.motion.cards.enter(leaf, from, from, now, Arm::DROP);
+        }
+        self.motion.arm(Arm::DROP);
+    }
+
+    /// Where a dragged task row would drop: beside the selected task's pane under `at`, its one
+    /// card when filled; a row never swaps.
+    pub(crate) fn drag_row_over(&mut self, at: Option<(f32, f32)>, cx: &mut Context<Self>) {
+        let area = self.center_area();
+        let drop = at.and_then(|(x, y)| {
+            let tab = self.workspace.selected_tab()?;
+            panes::drop_target(&panes::tab_rects(tab, area), "", x, y, false)
+        });
+        if drop != self.drop {
+            self.drop = drop;
+            cx.notify();
+        }
+    }
+
+    /// Drops a task's row where the preview shows: its focused pane joins the selected task.
+    pub(crate) fn drop_dragged_row(
+        &mut self,
+        drag: &panes::RowDrag,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let preview = self.end_preview();
+        match self.drop.take() {
+            Some((target, panes::Zone::Side(side))) => {
+                self.drop_row_from(drag.task, &target, side, preview, window, cx)
+            }
+            _ => cx.notify(),
+        }
+    }
+
+    /// Moves task `task`'s focused pane beside `target`, on `side`, into `target`'s task; a task
+    /// or pane gone since the drag began does nothing.
+    pub fn drop_row(
+        &mut self,
+        task: u64,
+        target: &str,
+        side: Direction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.drop_row_from(task, target, side, None, window, cx);
+    }
+
+    fn drop_row_from(
+        &mut self,
+        task: u64,
+        target: &str,
+        side: Direction,
+        preview: Option<Rect>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let leaf = self
+            .workspace
+            .tabs
+            .iter()
+            .find(|t| t.id == task)
+            .map(|t| t.focused.clone())
+            .filter(|leaf| self.workspace.tab_of(leaf).is_some_and(|t| t.id == task));
+        let Some(leaf) = leaf else {
+            cx.notify();
+            return;
+        };
+        self.land_from(&leaf, preview);
+        self.select_with(window, cx, |ws| {
+            ws.move_leaf_to(&leaf, target, side);
+        });
+    }
+
+    /// The pane being dragged, and where it would drop.
+    pub(crate) fn pane_drag(&self) -> (Option<&str>, Option<&(String, panes::Zone)>) {
+        (self.drag_source.as_deref(), self.drop.as_ref())
+    }
+
     fn resize(&mut self, dir: Direction, window: &mut Window, cx: &mut Context<Self>) {
         let area = self.center_area();
         let min = min_pane(window, cx);
@@ -1910,6 +2157,9 @@ impl WorkspaceWindow {
         let Some(drag) = self.sidebar_drag.take() else {
             return;
         };
+        if drag.to == sidebar::Drag::Hide {
+            self.arm_slide();
+        }
         let prefs = &mut self.workspace.sidebar;
         let changed = match drag.to {
             sidebar::Drag::Hide => {
@@ -1971,7 +2221,7 @@ impl WorkspaceWindow {
         cx: &mut Context<Self>,
         select: impl FnOnce(&mut Workspace),
     ) {
-        let before = self.saved_state();
+        let before = self.before_change();
         select(&mut self.workspace);
         self.after_change(before, window, cx);
     }
@@ -2001,6 +2251,7 @@ impl WorkspaceWindow {
 
     /// A pane bar's fill button: `leaf` takes the whole task, or gives the room back.
     pub(crate) fn fill_leaf(&mut self, leaf: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.motion.arm(Arm::SHELF);
         self.select_with(window, cx, |ws| {
             ws.focus(leaf);
             if ws.focused_leaf() == Some(leaf) {
@@ -2017,6 +2268,7 @@ impl WorkspaceWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.motion.arm(Arm::SHELF);
         self.select_with(window, cx, |ws| {
             ws.focus(leaf);
             if ws.focused_leaf() == Some(leaf) {
@@ -2034,6 +2286,7 @@ impl WorkspaceWindow {
 
     /// A shelf chip, clicked or `cmd-alt-<i + 1>`: its pane comes back, focused.
     pub(crate) fn restore_chip(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.motion.arm(Arm::SHELF);
         self.select_with(window, cx, |ws| {
             ws.restore(i);
         });
@@ -2120,6 +2373,13 @@ impl Focusable for WorkspaceWindow {
 
 impl Render for WorkspaceWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let now = std::time::Instant::now();
+        self.frame_time = now;
+        // A drag that ended anywhere but on the panes leaves no preview behind.
+        if !cx.has_active_drag() {
+            self.drop = None;
+            self.drag_source = None;
+        }
         let c = theme::current(cx);
         self.viewport = viewport_width(window);
         let sidebar_width = self.sidebar_width();
@@ -2131,8 +2391,29 @@ impl Render for WorkspaceWindow {
             self.confirm = None;
         }
         let area = self.center_area();
+        // Drawn at the sliding width; the terminals take the final one from the start.
+        let drawn_width = self.slide.draw(sidebar_width, now);
+        let drawn = {
+            let center = center_of(window, drawn_width);
+            Rect {
+                w: f32::from(center.width) + theme::GAP,
+                ..area
+            }
+        };
+        let arm = self.motion.take_arm();
+        // Out of `self` while the body borrows the window to draw.
+        let mut motion = std::mem::take(&mut self.motion);
         let body = match self.workspace.selected_tab() {
-            Some(tab) => panes::body(self, tab, area, &c, cx),
+            Some(tab) => {
+                let frame = panes::Frame {
+                    drawn,
+                    last: area,
+                    arm,
+                    now,
+                    motion: &mut motion,
+                };
+                panes::body(self, tab, frame, &c, cx)
+            }
             None => div()
                 .id("panes")
                 .flex_1()
@@ -2143,8 +2424,17 @@ impl Render for WorkspaceWindow {
                 .justify_center()
                 .text_size(px(theme::TEXT_BODY))
                 .text_color(c.muted)
-                .child("Press ⌘T to open a terminal"),
+                .child("Press ⌘T to open a terminal")
+                .into_any_element(),
         };
+        self.motion = motion;
+        // Frames are asked for only while something moves: an idle window draws none.
+        self.folds
+            .retain(|_, (_, at)| now.saturating_duration_since(*at) < Arm::FOLD.dur);
+        let folding = !self.folds.is_empty();
+        if self.motion.running(now) || self.slide.running(now) || folding {
+            window.request_animation_frame();
+        }
         let center = div()
             .flex_1()
             .min_w_0()
@@ -2154,6 +2444,11 @@ impl Render for WorkspaceWindow {
             .gap(px(theme::GAP))
             .child(crate::topbar::top_bar(self, &c, cx))
             .child(body);
+        let palette_open = self.palette.is_some();
+        if palette_open && !self.palette_was {
+            self.palette_opened += 1;
+        }
+        self.palette_was = palette_open;
         let notice = self
             .notice(cx)
             .map(|text| (text, self.reconnecting.is_none()));
@@ -2205,6 +2500,18 @@ impl Render for WorkspaceWindow {
                     w.resize(Direction::Right, window, cx)
                 }),
             )
+            .on_action(cx.listener(|w, _: &MovePaneLeft, window, cx| {
+                w.move_pane(Direction::Left, window, cx)
+            }))
+            .on_action(cx.listener(|w, _: &MovePaneDown, window, cx| {
+                w.move_pane(Direction::Down, window, cx)
+            }))
+            .on_action(
+                cx.listener(|w, _: &MovePaneUp, window, cx| w.move_pane(Direction::Up, window, cx)),
+            )
+            .on_action(cx.listener(|w, _: &MovePaneRight, window, cx| {
+                w.move_pane(Direction::Right, window, cx)
+            }))
             .on_action(cx.listener(|w, _: &Zoom, window, cx| {
                 w.select_with(window, cx, Workspace::toggle_zoom)
             }))
@@ -2272,14 +2579,24 @@ impl Render for WorkspaceWindow {
             .bg(theme::backdrop(&c))
             .text_color(c.text)
             // Collapsed, the sidebar is not drawn and the main area takes its left padding.
-            .when(sidebar_width > 0., |root| {
+            .when(drawn_width > 0., |root| {
                 root.child(sidebar::sidebar(
                     sidebar::SidebarInput {
                         workspace: &self.workspace,
                         open: &self.workspace.sidebar,
                         notice,
                         keymap: &self.keymap,
-                        width: sidebar_width,
+                        width: if sidebar_width > 0. {
+                            sidebar_width
+                        } else {
+                            shown_width(&opened(&self.workspace.sidebar), self.viewport)
+                        },
+                        drawn: drawn_width,
+                        motion: sidebar::SidebarMotion {
+                            folds: &self.folds,
+                            now,
+                            rows: self.row_bounds.clone(),
+                        },
                     },
                     cx,
                 ))
@@ -2290,7 +2607,7 @@ impl Render for WorkspaceWindow {
                     .min_w_0()
                     .h_full()
                     .flex()
-                    .when(sidebar_width == 0., |main| main.pl(px(theme::MAIN_PAD)))
+                    .pl(px((theme::MAIN_PAD - drawn_width).max(0.)))
                     .pt(px(theme::MAIN_PAD))
                     .pr(px(theme::MAIN_PAD))
                     .pb(px(theme::MAIN_PAD))
@@ -2323,7 +2640,7 @@ impl Render for WorkspaceWindow {
                     keymap: &self.keymap,
                     home: &self.settings.home,
                 };
-                palette::overlay(p, &around, &c, cx)
+                palette::overlay(p, &around, self.palette_opened, &c, cx)
             }))
             .children(
                 self.confirm
