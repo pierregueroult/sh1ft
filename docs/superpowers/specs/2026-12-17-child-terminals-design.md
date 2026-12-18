@@ -1,6 +1,7 @@
 # Child terminals: agents and commands under their parent task
 
-Date: 2026-12-17 - Status: approved by the owner (2026-12-17)
+Date: 2026-12-17 - Status: approved by the owner (2026-12-17); sidebar look revised by the owner
+(2026-12-18, see "Sidebar look")
 
 Follows [the task view](2026-12-16-task-view-design.md) and prepares the coordinator of
 [the agent harness vision](2026-12-16-agent-harness-vision-design.md). Runs beside the agent
@@ -131,6 +132,43 @@ Left out, with the reason:
 - `templates.list`: sh1ft's isolated core has no templates.
 - `file.*`, `machine.*`, `doc.*`, `server.*`, `events.subscribe`, `machine.exec`: agents have
   their own file and shell tools; other machines are out of scope; the rest is sh1ft's own.
+
+## Sidebar look (decided by the owner, 2026-12-18)
+
+The first drawing (agent lines, `+ N more`, `+ N done`, one chip per command) worked but read as
+a first pass. From three mockups (thread, crew, drawer) the owner chose the **crew**, and faces
+for agents. It replaces the "Agent lines" and "Command chips" bullets of "Decided" for the
+drawing; their rules (who is an agent, what moves the task, a failed command never raises the
+task) stand.
+
+- **Waiting line:** each child agent that is `blocked` gets a line under the row, in the
+  attention colour: its face, its name, its status title, and `Open ↵` on the right. A click (or
+  the key) opens it. Past one, the line shows the most urgent and `+N waiting`.
+- **Crew line:** one line under it. Left, the child agents' faces stacked and overlapping, most
+  urgent first; a ring gives the state (attention colour when blocked, accent when working, none
+  when idle), a finished agent's face is faded. Then `N agents`, and `· K waiting` in the
+  attention colour when K > 0. Right, the commands as a segmented bar, one cell per command
+  (running: accent, succeeded: green, failed: error colour, stopped: neutral), with
+  `N cmd` and `· K failed` below. A click on a face or a cell opens that child; hovering shows
+  its name, provider, state and age.
+- **A stopped command is not a failure:** a command ended by a signal (the owner's or the
+  parent's stop) is neutral; only a non-zero exit is red.
+- **A command is named by its program** (the core record's foreground program or `argv[0]`
+  basename), never by its address.
+- **The task keeps its own title:** a blocked child no longer renames the row; the row's state
+  reads `1 child waiting` (`N children waiting`) in the attention colour instead.
+- **An opened child stays in the crew**, its face marked as open, instead of leaving the line.
+- **Faces:** every agent gets a generated face instead of its provider's logo, children and task
+  rows alike (a shell keeps the shell tile). Style "little heads": a theme-tuned background colour,
+  a light head shape (circle, rounded square, triangle, tilted squircle), two eyes (dots or
+  dashes) and a mouth (smile, flat, small o), all drawn from a hash of the terminal's name when
+  it has one, else its address, so the same agent always has the same face. Drawn by sh1ft, no
+  file stored, no network.
+- **The provider moves:** a one-letter pip at the face's corner (`C` Claude Code, `X` Codex, `V`
+  Vibe, `?` another agent), the full name in the hover and in the pane header
+  (`reviewer · Claude Code`).
+- **Restraint:** the crew is one line whatever the number of children; the waiting line appears
+  only when something waits.
 
 ## Left to the builder
 

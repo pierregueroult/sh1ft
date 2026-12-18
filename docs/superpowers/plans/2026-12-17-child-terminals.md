@@ -224,3 +224,26 @@ Output: `run` prints the child's address (and name); with `--wait`, its output, 
 - [ ] **Step 2: Run** `cargo test -p sh1ft-cli context_prints_the_text_in_a_pane` - Expected: PASS (under 2000 characters).
 - [ ] **Step 3:** Document the commands, the descendant rule and `not_a_child` in `agents.md`; the `parent` field and the core methods in `protocol.md`.
 - [ ] **Step 4: Commit** `docs(context): tell agents how to start child terminals`
+
+### Task 8: The crew line and agent faces
+
+Added 2026-12-18 from the owner's choice (spec, "Sidebar look"). Runs after Task 5, before Task 6.
+
+**Files:**
+- Create: `crates/sh1ft/src/face.rs` (the face model, pure) and its drawing next to the sidebar's other elements
+- Modify: `crates/sh1ft/src/sidebar/tasks.rs` (replace the agent lines, `+ N more`, `+ N done` and chips with the waiting line and the crew line), `crates/sh1ft/src/sections.rs` (`TaskChildren.done` becomes `Vec<&Pane>` so a finished agent keeps its face, `Chip` state `Stopped`, chip label from the program, the row state for waiting children), the pane header (provider name), the task row tile
+- Modify: `docs/integrations/agents.md` (the tile paragraph: faces and the provider pip)
+
+**Interfaces:**
+- Consumes: `TaskChildren`, `Chip` (Task 3), `child_lines`/`chips_shown` (Task 4, replaced), `agent_icon` (provider), `open_child` (Task 4).
+- Produces: `face::Face { bg: usize, head: Head, eyes: Eyes, mouth: Mouth }`, `face::face_of(seed: &str) -> Face` (FNV-1a over the seed, then a small xorshift), `Head::{Circle, Square, Triangle, Squircle}`, `Eyes::{Dots, Dashes}`, `Mouth::{Smile, Flat, O}`; `ChipState::Stopped`; `TaskChildren.done: Vec<&Pane>` (finished child agents, arrival order); `crew(kids: &TaskChildren) -> Crew` (pure: faces in order, waiting count, command cells, failed count).
+
+- [ ] **Step 1: Write the failing tests**
+  - `face.rs`: `the_same_seed_gives_the_same_face`; `faces_vary` (over 50 seeds `t1`..`t50`: every head, eyes and mouth variant appears, at least 8 of the 10 backgrounds).
+  - `sections.rs`: `a_command_ended_by_a_signal_is_stopped` (exit code None with a finished record: `Stopped`; non-zero: `Failed`; zero: `Succeeded`); `a_command_is_named_by_its_program` (a finished command whose foreground was never seen takes the basename of the record's `argv[0]`, never its address).
+  - `tasks.rs`: `the_crew_counts_agents_waiting_and_failed` (2 live agents of which 1 blocked, 1 finished, commands running/ok/failed/stopped: 3 faces with the finished last, `N agents` counting the 3, waiting 1, 4 cells in order, failed 1); `a_blocked_child_does_not_rename_its_task` (the row title stays the task's own, the state text reads `1 child waiting`).
+- [ ] **Step 2: Run** `cargo test -p sh1ft face:: sections:: sidebar::` - Expected: FAIL.
+- [ ] **Step 3: Implement** the face model and its drawing (GPUI paths or quads within a square; the palette tuned per theme, light and dark), the waiting line, the crew line, hover and click on faces and cells, the open mark, the provider pip and the pane header's provider name. Remove the code Task 4's drawing no longer needs.
+- [ ] **Step 4: End-to-end check in the app** (controller): the Task 4 setup plus a fake child agent reporting `working` then `blocked` through OSC 7501, and `hc kill` on a running command. Expected: the waiting line with `Open ↵`; the crew with faces and rings; the killed command neutral, the `exit 1` red; the row keeps its title; the same agent keeps its face after a relaunch. Screenshot each state.
+- [ ] **Step 5: Run** `cargo test --workspace` and clippy - Expected: PASS.
+- [ ] **Step 6: Commit** `feat(ui): show a task's children as a crew with faces`
