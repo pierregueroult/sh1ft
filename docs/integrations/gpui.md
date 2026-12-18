@@ -109,7 +109,7 @@ Not covered yet: IME, grapheme clusters under mode 2027.
   `success`, "Failed" in `danger`, else the age) and the key caps of the task's binding (`⌘`
   `1`, or `⌃` `A` `1` in the prefix mode, as `KeymapView::caps` reads the keymap in force); at
   13 px semibold, the title; at
-  11 px, the branch or folder in the terminal's font, one fact (`N panes`, `MR !N`) and the
+  11 px, the branch or folder in the terminal's font, one fact (`MR !N`) and the
   "diff" control of a finished agent. Padding 8 10, radius 8, 10 between the tile and the lines,
   3 between lines; the selected row is `card` with `shadow`. The dot's color is
   `Chrome::tint(TaskRow::project_key)`: the git folder every worktree of the repository shares
@@ -118,24 +118,24 @@ Not covered yet: IME, grapheme clusters under mode 2027.
   and `+ Add` show their bindings' caps too (`theme::kbd`). A task keeps its number while it moves between sections.
   `sidebar::drawn` lists the rows the sidebar draws, for tests: it and the render walk the
   sections apart, and a unit test holds them together.
-- A task's children ([spec](../superpowers/specs/2026-12-17-child-terminals-design.md#sidebar-look-decided-by-the-owner-2026-12-18))
-  sit under its row, across its width. While a child agent no pane shows is `blocked`, a
-  waiting line in `attention` (its face, name, what it asks, `+N waiting`, `Open` and the
-  caps of `next_waiting`); then one crew line (`sidebar::tasks::crew`): the agents' 20 px faces
-  overlapping by 6, each at its own offset in a stack as wide as its faces, most urgent
-  first and the finished ones faded last, ringed in `attention` (blocked) or `accent`
-  (working), clear otherwise, no pip (the provider is in the hover), an `accent` dot on one a
-  pane shows, five faces then `+N` (three under the default
-  width); `N agents · K waiting`; on the right, the commands' bar, at most 92 × 6, one cell each
-  (`accent` running, `success`, `danger`, `faint` stopped by a signal) over `N cmd · K failed`.
-  The faces and the label win the row (`sidebar::tasks::fit_crew`, measured with the UI font's
-  advances): the bar takes what is left, down to 28 px, its counts shortening to `K failed`;
-  short of that, `N agents` goes and `K waiting` stays. Words go whole, never cut.
-  A click on a face or a running cell opens that child or focuses its pane; hovering reads its
-  name, provider, state and age from the workspace then, so nothing is formatted per frame.
-  A child opened beside its parent never speaks for the row (`sections::own_agent`): title,
-  face, provider and the top bar stay the task's own; a blocked one keeps the row in Needs you
-  through its ring, `K waiting` and `1 child waiting`.
+- A task's child agents ([spec](../superpowers/specs/2026-12-17-child-terminals-design.md#sidebar-look-decided-by-the-owner-2026-12-18))
+  sit under its row, across its width; child commands have no face, their panes live on the
+  task's shelf ([children on the shelf](../superpowers/specs/2026-12-17-child-terminals-design.md#children-on-the-shelf-decided-by-the-owner-2026-12-18)).
+  While a child agent out of the tree is `blocked`, a waiting line in `attention` (its face,
+  name, what it asks, `+N waiting`, `Open` and the caps of `next_waiting`); then one crew line
+  (`sidebar::tasks::crew`): the agents' 20 px faces overlapping by 6, each at its own offset in
+  a stack as wide as its faces, most urgent first and the finished ones faded last, ringed in
+  `attention` (blocked) or `accent` (working), clear otherwise, no pip (the provider is in the
+  hover), an `accent` dot on one open in the task's tree, five faces then `+N` (three under the
+  default width); then `N agents · K waiting`. `N agents` goes when the row is short
+  (`sidebar::tasks::agents_word_fits`, measured with the UI font's advances) and `K waiting`
+  stays. Words go whole, never cut.
+  A click on a live face, or on `Open`, restores that child from the shelf and focuses its pane;
+  hovering reads its name, provider, state and age from the workspace then, so nothing is
+  formatted per frame.
+  A child never speaks for the row (`sections::own_agent`): title, face, provider and the top
+  bar stay the task's own; a blocked one keeps the row in Needs you through its ring,
+  `K waiting` and `1 child waiting`.
   Faces are painted with quads and `PathBuilder` paths inside a `canvas` (`sidebar/avatar.rs`).
 - The traffic band (40 px) shows the app's tile (`assets/brand/sh1ft-mark.svg`, the app icon
   flattened for 20 px: ink ground, cream key cap, hollow Shift arrow, in its own colors), 8 px,
@@ -225,7 +225,9 @@ Not covered yet: IME, grapheme clusters under mode 2027.
   own top corners (`rounded_t(PANE_RADIUS)`, `panes::bar_frame`), the terminal and the diff view
   their bottom ones, so nothing paints past the card's arcs.
 - The top bar holds the task's title chip, the shelf's chips (with the other panes while one
-  fills the task), Keep Awake's cup and `+ Add`.
+  fills the task), Keep Awake's cup and `+ Add`. Every child of the task has a chip there unless
+  it is open (`topbar::chips`): its name, else its agent's provider, else its program; the
+  waiting dot only when blocked; a failed command adds a `danger` dot and its name in `danger`.
 
 ## Motion (`motion.rs`, `panes/motion.rs`, `panes/drag.rs`, `sidebar.rs`)
 

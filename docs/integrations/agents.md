@@ -112,6 +112,14 @@ A pane and its descendants share one repository for `sh1ft mr open` and `sh1ft d
 sidebar as one, with its status. The methods behind the commands are in
 [protocol](herdr-core/protocol.md#methods-used-so-far).
 
+In the window every child is a pane of its parent's task, minimized to the task's shelf (a chip in
+the top bar) unless `--pane` opened it beside the agent; it never takes the focus on its own. A
+child that ends well (exit 0, an agent, a command stopped by a signal) leaves the task on its own;
+a failed command stays as a chip in the error colour, its last screen kept, until the owner
+closes it. `cmd-w` on a child's pane stops it for good, after a question while it works, waits or
+runs. Its record stays readable through `ls`, `read` and `wait` until its task closes
+([design](../superpowers/specs/2026-12-17-child-terminals-design.md#children-on-the-shelf-decided-by-the-owner-2026-12-18)).
+
 ## Agents know they run in sh1ft
 
 An agent learns the `sh1ft` command from a `SessionStart` hook that sh1ft adds to its user config

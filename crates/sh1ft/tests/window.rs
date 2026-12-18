@@ -8,7 +8,7 @@ use futures::executor::block_on;
 use gpui::{Entity, TestAppContext, VisualTestContext};
 use sh1ft::core::ensure_core;
 use sh1ft::window::{
-    ClosePane, CoreLaunch, MinimizePane, NewTab, Quit, ResizeDown, ResizeUp, RestorePane,
+    ClosePane, CloseTab, CoreLaunch, MinimizePane, NewTab, Quit, ResizeDown, ResizeUp, RestorePane,
     SplitDown, SplitRight, ToggleSidebar, WindowSettings, WorkspaceWindow, Zoom,
 };
 use sh1ft::workspace::{ViewState, Workspace};
@@ -369,10 +369,11 @@ fn close_pane_keeps_the_sibling_focused(cx: &mut TestAppContext) {
     );
 }
 
-/// `cmd-w` on a child's pane puts it back under its task, its terminal running on; once its
-/// program ends, its record stays for its chip and its view goes.
+/// A child lands on its task's shelf with a view of its own; its chip brings it beside its
+/// parent; `cmd-w` on its pane asks while it runs, then stops it for good: it leaves the task,
+/// its record stays readable, its view goes.
 #[gpui::test]
-fn closing_a_child_pane_hides_it_and_its_end_frees_its_view(cx: &mut TestAppContext) {
+fn closing_a_child_pane_stops_it_for_good(cx: &mut TestAppContext) {
     let (iso, window, cx) = open(cx);
     cx.dispatch_action(NewTab);
     wait_until(cx, &window, "a first tab", |w, _| {
@@ -383,42 +384,157 @@ fn closing_a_child_pane_hides_it_and_its_end_frees_its_view(cx: &mut TestAppCont
     });
     let out = iso.hc(&["run", "--bg", "--parent", &parent, "--", "/bin/sh"]);
     assert!(out.status.success(), "{out:?}");
-    wait_until(cx, &window, "a child under the task", |w, _| {
-        let ws = w.workspace();
-        ws.children_of(ws.tabs[0].id).len() == 1
-    });
-    let child = window.read_with(cx, |w, _| {
-        let ws = w.workspace();
-        ws.children_of(ws.tabs[0].id)[0].address.clone()
-    });
-    window.update_in(cx, |w, window, cx| w.open_child(&child, window, cx));
     wait_until(
         cx,
         &window,
-        "the child open, focused, with its view",
+        "a child on the task's shelf, attached",
         |w, _| {
-            leaves(w) == [parent.clone(), child.clone()]
-                && w.workspace().focused_address() == Some(child.as_str())
-                && w.has_view(&child)
+            let ws = w.workspace();
+            let tab = &ws.tabs[0];
+            tab.shelf.len() == 1 && w.has_view(&tab.shelf[0].leaf)
         },
     );
-    cx.dispatch_action(ClosePane);
-    wait_until(cx, &window, "the child back under its task", |w, _| {
-        leaves(w) == [parent.clone()] && w.workspace().runs(&child)
-    });
-    let listed = iso.hc(&["ls"]);
-    assert!(
-        String::from_utf8_lossy(&listed.stdout).contains(&child),
-        "the child still runs: {listed:?}"
-    );
-    assert!(iso.hc(&["kill", &child]).status.success());
-    wait_until(cx, &window, "the child finished, its view gone", |w, _| {
-        let ws = w.workspace();
-        ws.pane(&child).is_some_and(|p| p.finished) && !w.has_view(&child)
-    });
-    window.update_in(cx, |w, window, cx| w.open_child(&child, window, cx));
+    let child = window.read_with(cx, |w, _| w.workspace().tabs[0].shelf[0].leaf.clone());
     window.read_with(cx, |w, _| {
-        assert_eq!(leaves(w), std::slice::from_ref(&parent))
+        assert_eq!(
+            leaves(w),
+            std::slice::from_ref(&parent),
+            "never in the tree"
+        );
+        assert_eq!(w.workspace().focused_address(), Some(parent.as_str()));
+    });
+    window.update_in(cx, |w, window, cx| w.show_child(&child, window, cx));
+    wait_until(cx, &window, "the child open, focused", |w, _| {
+        leaves(w) == [parent.clone(), child.clone()]
+            && w.workspace().focused_address() == Some(child.as_str())
+            && w.has_view(&child)
+    });
+    cx.dispatch_action(ClosePane);
+    assert!(
+        window.read_with(cx, |w, _| w.close_pending()),
+        "a running command asks first"
+    );
+    cx.simulate_keystrokes("enter");
+    wait_until(cx, &window, "the child stopped, out of its task", |w, _| {
+        let ws = w.workspace();
+        leaves(w) == [parent.clone()]
+            && ws.tabs[0].shelf.is_empty()
+            && ws.pane(&child).is_some_and(|p| p.finished)
+            && !w.has_view(&child)
+    });
+    window.read_with(cx, |w, _| {
+        let ws = w.workspace();
+        assert_eq!(ws.children_of(ws.tabs[0].id).len(), 1, "still readable");
+        assert!(!w.close_pending());
+    });
+}
+
+/// A first task, then a child shell of its pane on its shelf reporting `state` as an agent:
+/// the parent's address and the child's.
+fn task_with_a_child_agent(
+    iso: &Isolated,
+    window: &Entity<WorkspaceWindow>,
+    cx: &mut VisualTestContext,
+    state: &str,
+) -> (String, String) {
+    cx.dispatch_action(NewTab);
+    wait_until(cx, window, "a first tab", |w, _| {
+        w.selected_view().is_some()
+    });
+    let parent = window.read_with(cx, |w, _| {
+        w.workspace().focused_address().unwrap().to_owned()
+    });
+    let out = iso.hc(&["run", "--bg", "--parent", &parent, "--", "/bin/sh"]);
+    assert!(out.status.success(), "{out:?}");
+    wait_until(cx, window, "a child on the task's shelf", |w, _| {
+        w.workspace().tabs[0].shelf.len() == 1
+    });
+    let child = window.read_with(cx, |w, _| w.workspace().tabs[0].shelf[0].leaf.clone());
+    let status = format!("printf '\\033]7501;state={state}:app=test\\033\\\\'");
+    assert!(iso.hc(&["send", &child, &status]).status.success());
+    wait_until(cx, window, "the child reporting as an agent", |w, _| {
+        w.workspace()
+            .pane(&child)
+            .is_some_and(|p| p.agent && p.status.as_ref().is_some_and(|s| s.state == state))
+    });
+    (parent, child)
+}
+
+/// cmd-w on an idle child agent stops it at once: nothing is lost, nothing to ask.
+#[gpui::test]
+fn closing_an_idle_child_agent_asks_nothing(cx: &mut TestAppContext) {
+    let (iso, window, cx) = open(cx);
+    let (parent, child) = task_with_a_child_agent(&iso, &window, cx, "idle");
+    window.update_in(cx, |w, window, cx| w.show_child(&child, window, cx));
+    wait_until(cx, &window, "the child open, focused", |w, _| {
+        w.workspace().focused_address() == Some(child.as_str())
+    });
+    cx.dispatch_action(ClosePane);
+    assert!(
+        !window.read_with(cx, |w, _| w.close_pending()),
+        "an idle agent goes without a question"
+    );
+    wait_until(cx, &window, "the child stopped, out of its task", |w, _| {
+        let ws = w.workspace();
+        leaves(w) == [parent.clone()]
+            && ws.tabs[0].shelf.is_empty()
+            && ws.pane(&child).is_some_and(|p| p.finished)
+    });
+}
+
+/// Closing a task stops its working children with it: the task's question is about unsent
+/// comments only, and there are none.
+#[gpui::test]
+fn closing_a_task_stops_its_working_children_without_asking(cx: &mut TestAppContext) {
+    let (iso, window, cx) = open(cx);
+    let (parent, child) = task_with_a_child_agent(&iso, &window, cx, "working");
+    cx.dispatch_action(CloseTab);
+    assert!(
+        !window.read_with(cx, |w, _| w.close_pending()),
+        "a working child asks nothing when its task closes"
+    );
+    wait_until(cx, &window, "the task and its child gone", |w, _| {
+        let ws = w.workspace();
+        ws.tabs.is_empty()
+            && ws.pane(&parent).is_none_or(|p| p.finished)
+            && ws.pane(&child).is_none_or(|p| p.finished)
+    });
+}
+
+/// A child command that fails stays on its task's shelf with the last screen its view saw;
+/// one that ends well leaves on its own.
+#[gpui::test]
+fn a_failed_child_command_keeps_its_chip_and_its_screen(cx: &mut TestAppContext) {
+    let (iso, window, cx) = open(cx);
+    cx.dispatch_action(NewTab);
+    wait_until(cx, &window, "a first tab", |w, _| {
+        w.selected_view().is_some()
+    });
+    let parent = window.read_with(cx, |w, _| {
+        w.workspace().focused_address().unwrap().to_owned()
+    });
+    for code in [3, 0] {
+        let script = format!("sleep 1; exit {code}");
+        let out = iso.hc(&[
+            "run", "--bg", "--parent", &parent, "--", "/bin/sh", "-c", &script,
+        ]);
+        assert!(out.status.success(), "{out:?}");
+    }
+    wait_until(cx, &window, "both children ended", |w, _| {
+        let ws = w.workspace();
+        let kids = ws.children_of(ws.tabs[0].id);
+        kids.len() == 2 && kids.iter().all(|p| p.finished)
+    });
+    window.read_with(cx, |w, _| {
+        let ws = w.workspace();
+        let kids = ws.children_of(ws.tabs[0].id);
+        let failed = kids.iter().find(|p| p.exit_code == Some(3)).unwrap();
+        let fine = kids.iter().find(|p| p.exit_code == Some(0)).unwrap();
+        let shelf: Vec<&str> = ws.tabs[0].shelf.iter().map(|s| s.leaf.as_str()).collect();
+        assert_eq!(shelf, [failed.address.as_str()], "only the failure stays");
+        assert!(w.has_view(&failed.address), "its last screen");
+        assert!(!w.has_view(&fine.address));
+        assert_eq!(leaves(w), std::slice::from_ref(&parent));
     });
 }
 
@@ -1547,15 +1663,15 @@ fn blocked_send_keeps_comments(cx: &mut TestAppContext) {
     // Escape with unsent comments asks first; escape again keeps the pane and its comments.
     let leaf = sh1ft::diff::diff_leaf(&address);
     cx.dispatch_action(sh1ft::diff::Close);
-    assert!(window.read_with(cx, |w, _| w.close_diff_pending()));
+    assert!(window.read_with(cx, |w, _| w.close_pending()));
     cx.simulate_keystrokes("escape");
     cx.run_until_parked();
-    assert!(!window.read_with(cx, |w, _| w.close_diff_pending()));
+    assert!(!window.read_with(cx, |w, _| w.close_pending()));
     assert!(window.read_with(cx, |w, _| leaves(w).contains(&leaf)));
     assert_eq!(window.read_with(cx, |w, cx| comments(w, cx)), added);
     // Enter discards them with the pane.
     cx.dispatch_action(sh1ft::diff::Close);
-    assert!(window.read_with(cx, |w, _| w.close_diff_pending()));
+    assert!(window.read_with(cx, |w, _| w.close_pending()));
     cx.simulate_keystrokes("enter");
     wait_until(cx, &window, "the diff pane closed", |w, _| {
         leaves(w) == [address.clone()] && w.diff_view(&address).is_none()
@@ -1573,7 +1689,7 @@ fn closing_a_diff_without_comments_asks_nothing(cx: &mut TestAppContext) {
     assert_eq!(opened, Some(true));
     cx.run_until_parked();
     cx.dispatch_action(sh1ft::diff::Close);
-    assert!(!window.read_with(cx, |w, _| w.close_diff_pending()));
+    assert!(!window.read_with(cx, |w, _| w.close_pending()));
     wait_until(cx, &window, "the diff pane closed", |w, _| {
         leaves(w) == [address.clone()]
     });
@@ -1608,9 +1724,9 @@ fn unsent_comments_ask_before_quit_and_tab_close(cx: &mut TestAppContext) {
     let leaf = sh1ft::diff::diff_leaf(&address);
     let both = vec![address.clone(), leaf.clone()];
     cx.dispatch_action(sh1ft::window::CloseTab);
-    assert!(window.read_with(cx, |w, _| w.close_diff_pending()));
+    assert!(window.read_with(cx, |w, _| w.close_pending()));
     cx.simulate_keystrokes("escape");
-    assert!(!window.read_with(cx, |w, _| w.close_diff_pending()));
+    assert!(!window.read_with(cx, |w, _| w.close_pending()));
     // Time for a kill, had one been sent, to end the terminal and reach the window.
     for _ in 0..15 {
         cx.run_until_parked();
@@ -1626,7 +1742,7 @@ fn unsent_comments_ask_before_quit_and_tab_close(cx: &mut TestAppContext) {
 
     // Asked again, enter closes the terminal and the diff pane.
     cx.dispatch_action(sh1ft::window::CloseTab);
-    assert!(window.read_with(cx, |w, _| w.close_diff_pending()));
+    assert!(window.read_with(cx, |w, _| w.close_pending()));
     cx.simulate_keystrokes("enter");
     wait_until(cx, &window, "the tab closed", |w, _| {
         !leaves(w).iter().any(|l| both.contains(l))

@@ -98,6 +98,12 @@ impl Tab {
     /// Drops a pane from the tree or the shelf. The tree's last pane going, the first shelved
     /// one comes back in its place; `Empty` only when no pane is left at all.
     pub fn forget(&mut self, leaf: &str) -> RemoveResult {
+        self.forget_back(leaf, 0)
+    }
+
+    /// [`Tab::forget`], shelf pane `back` (the first when out of range) coming back when the
+    /// tree's last pane goes: a tree is never empty while the shelf holds a pane.
+    pub fn forget_back(&mut self, leaf: &str, back: usize) -> RemoveResult {
         if let Some(i) = self.shelf.iter().position(|s| s.leaf == leaf) {
             self.shelf.remove(i);
             return RemoveResult::Removed {
@@ -117,7 +123,8 @@ impl Tab {
                 RemoveResult::Removed { sibling_focus }
             }
             RemoveResult::Empty if !self.shelf.is_empty() => {
-                let back = self.shelf.remove(0).leaf;
+                let i = if back < self.shelf.len() { back } else { 0 };
+                let back = self.shelf.remove(i).leaf;
                 self.layout = Layout::Leaf(back.clone());
                 self.focused = back.clone();
                 self.zoomed = false;

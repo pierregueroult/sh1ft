@@ -109,12 +109,6 @@ pub struct GotoTab(pub usize);
 #[action(namespace = sh1ft, no_json)]
 pub struct RestorePane(pub usize);
 
-/// Stops the child terminal at that address: the palette's explicit stop, where `cmd-w` only
-/// hides its pane.
-#[derive(Clone, PartialEq, Debug, gpui::Action)]
-#[action(namespace = sh1ft, no_json)]
-pub struct StopChild(pub String);
-
 /// Writes text to the focused pane's program, as if typed.
 #[derive(Clone, PartialEq, Debug, gpui::Action)]
 #[action(namespace = sh1ft, no_json)]
@@ -229,8 +223,8 @@ pub struct WorkspaceWindow {
     diffs: HashMap<String, Entity<DiffView>>,
     /// Comments held for the user's answer while their agent works: its terminal.
     send_confirm: Option<String>,
-    /// A diff pane's close held for the user's answer, its unsent comments at stake: its
-    /// terminal and the question.
+    /// A close held for the user's answer (a diff pane's unsent comments, a child that works
+    /// or waits): what it closes and the question.
     close_confirm: Option<(HeldClose, String)>,
     /// A merge request's refusal asking the owner (copy `glab`'s token, ask for a commit).
     mr_offer: Option<diff::mr::Offer>,
@@ -244,12 +238,22 @@ enum HeldClose {
     Diff(String),
     /// Every leaf of a tab, terminals and diff panes.
     Tab(Vec<String>),
+    /// A child terminal the owner stops for good.
+    Child(String),
 }
 
 impl HeldClose {
     /// Whether the held close is about the diff pane following `terminal` alone.
     fn is_diff_of(&self, terminal: &str) -> bool {
         matches!(self, HeldClose::Diff(held) if held == terminal)
+    }
+
+    /// The dialog's accepting button: what the close does.
+    fn accept_label(&self) -> &'static str {
+        match self {
+            HeldClose::Child(_) => "Stop  ⏎",
+            HeldClose::Diff(_) | HeldClose::Tab(_) => "Discard  ⏎",
+        }
     }
 }
 
@@ -707,8 +711,8 @@ impl WorkspaceWindow {
             || (self.prefix_pending() && self.focused_diff().is_some())
     }
 
-    /// A diff pane's close waits for the user's answer.
-    pub fn close_diff_pending(&self) -> bool {
+    /// A close (a diff pane with unsent comments, a working child) waits for the user's answer.
+    pub fn close_pending(&self) -> bool {
         self.close_confirm.is_some()
     }
 
@@ -929,7 +933,8 @@ impl WorkspaceWindow {
     /// comments.
     fn close_diff_asking(&mut self, terminal: String, window: &mut Window, cx: &mut Context<Self>) {
         let unsent = self.unsent_in(&[diff_leaf(&terminal)], cx);
-        self.close_asking(HeldClose::Diff(terminal), unsent, window, cx);
+        let question = diff::discard_question(unsent);
+        self.close_asking(HeldClose::Diff(terminal), question, window, cx);
     }
 
     /// Review comments not yet sent in the diff panes among `leaves`.
@@ -942,16 +947,16 @@ impl WorkspaceWindow {
             .sum()
     }
 
-    /// Closes `held` at once without unsent comments, else asks first. One question at a
-    /// time: while another close waits, this one does nothing and everything stays open.
+    /// Closes `held` at once without a question, else asks it first. One question at a time:
+    /// while another close waits, this one does nothing and everything stays open.
     fn close_asking(
         &mut self,
         held: HeldClose,
-        unsent: usize,
+        question: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        match diff::discard_question(unsent) {
+        match question {
             Some(_) if self.close_confirm.is_some() => {}
             Some(question) => {
                 self.palette = None;
@@ -971,11 +976,17 @@ impl WorkspaceWindow {
                     self.close_leaf_now(&leaf, window, cx);
                 }
             }
+            // Gone or no child any more while the question waited: nothing to stop.
+            HeldClose::Child(address) => {
+                if self.workspace.is_child(&address) {
+                    self.close_leaf_now(&address, window, cx);
+                }
+            }
         }
     }
 
-    /// Closes the held diff pane or tab and drops their comments, or keeps everything; then the
-    /// focus comes back.
+    /// Closes what is held (a diff pane or tab dropping their comments, a child stopped), or
+    /// keeps everything; then the focus comes back.
     fn answer_close(&mut self, accept: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some((held, _)) = self.close_confirm.take() else {
             return;
@@ -987,7 +998,7 @@ impl WorkspaceWindow {
         cx.notify();
     }
 
-    /// While a close waits, enter discards, escape keeps and other keys do nothing.
+    /// While a close waits, enter accepts, escape keeps and other keys do nothing.
     fn close_confirm_key(
         &mut self,
         event: &KeyDownEvent,
@@ -1533,11 +1544,11 @@ impl WorkspaceWindow {
             }
         }
         // A pane gone for any reason (finished, removed, stale) takes its view along, and its
-        // token: nothing may act as that terminal any more. A finished child keeps its pane for
-        // its chip, nothing else.
+        // token: nothing may act as that terminal any more. A failed child command its task
+        // still holds keeps its view, its last screen, and nothing else.
         let ws = &self.workspace;
-        self.views.retain(|address, _| ws.runs(address));
-        self.watches.retain(|address, _| ws.runs(address));
+        self.views.retain(|address, _| ws.shows(address));
+        self.watches.retain(|address, _| ws.shows(address));
         if let Some(tokens) = cx.try_global::<ApiTokens>() {
             for gone in panes_before.iter().filter(|a| !ws.runs(a)) {
                 tokens.lock().forget_terminal(gone);
@@ -1639,23 +1650,34 @@ impl WorkspaceWindow {
             self.motion.arm(Arm::PANES);
         }
         let before = before.saved;
-        let viewless: Vec<String> = self
-            .workspace
+        let ws = &self.workspace;
+        // The core refuses to attach a finished terminal: a failed child keeps what it had.
+        let viewless = |p: &workspace::Pane| p.live && !p.finished && p.view == ViewState::None;
+        let mut viewless_leaves: Vec<String> = ws
             .selected_tab()
             .map(|tab| {
                 tab.layout
                     .leaves()
                     .into_iter()
-                    .filter(|a| {
-                        self.workspace
-                            .pane(a)
-                            .is_some_and(|p| p.live && p.view == ViewState::None)
-                    })
+                    .filter(|a| ws.pane(a).is_some_and(viewless))
                     .map(str::to_owned)
                     .collect()
             })
             .unwrap_or_default();
-        for address in viewless {
+        // Every running child a task holds, shelved or in an unselected task, gets its view
+        // now: the core attaches no finished terminal, so a command that fails keeps the last
+        // screen only this view saw.
+        let children = ws
+            .tabs
+            .iter()
+            .flat_map(|t| t.leaves())
+            .filter(|a| ws.is_child(a))
+            .filter(|a| ws.pane(a).is_some_and(viewless))
+            .map(str::to_owned)
+            .filter(|a| !viewless_leaves.contains(a))
+            .collect::<Vec<_>>();
+        viewless_leaves.extend(children);
+        for address in viewless_leaves {
             self.attach(&address, window, cx);
         }
         self.update_dims(cx);
@@ -1892,9 +1914,10 @@ impl WorkspaceWindow {
             .selected_tab()
             .map(|t| t.leaves().into_iter().map(str::to_owned).collect())
             .unwrap_or_default();
-        // One question for the whole tab, before any of it closes.
+        // One question for the whole tab, before any of it closes; its children stop with it.
         let unsent = self.unsent_in(&addresses, cx);
-        self.close_asking(HeldClose::Tab(addresses), unsent, window, cx);
+        let question = diff::discard_question(unsent);
+        self.close_asking(HeldClose::Tab(addresses), question, window, cx);
     }
 
     fn focus_dir(&mut self, dir: Direction, window: &mut Window, cx: &mut Context<Self>) {
@@ -2206,21 +2229,29 @@ impl WorkspaceWindow {
     }
 
     /// Closes a leaf as [`WorkspaceWindow::close_leaf_now`] says; a diff pane holding unsent
-    /// comments asks first.
+    /// comments asks first, and so does a child that works or waits for the owner.
     pub(crate) fn close_address(
         &mut self,
         address: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        match diff_target(address) {
-            Some(terminal) => self.close_diff_asking(terminal.to_owned(), window, cx),
-            None => self.close_leaf_now(address, window, cx),
+        if let Some(terminal) = diff_target(address) {
+            return self.close_diff_asking(terminal.to_owned(), window, cx);
         }
+        if self.workspace.is_child(address) {
+            let question = self
+                .workspace
+                .pane(address)
+                .and_then(crate::sections::stop_question);
+            let held = HeldClose::Child(address.to_owned());
+            return self.close_asking(held, question, window, cx);
+        }
+        self.close_leaf_now(address, window, cx);
     }
 
-    /// Closes a leaf without asking: a diff pane closes, a child's pane goes back under its
-    /// task (its terminal runs on), any other terminal is killed.
+    /// Closes a leaf without asking: a diff pane closes, a child leaves its task for good and
+    /// is killed if it still runs, any other terminal is killed.
     fn close_leaf_now(&mut self, address: &str, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(terminal) = diff_target(address) {
             let terminal = terminal.to_owned();
@@ -2228,28 +2259,24 @@ impl WorkspaceWindow {
             return;
         }
         let before = self.before_change();
-        if self.workspace.hide_child(address) {
+        let runs = self.workspace.runs(address);
+        if self.workspace.close_child(address) {
             self.after_change(before, window, cx);
+            if runs {
+                self.kill(address, cx);
+            }
             return;
         }
         self.kill(address, cx);
     }
 
-    /// The palette's `Stop child terminal`: kills a child, which then shows as finished under
-    /// its task. Anything that is no child any more is left alone.
-    fn stop_child(&mut self, address: &str, cx: &mut Context<Self>) {
-        if self.workspace.is_child(address) {
-            self.kill(address, cx);
-        }
+    /// Brings a child in front: off its task's shelf beside its parent, its task selected and
+    /// its pane focused.
+    pub fn show_child(&mut self, address: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.select_with(window, cx, |ws| ws.focus(address));
     }
 
-    /// Brings a child in front: one no pane shows opens beside its parent, in its task, selected
-    /// and focused; an open one takes the focus.
-    pub fn open_child(&mut self, address: &str, window: &mut Window, cx: &mut Context<Self>) {
-        self.select_with(window, cx, |ws| ws.reveal(address));
-    }
-
-    /// Asks the core to kill a terminal; its pane goes on `finished`, a child's stays as a chip.
+    /// Asks the core to kill a terminal; its pane goes on `finished`.
     fn kill(&self, address: &str, cx: &mut Context<Self>) {
         let address = address.to_owned();
         let client = self.client.clone();
@@ -2279,7 +2306,7 @@ impl WorkspaceWindow {
     pub(crate) fn select_tab(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
         let waiting = crate::sections::waiting_in(&self.workspace, id);
         self.select_with(window, cx, |ws| match waiting {
-            Some(leaf) => ws.reveal(&leaf),
+            Some(leaf) => ws.focus(&leaf),
             None => ws.select(id),
         });
     }
@@ -2582,10 +2609,9 @@ impl Render for WorkspaceWindow {
             .on_action(cx.listener(|w, restore: &RestorePane, window, cx| {
                 w.restore_chip(restore.0, window, cx)
             }))
-            .on_action(cx.listener(|w, stop: &StopChild, _, cx| w.stop_child(&stop.0, cx)))
             .on_action(cx.listener(|w, _: &NextWaiting, window, cx| {
                 if let Some(leaf) = crate::sections::next_waiting(&w.workspace) {
-                    w.select_with(window, cx, |ws| ws.reveal(&leaf));
+                    w.select_with(window, cx, |ws| ws.focus(&leaf));
                 }
             }))
             .on_action(cx.listener(|w, _: &ShowDiff, window, cx| w.show_focused_diff(window, cx)))
@@ -2700,7 +2726,7 @@ impl Render for WorkspaceWindow {
             .children(
                 self.close_confirm
                     .as_ref()
-                    .map(|(_, question)| discard_dialog(question, &c, cx)),
+                    .map(|(held, question)| discard_dialog(question, held.accept_label(), &c, cx)),
             )
             .children(
                 self.mr_offer
@@ -2958,8 +2984,14 @@ fn send_dialog(c: &theme::Chrome, cx: &mut Context<WorkspaceWindow>) -> Div {
     )
 }
 
-/// The question before a diff pane's unsent comments are dropped: Discard or Cancel.
-fn discard_dialog(question: &str, c: &theme::Chrome, cx: &mut Context<WorkspaceWindow>) -> Div {
+/// The question before a close drops something (unsent comments, a running child): `accept`
+/// (Discard, Stop) or Cancel.
+fn discard_dialog(
+    question: &str,
+    accept: &'static str,
+    c: &theme::Chrome,
+    cx: &mut Context<WorkspaceWindow>,
+) -> Div {
     let content = div()
         .text_size(px(theme::TEXT_BODY))
         .text_color(c.text)
@@ -2969,7 +3001,7 @@ fn discard_dialog(question: &str, c: &theme::Chrome, cx: &mut Context<WorkspaceW
         content,
         dialog_button(c, "discard-cancel", "Cancel  ⎋", false)
             .on_click(cx.listener(|w, _, window, cx| w.answer_close(false, window, cx))),
-        dialog_button(c, "discard-accept", "Discard  ⏎", true)
+        dialog_button(c, "discard-accept", accept, true)
             .on_click(cx.listener(|w, _, window, cx| w.answer_close(true, window, cx))),
     )
 }

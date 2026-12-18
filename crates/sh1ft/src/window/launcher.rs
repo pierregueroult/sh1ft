@@ -16,7 +16,7 @@ use crate::palette::sources::{
 };
 use crate::palette::{Agent, Mode, Palette, Shown, TaskAction};
 use crate::recipe::{Launch, Recipe};
-use crate::sections::{agent_pane, focused_terminal};
+use crate::sections::{focused_terminal, own_agent};
 
 impl WorkspaceWindow {
     /// The launcher, while it is open.
@@ -160,7 +160,7 @@ impl WorkspaceWindow {
         let Some(tab) = self.workspace.tabs.iter().find(|t| t.id == task) else {
             return;
         };
-        let agent = agent_pane(&self.workspace, tab).map(|p| p.address.clone());
+        let agent = own_agent(&self.workspace, tab).map(|p| p.address.clone());
         let terminal = agent
             .clone()
             .or_else(|| focused_terminal(&self.workspace, tab).map(|p| p.address.clone()));

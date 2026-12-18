@@ -2,11 +2,12 @@
 //! comments under their lines. Git runs on the background executor, never on the UI thread.
 
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 use std::path::PathBuf;
 
 use gpui::{
-    App, Context, FocusHandle, Focusable, Render, ScrollStrategy, UniformListScrollHandle, Window,
-    div, prelude::*, px, uniform_list,
+    App, Context, FocusHandle, Focusable, HighlightStyle, Render, ScrollStrategy, StyledText,
+    UniformListScrollHandle, Window, div, prelude::*, px, uniform_list,
 };
 use sh1ft_git::{Diff, FileStatus, GitError, Limits, LineKind, Task};
 use sh1ft_hc::Status;
@@ -286,8 +287,8 @@ impl DiffView {
     pub fn cursor_label(&self) -> Option<String> {
         let file = self.state.current_file()?;
         Some(match self.state.current_line().and_then(review::line_no) {
-            Some(n) => format!("{}:{n}", review::sanitize(&file.path)),
-            None => review::sanitize(&file.path),
+            Some(n) => format!("{}:{n}", review::reveal(&file.path).0),
+            None => review::reveal(&file.path).0,
         })
     }
 
@@ -454,10 +455,10 @@ impl DiffView {
             let name = match (&file.old_path, file.status) {
                 (Some(old), FileStatus::Renamed) => format!(
                     "{} → {}",
-                    review::sanitize(old),
-                    review::sanitize(&file.path)
+                    review::reveal(old).0,
+                    review::reveal(&file.path).0
                 ),
-                _ => review::sanitize(&file.path),
+                _ => review::reveal(&file.path).0,
             };
             div()
                 .id(("diff-file", i))
@@ -539,7 +540,7 @@ impl DiffView {
                     .state
                     .hunks()
                     .get(h)
-                    .map(|hunk| review::sanitize(&hunk.header))
+                    .map(|hunk| review::reveal(&hunk.header).0)
                     .unwrap_or_default();
                 base.text_color(c.muted).child(header).into_any_element()
             }
@@ -553,7 +554,7 @@ impl DiffView {
                         if !matches!(row, Row::Earlier(_)) {
                             return text;
                         }
-                        let path = review::sanitize(&comment.path);
+                        let path = review::reveal(&comment.path).0;
                         match comment.line_no {
                             Some(no) => format!("{path}:{no} {text}"),
                             None => format!("{path} {text}"),
@@ -581,8 +582,13 @@ impl DiffView {
                 let number = review::line_no(line)
                     .map(|n| n.to_string())
                     .unwrap_or_default();
-                // Tabs and controls would draw nothing or garbage: spaces and nothing.
-                let text = review::sanitize(&line.text.replace('\t', "    "));
+                let (text, marks) = line_shown(&line.text);
+                let marker = HighlightStyle {
+                    color: Some(c.danger),
+                    ..HighlightStyle::default()
+                };
+                let text = StyledText::new(text)
+                    .with_highlights(marks.into_iter().map(|range| (range, marker)));
                 base.gap(px(8.))
                     .when_some(wash, |row, wash| row.bg(wash))
                     .when(cursor, |row| row.bg(c.raised))
@@ -739,6 +745,12 @@ fn footer(c: &Chrome) -> impl IntoElement {
         }))
 }
 
+/// A diff line as the view draws it: tabs as four spaces, controls gone, and what reorders the
+/// text or breaks the line shown as a marker; with the markers' byte ranges.
+fn line_shown(text: &str) -> (String, Vec<Range<usize>>) {
+    review::reveal(&text.replace('\t', "    "))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -767,6 +779,14 @@ mod tests {
             format!("against trunk · {TERMINAL_CLOSED} · 1 comment")
         );
         assert_eq!(bar_line(Some("a\x1b[2Jb"), true, 0), "against a[2Jb");
+    }
+
+    #[test]
+    fn a_diff_line_shows_its_bidi_controls_as_markers() {
+        let (text, marks) = line_shown("\treturn\u{202e} 0;");
+        assert_eq!(text, "    return<U+202E> 0;");
+        assert_eq!(marks.len(), 1);
+        assert_eq!(&text[marks[0].clone()], "<U+202E>");
     }
 
     #[test]

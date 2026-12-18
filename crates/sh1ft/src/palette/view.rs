@@ -16,7 +16,7 @@ use super::{
 use crate::appearance::AppearanceMode;
 use crate::diff::diff_target;
 use crate::keymap::KeymapView;
-use crate::sections::{AgentIcon, agent_icon, agent_pane, task_row, task_title};
+use crate::sections::{AgentIcon, agent_icon, own_agent, task_row, task_title};
 use crate::theme::{self, Chrome, KbdSize};
 use crate::window::WorkspaceWindow;
 use crate::workspace::{Pane, Workspace, now_ms};
@@ -328,7 +328,7 @@ fn task_action_look(task: u64, action: TaskAction, around: &Around, c: &Chrome) 
                 .tabs
                 .iter()
                 .find(|t| t.id == task)
-                .and_then(|tab| agent_pane(around.workspace, tab))
+                .and_then(|tab| own_agent(around.workspace, tab))
                 .and_then(|p| p.status.as_ref())
                 .map_or(AgentIcon::Other, |s| agent_icon(Some(&s.app)));
             (agent.path(), agent.color(c), None)

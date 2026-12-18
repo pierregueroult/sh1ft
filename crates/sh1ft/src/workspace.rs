@@ -73,6 +73,9 @@ pub struct Pane {
     pub finished_ms: Option<u64>,
     /// Its program ended: only a child keeps its pane then, until its task goes.
     pub finished: bool,
+    /// The owner closed it for good (`cmd-w` on a child): no task holds it again, whatever
+    /// the core says until it is gone.
+    pub closed: bool,
     /// An agent, not a plain command: it reported a status, or its foreground program is one
     /// of [`AGENT_PROGRAMS`]. Never cleared once set.
     pub agent: bool,
@@ -131,8 +134,15 @@ impl Pane {
             created_ms: None,
             finished_ms: None,
             finished: false,
+            closed: false,
             agent: false,
         }
+    }
+
+    /// A command, not an agent, whose program ended with a non-zero exit code: it waits for the
+    /// owner on its task. A command stopped by a signal has no exit code and is no failure.
+    pub fn failed_command(&self) -> bool {
+        self.finished && !self.agent && self.exit_code.is_some_and(|code| code != 0)
     }
 
     /// `on_screen`: the pane has the focus, so a change of status is seen as it happens.
@@ -478,7 +488,13 @@ impl Workspace {
             let leaves: Vec<String> = tab.leaves().into_iter().map(str::to_owned).collect();
             let mut empty = false;
             for address in leaves {
-                if !seen.insert(address.clone()) && tab.forget(&address) == RemoveResult::Empty {
+                if seen.insert(address.clone()) {
+                    continue;
+                }
+                // `ui.json` keeps no parents: nothing is a child yet, the first shelved pane
+                // comes back.
+                let back = ws.comes_back(&tab);
+                if tab.forget_back(&address, back) == RemoveResult::Empty {
                     empty = true;
                     break;
                 }
@@ -543,7 +559,7 @@ impl Workspace {
     pub fn saved(&self) -> Saved {
         Saved {
             version: VERSION,
-            tabs: self.tabs.iter().filter_map(saved_tab).collect(),
+            tabs: self.tabs.iter().filter_map(|t| self.saved_tab(t)).collect(),
             selected: self.saved_selection(),
             sidebar: self.sidebar.clone(),
             awake: self.awake,
@@ -564,7 +580,7 @@ impl Workspace {
         let kept: Vec<u64> = self
             .tabs
             .iter()
-            .filter(|t| saved_tab(t).is_some())
+            .filter(|t| self.saved_tab(t).is_some())
             .map(|t| t.id)
             .collect();
         kept.iter()
@@ -818,15 +834,6 @@ impl Workspace {
         self.selected = Some(tab.id);
     }
 
-    /// Brings `leaf` in front of the user: selects its task and focuses it, back from the shelf
-    /// or out from under another pane's fill; a child no pane shows opens beside its parent. An
-    /// unknown leaf, or a finished child, changes nothing.
-    pub fn reveal(&mut self, leaf: &str) {
-        if !self.open_child(leaf, true) {
-            self.focus(leaf);
-        }
-    }
-
     /// Focuses the pane across the focused one's edge, if any.
     pub fn focus_dir(&mut self, dir: Direction, area: Rect) {
         let Some(tab) = self.selected_tab() else {
@@ -877,30 +884,24 @@ impl Workspace {
         }
     }
 
-    /// Puts the terminal `new` beside the pane `beside`, in that pane's task, when it appears,
-    /// or now if it is here and no tab holds it (a child waiting under its task). The selection
-    /// and the tab's focus stay.
-    pub fn expect_beside(&mut self, new: &str, beside: &str, dir: Dir) {
-        if new == beside || self.tab_of(new).is_some() {
+    /// Opens the child `new` started with a pane (`sh1ft run --pane`) in its task's tree beside
+    /// `parent`, or beside its nearest ancestor a tab holds: off the shelf now when it is
+    /// already there, else when it appears. The selection and the tab's focus stay. Nothing when
+    /// no ancestor sits in a task.
+    pub fn expect_child_pane(&mut self, new: &str, parent: &str) {
+        if new == parent || self.expand_child(new) || self.tab_of(new).is_some() {
             return;
         }
-        self.push_pending(new, beside.to_owned(), dir, false);
-        if self.pane(new).is_some() {
-            self.place(new);
-        }
-    }
-
-    /// [`Workspace::expect_beside`] for a child started with a pane: beside `parent`, or its
-    /// nearest ancestor a tab holds when `parent` is itself a child out of the tree. Nothing
-    /// when neither sits in a task: the child waits under its task then.
-    pub fn expect_child_pane(&mut self, new: &str, parent: &str) {
         let beside = if self.tab_of(parent).is_some() {
             Some(parent.to_owned())
         } else {
             self.placed_ancestor(parent).map(str::to_owned)
         };
         if let Some(beside) = beside {
-            self.expect_beside(new, &beside, Dir::Row);
+            self.push_pending(new, beside, Dir::Row, false);
+            if self.pane(new).is_some() {
+                self.place(new);
+            }
         }
     }
 
@@ -917,8 +918,8 @@ impl Workspace {
     }
 
     /// Puts a pane no tab holds: beside the pane a pending split waits on (the tab's focused
-    /// pane when that one is on the shelf), else in a new tab, unless it is a child: it waits
-    /// under its task then.
+    /// pane when that one is on the shelf), else in a new tab, unless it is a child: it goes on
+    /// its task's shelf then ([`Workspace::shelve_child`]).
     pub fn place(&mut self, address: &str) {
         if self.tab_of(address).is_some() {
             return;
@@ -941,6 +942,7 @@ impl Workspace {
             }
         }
         if self.task_of_child(address).is_some() {
+            self.shelve_child(address);
             return;
         }
         let id = self.new_id();
@@ -953,6 +955,33 @@ impl Workspace {
             zoomed: false,
             shelf: Vec::new(),
         });
+    }
+
+    /// Puts a child no tab holds on its task's shelf, beside its nearest ancestor there for
+    /// when it is restored: never focused, never selected. Not one the owner closed, nor one
+    /// that ended well (nothing left to show).
+    fn shelve_child(&mut self, address: &str) {
+        let Some(pane) = self.pane(address) else {
+            return;
+        };
+        if pane.closed
+            || (pane.finished && !pane.failed_command())
+            || self.tab_of(address).is_some()
+        {
+            return;
+        }
+        let Some(id) = self.task_of_child(address) else {
+            return;
+        };
+        let beside = self.placed_ancestor(address).map(str::to_owned);
+        if let Some(tab) = self.tab_mut(id) {
+            tab.shelf.push(Shelved {
+                leaf: address.to_owned(),
+                beside,
+                dir: Dir::Row,
+                after: true,
+            });
+        }
     }
 
     /// Takes the focused pane onto its tab's shelf; the last pane in the tree stays.
@@ -1051,8 +1080,9 @@ impl Workspace {
     }
 
     /// Replaces the set: saved layouts for known terminals, new ones placed, unknown ones
-    /// dropped, finished ones dropped (and `Remove`d) unless they are children of a task,
-    /// detached views attached again once their new shell runs.
+    /// dropped, finished ones dropped (and `Remove`d) unless they are children of a task (a
+    /// failed command new to the window goes on its task's shelf), detached views attached
+    /// again once their new shell runs.
     fn snapshot(&mut self, infos: &[TerminalInfo]) -> Vec<Effect> {
         self.snapshots = self.snapshots.wrapping_add(1);
         let mut effects = Vec::new();
@@ -1065,8 +1095,12 @@ impl Workspace {
         for address in &stale {
             self.remove_pane(address);
         }
+        let mut fresh = Vec::new();
         for info in infos {
             let seen = self.pane(&info.address).map(|p| p.pid);
+            if seen.is_none() {
+                fresh.push(info.address.as_str());
+            }
             let pane = self.record(info);
             if !pane.finished {
                 effects.extend(reattach(pane, seen.flatten(), info.pid));
@@ -1078,6 +1112,11 @@ impl Workspace {
             if self.tab_of(&info.address).is_some() {
                 effects.extend(self.finish(&info.address, info.exit_code));
             }
+        }
+        // A failure that ended while the window was away still waits for the owner; one it
+        // knew already was seen, maybe closed.
+        for address in fresh {
+            self.shelve_child(address);
         }
         effects.extend(self.settle());
         effects
@@ -1103,8 +1142,10 @@ impl Workspace {
         pane
     }
 
-    /// A terminal's program ended. A child leaves the tree and keeps its pane, its exit code
-    /// shown under its task; any other terminal goes, `Remove`d if sh1ft started it.
+    /// A terminal's program ended. A child that ended well leaves its task (tree or shelf) and
+    /// keeps its record, for its parent to read; a failed command stays where it is, its last
+    /// screen kept, until the owner closes it or its task goes. Any other terminal goes,
+    /// `Remove`d if sh1ft started it.
     fn finish(&mut self, address: &str, exit_code: Option<i32>) -> Vec<Effect> {
         let Some(pane) = self.pane_mut(address) else {
             return Vec::new();
@@ -1113,12 +1154,17 @@ impl Workspace {
         pane.exit_code = exit_code;
         pane.finished_ms.get_or_insert_with(now_ms);
         let owned = pane.owned;
-        if self.ancestor_task(address).is_some() {
+        // One the owner closed is out of every task already.
+        let stays = pane.failed_command();
+        if self.task_of_child(address).is_some() {
+            self.pending.retain(|p| p.new != address);
+            if stays && self.tab_of(address).is_some() {
+                return Vec::new();
+            }
             // Nothing left to show: the window lets its view go.
             if let Some(pane) = self.pane_mut(address) {
                 pane.view = ViewState::None;
             }
-            self.pending.retain(|p| p.new != address);
             self.remove_leaf(address);
             return Vec::new();
         }
@@ -1133,41 +1179,89 @@ impl Workspace {
     /// Decides every pane no tab holds and no task keeps as a child: a live one gets a tab, a
     /// finished one goes (`Remove`d if sh1ft started it). A live one the core ends with its
     /// parent waits for its own end out of sight. Parents come before their children, whose
-    /// task they may become.
+    /// task they may become. A child whose parent went: finished, it goes; ending with its
+    /// parent, it leaves its task's tree or shelf. A live child no tab holds goes on its task's
+    /// shelf, unless the owner closed it.
     fn settle(&mut self) -> Vec<Effect> {
         let mut effects = Vec::new();
         loop {
-            let loose: Vec<&str> = self
-                .panes
-                .iter()
-                .filter(|p| p.finished || !p.die_with_parent)
-                .map(|p| p.address.as_str())
-                .filter(|a| self.tab_of(a).is_none() && self.ancestor_task(a).is_none())
-                .collect();
-            let waits = |a: &&str| {
-                self.pane(a)
-                    .and_then(|p| p.parent.as_deref())
-                    .is_some_and(|parent| parent != *a && loose.contains(&parent))
-            };
-            // Only a loop of parents leaves none without a loose parent.
-            let Some(next) = loose.iter().find(|a| !waits(a)).or(loose.first()) else {
-                break;
-            };
-            let next = (*next).to_owned();
-            let Some(pane) = self.pane(&next) else {
-                break;
-            };
-            if pane.finished {
-                let owned = pane.owned;
-                self.remove_pane(&next);
-                if owned {
-                    effects.push(Effect::Remove(next));
+            if let Some(next) = self.next_loose() {
+                let Some(pane) = self.pane(&next) else {
+                    break;
+                };
+                if pane.finished {
+                    effects.extend(self.drop_pane(&next));
+                } else {
+                    self.place(&next);
+                }
+            } else if let Some(next) = self.next_orphaned() {
+                if self.pane(&next).is_some_and(|p| p.finished) {
+                    effects.extend(self.drop_pane(&next));
+                } else {
+                    self.remove_leaf(&next);
                 }
             } else {
-                self.place(&next);
+                break;
             }
         }
+        // Shelving places no parent and drops nothing: one pass is enough.
+        for address in self.unshelved() {
+            self.shelve_child(&address);
+        }
         effects
+    }
+
+    /// The next pane no tab holds and no task keeps as a child that must be decided: a finished
+    /// one, or a live one that outlives its parent and the owner did not close. Parents first;
+    /// only a loop of parents leaves none without a loose parent.
+    fn next_loose(&self) -> Option<String> {
+        let loose: Vec<&str> = self
+            .panes
+            .iter()
+            .filter(|p| p.finished || !(p.die_with_parent || p.closed))
+            .map(|p| p.address.as_str())
+            .filter(|a| self.tab_of(a).is_none() && self.task_of_child(a).is_none())
+            .collect();
+        let waits = |a: &&str| {
+            self.pane(a)
+                .and_then(|p| p.parent.as_deref())
+                .is_some_and(|parent| parent != *a && loose.contains(&parent))
+        };
+        loose
+            .iter()
+            .find(|a| !waits(a))
+            .or(loose.first())
+            .map(|a| (*a).to_owned())
+    }
+
+    /// The next pane a tab holds that was a child and whose parent went: finished (a failure
+    /// left behind), or ending with its parent.
+    fn next_orphaned(&self) -> Option<String> {
+        self.panes
+            .iter()
+            .filter(|p| p.finished || (p.die_with_parent && p.parent.is_some()))
+            .map(|p| p.address.as_str())
+            .find(|a| self.tab_of(a).is_some() && self.task_of_child(a).is_none())
+            .map(str::to_owned)
+    }
+
+    /// The live children no tab holds, in arrival order: [`Workspace::shelve_child`] decides
+    /// which go on their task's shelf.
+    fn unshelved(&self) -> Vec<String> {
+        self.panes
+            .iter()
+            .filter(|p| !p.finished)
+            .map(|p| p.address.as_str())
+            .filter(|a| self.tab_of(a).is_none() && self.task_of_child(a).is_some())
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// Drops a pane for good, `Remove`d from the core if sh1ft started it.
+    fn drop_pane(&mut self, address: &str) -> Option<Effect> {
+        let owned = self.pane(address).is_some_and(|p| p.owned);
+        self.remove_pane(address);
+        owned.then(|| Effect::Remove(address.to_owned()))
     }
 
     /// The terminals `address` descends from, nearest first, as far as the panes know them:
@@ -1192,21 +1286,17 @@ impl Workspace {
             .find(|a| self.tab_of(a).is_some())
     }
 
-    /// The task of the nearest ancestor of `address` that a tab holds.
-    fn ancestor_task(&self, address: &str) -> Option<u64> {
-        self.tab_of(self.placed_ancestor(address)?).map(|t| t.id)
-    }
-
-    /// The task a child terminal belongs to: the one holding its nearest ancestor that sits in
-    /// a task. `None` for a terminal a tab holds itself, or with no such ancestor.
+    /// The task a child terminal belongs to: the one holding it (on its shelf or in its tree,
+    /// where the owner may have moved it), else the one holding its nearest ancestor that sits
+    /// in a task (once it ended well, out of every task). `None` without such an ancestor: no
+    /// child then, even if a tab holds it.
     pub fn task_of_child(&self, address: &str) -> Option<u64> {
-        if self.tab_of(address).is_some() {
-            return None;
-        }
-        self.ancestor_task(address)
+        let family = self.tab_of(self.placed_ancestor(address)?)?.id;
+        Some(self.tab_of(address).map_or(family, |t| t.id))
     }
 
-    /// The children of a task, wherever down the chain, in the order they appeared.
+    /// The children of a task, wherever down the chain and wherever they sit, finished ones
+    /// included, in the order they appeared.
     pub fn children_of(&self, tab: u64) -> Vec<&Pane> {
         self.panes
             .iter()
@@ -1226,26 +1316,32 @@ impl Workspace {
         out
     }
 
-    /// The children of `tab` opened as its panes (in its tree or on its shelf), in the order
-    /// they appeared: they stay in the task's crew, marked open.
+    /// The children of `tab` open in its tree, in the order they appeared: the crew marks
+    /// their faces open.
     pub fn open_children(&self, tab: &Tab) -> Vec<&Pane> {
-        let leaves = tab.leaves();
+        let visible = tab.visible();
         self.panes
             .iter()
-            .filter(|p| leaves.contains(&p.address.as_str()))
-            .filter(|p| self.ancestor_task(&p.address) == Some(tab.id))
+            .filter(|p| visible.contains(&p.address.as_str()))
+            .filter(|p| self.task_of_child(&p.address) == Some(tab.id))
             .collect()
     }
 
-    /// Whether `address` was started from a terminal of a task, its pane open or not.
+    /// Whether `address` was started from a terminal of a task, wherever it sits.
     pub fn is_child(&self, address: &str) -> bool {
-        self.ancestor_task(address).is_some()
+        self.task_of_child(address).is_some()
     }
 
     /// Whether `address` is a known terminal whose program has not ended: only such a one
-    /// keeps a view, a stream watch and an API token in the window.
+    /// keeps an API token in the window.
     pub fn runs(&self, address: &str) -> bool {
         self.pane(address).is_some_and(|p| !p.finished)
+    }
+
+    /// Whether the window keeps a view and a stream watch for `address`: it runs, or it is a
+    /// failed command a task still holds, its last screen shown.
+    pub fn shows(&self, address: &str) -> bool {
+        self.runs(address) || (self.pane(address).is_some() && self.tab_of(address).is_some())
     }
 
     /// Whether `address` descends from `ancestor`; never from itself.
@@ -1274,8 +1370,8 @@ impl Workspace {
     /// `caller`'s `child.run` started `address`, asked when [`Workspace::snapshots`] was
     /// `snapshots_then`; true when its record must be applied as a `created` event (the core's
     /// own has not come yet). With `pane`, it opens beside the caller without changing the
-    /// selected task: now when the core's event came first, else through a split that waits
-    /// for that record. Nothing for one the core removed already, nor once a snapshot came
+    /// selected task: off its shelf now when the core's event came first, else through a split
+    /// that waits for that record. Nothing for one the core removed already, nor once a snapshot came
     /// since: that is the core's truth, and a child it missed gets its own `created` after.
     pub fn child_started(
         &mut self,
@@ -1286,7 +1382,7 @@ impl Workspace {
     ) -> bool {
         if self.pane(address).is_some() {
             if pane {
-                self.open_child(address, false);
+                self.expand_child(address);
             }
             return false;
         }
@@ -1327,15 +1423,12 @@ impl Workspace {
         }
     }
 
-    /// Opens a child as a pane of its task, right of its nearest ancestor there when that one
-    /// is in the tree, else right of the task's focused pane. Only with `select` (the owner's
-    /// click) is the task selected and the child focused; without it (`sh1ft run --pane`) the
-    /// selection and the tab's focus stay, so an agent never redirects the owner's typing. False for a terminal that is no child, already open, or
-    /// finished (nothing left to show).
-    pub fn open_child(&mut self, address: &str, select: bool) -> bool {
-        if self.pane(address).is_none_or(|p| p.finished) {
-            return false;
-        }
+    /// Takes a child off its task's shelf into the tree, right of its nearest ancestor there
+    /// when that one is in the tree, else right of the task's focused pane. The selection and
+    /// the tab's focus stay, so an agent never redirects the owner's typing (`sh1ft run
+    /// --pane`); the owner's own click focuses the child instead ([`Workspace::focus`]). False
+    /// for a terminal that is no child or not on a shelf.
+    pub fn expand_child(&mut self, address: &str) -> bool {
         let Some(id) = self.task_of_child(address) else {
             return false;
         };
@@ -1343,26 +1436,69 @@ impl Workspace {
         let Some(tab) = self.tab_mut(id) else {
             return false;
         };
+        let Some(i) = tab.shelf.iter().position(|s| s.leaf == address) else {
+            return false;
+        };
+        tab.shelf.remove(i);
         let beside = ancestor
             .filter(|a| tab.layout.contains(a))
             .unwrap_or_else(|| tab.focused.clone());
         tab.layout.insert(&beside, Dir::Row, address, true);
         tab.zoomed = false;
-        if select {
-            tab.focused = address.to_owned();
-            self.selected = Some(id);
-        }
         true
     }
 
-    /// Takes a child's pane out of the tree (or off the shelf); it stays under its task. False
-    /// for a terminal that is no child, or not open.
-    pub fn hide_child(&mut self, address: &str) -> bool {
-        if self.tab_of(address).is_none() || !self.is_child(address) {
+    /// The owner closes a child for good: out of its task's tree or shelf, never put back. Its
+    /// record stays readable by its parent until the core drops it or the task goes; the
+    /// window kills it if it still runs. False for a terminal that is no child.
+    pub fn close_child(&mut self, address: &str) -> bool {
+        if !self.is_child(address) {
             return false;
         }
+        if let Some(pane) = self.pane_mut(address) {
+            pane.closed = true;
+        }
+        self.pending.retain(|p| p.new != address);
         self.remove_leaf(address);
         true
+    }
+
+    /// Which shelved pane of `tab` comes back when its tree's last pane goes, as an index into
+    /// its shelf: the first of the task's own panes, never a child while one is there; with
+    /// only children left, the one nearest the task (fewest ancestors), the first on a tie.
+    fn comes_back(&self, tab: &Tab) -> usize {
+        let shelf = &tab.shelf;
+        shelf
+            .iter()
+            .position(|s| !self.is_child(&s.leaf))
+            .or_else(|| (0..shelf.len()).min_by_key(|&i| (self.ancestors(&shelf[i].leaf).len(), i)))
+            .unwrap_or(0)
+    }
+
+    /// A tab as `ui.json` keeps it: without its diff panes, in the tree or on the shelf, never
+    /// restored; `None` when nothing else is left. A diff pane leaving the tree empty brings
+    /// back the pane [`Workspace::comes_back`] picks.
+    fn saved_tab(&self, tab: &Tab) -> Option<SavedTab> {
+        let mut kept = tab.clone();
+        for leaf in tab.leaves() {
+            if diff_target(leaf).is_some() {
+                let back = self.comes_back(&kept);
+                if kept.forget_back(leaf, back) == RemoveResult::Empty {
+                    return None;
+                }
+            }
+        }
+        let focused = match diff_target(&tab.focused) {
+            Some(terminal) if kept.layout.contains(terminal) => terminal.to_owned(),
+            Some(_) => kept.visible().first()?.to_string(),
+            None => tab.focused.clone(),
+        };
+        Some(SavedTab {
+            layout: kept.layout,
+            focused,
+            number: tab.number,
+            shelf: kept.shelf,
+        })
     }
 
     /// Drops a pane: its sibling takes its place and, if it had the focus, the focus. A tab
@@ -1473,7 +1609,8 @@ impl Workspace {
         let Some(i) = self.tabs.iter().position(|t| t.holds(address)) else {
             return;
         };
-        match self.tabs[i].forget(address) {
+        let back = self.comes_back(&self.tabs[i]);
+        match self.tabs[i].forget_back(address, back) {
             RemoveResult::Removed { .. } | RemoveResult::Absent => {}
             RemoveResult::Empty => {
                 let tab = self.tabs.remove(i);
@@ -1487,28 +1624,6 @@ impl Workspace {
             }
         }
     }
-}
-
-/// A tab as `ui.json` keeps it: without its diff panes, in the tree or on the shelf, never
-/// restored; `None` when nothing else is left.
-fn saved_tab(tab: &Tab) -> Option<SavedTab> {
-    let mut kept = tab.clone();
-    for leaf in tab.leaves() {
-        if diff_target(leaf).is_some() && kept.forget(leaf) == RemoveResult::Empty {
-            return None;
-        }
-    }
-    let focused = match diff_target(&tab.focused) {
-        Some(terminal) if kept.layout.contains(terminal) => terminal.to_owned(),
-        Some(_) => kept.visible().first()?.to_string(),
-        None => tab.focused.clone(),
-    };
-    Some(SavedTab {
-        layout: kept.layout,
-        focused,
-        number: tab.number,
-        shelf: kept.shelf,
-    })
 }
 
 /// The panes of the tree a zoom hides: all but the focused one, while zoomed.
@@ -2859,6 +2974,28 @@ mod tests {
     }
 
     #[test]
+    fn a_saved_tab_left_with_its_diff_pane_brings_back_its_own_pane_not_a_child() {
+        let mut ws = Workspace::default();
+        ws.apply(&live(&["t1"]));
+        created(&mut ws, "t2", "t1");
+        assert_eq!(ws.open_diff("t1"), Some(true));
+        ws.focus("t1");
+        assert!(ws.minimize_focused());
+        assert_eq!(shelf(&ws, 0), ["t2", "t1"]);
+        assert_eq!(order(&ws), ["diff:t1"]);
+        let saved = &ws.saved().tabs[0];
+        assert_eq!(saved.layout, Layout::Leaf("t1".into()));
+        assert_eq!(
+            saved
+                .shelf
+                .iter()
+                .map(|s| s.leaf.as_str())
+                .collect::<Vec<_>>(),
+            ["t2"]
+        );
+    }
+
+    #[test]
     fn diff_leaf_skipped_by_pane_lookup() {
         let mut ws = with_diff();
         assert_eq!(ws.focused_pane(), None, "a diff pane is no terminal");
@@ -2898,7 +3035,7 @@ mod tests {
         ws.select(two);
         let next = sections::next_waiting(&ws).unwrap();
         assert_eq!(next, "b");
-        ws.reveal(&next);
+        ws.focus(&next);
         assert_eq!(ws.selected, Some(one));
         assert_eq!(ws.focused_leaf(), Some("b"));
         let tab = ws.selected_tab().unwrap();
@@ -2907,18 +3044,18 @@ mod tests {
     }
 
     #[test]
-    fn reveal_ends_the_fill_that_hides_the_pane() {
+    fn focus_ends_the_fill_that_hides_the_pane() {
         let mut ws = two_tasks();
         let one = ws.tabs[0].id;
         ws.toggle_zoom();
         assert_eq!(ws.shelf_chips(), ["b"]);
         ws.select(ws.tabs[1].id);
-        ws.reveal("b");
+        ws.focus("b");
         assert_eq!(ws.selected, Some(one));
         assert_eq!(ws.focused_leaf(), Some("b"));
         assert!(!ws.selected_tab().unwrap().zoomed);
         assert!(ws.shelf_chips().is_empty());
-        ws.reveal("b");
+        ws.focus("b");
         assert_eq!(
             ws.focused_leaf(),
             Some("b"),
@@ -2927,10 +3064,10 @@ mod tests {
     }
 
     #[test]
-    fn revealing_an_unknown_leaf_changes_nothing() {
+    fn focusing_an_unknown_leaf_changes_nothing() {
         let mut ws = two_tasks();
         let before = ws.saved();
-        ws.reveal("zz");
+        ws.focus("zz");
         assert_eq!(ws.saved(), before);
     }
 
@@ -3088,17 +3225,54 @@ mod tests {
         assert!(!ws.move_focused(Direction::Left, AREA), "not while filled");
     }
 
+    /// The leaves of a task's shelf, in the order they went.
+    fn shelf(ws: &Workspace, i: usize) -> Vec<&str> {
+        ws.tabs[i].shelf.iter().map(|s| s.leaf.as_str()).collect()
+    }
+
+    /// A child command started from `parent`, running `program`.
+    fn command(address: &str, parent: &str, program: &str) -> TerminalInfo {
+        TerminalInfo {
+            argv: vec![program.into()],
+            ..child(address, parent)
+        }
+    }
+
+    /// A child agent started from `parent`, reporting `state`.
+    fn agent(address: &str, parent: &str, state: &str) -> TerminalInfo {
+        TerminalInfo {
+            status: Some(Status {
+                state: state.into(),
+                app: "claude-code".into(),
+                ..Status::default()
+            }),
+            ..child(address, parent)
+        }
+    }
+
     #[test]
-    fn a_child_stays_in_its_parent_task() {
+    fn a_child_lands_on_its_parent_task_shelf() {
         let mut ws = Workspace::default();
-        ws.apply(&live(&["t1"]));
+        ws.apply(&live(&["t1", "t5"]));
+        let second = ws.tabs[1].id;
+        ws.select(second);
         assert!(created(&mut ws, "t2", "t1").is_empty());
-        assert_eq!(ws.tabs.len(), 1);
+        assert_eq!(ws.tabs.len(), 2);
         let task = ws.tabs[0].id;
         assert_eq!(ws.task_of_child("t2"), Some(task));
-        assert_eq!(ws.task_of_child("t1"), None, "in a tab itself");
+        assert_eq!(ws.task_of_child("t1"), None, "no parent");
         assert_eq!(children(&ws, task), ["t2"]);
         assert_eq!(ws.tabs[0].layout, Layout::Leaf("t1".into()));
+        assert_eq!(shelf(&ws, 0), ["t2"], "minimized, never in the tree");
+        assert_eq!(ws.tabs[0].focused, "t1", "never focused");
+        assert_eq!(ws.selected, Some(second), "never selected");
+        assert_eq!(ws.tabs[0].shelf[0].beside.as_deref(), Some("t1"));
+        // Its chip brings it back beside its parent.
+        ws.select(task);
+        assert_eq!(ws.shelf_chips(), ["t2"]);
+        assert!(ws.restore(0));
+        assert_eq!(ws.tabs[0].layout, split(Dir::Row, "t1", "t2"));
+        assert_eq!(sel(&ws), Some("t2"));
     }
 
     #[test]
@@ -3111,10 +3285,11 @@ mod tests {
         let task = ws.tabs[0].id;
         assert_eq!(ws.task_of_child("t3"), Some(task));
         assert_eq!(children(&ws, task), ["t2", "t3"]);
+        assert_eq!(shelf(&ws, 0), ["t2", "t3"]);
     }
 
     #[test]
-    fn a_relaunch_puts_children_back_under_their_task() {
+    fn a_relaunch_puts_children_back_on_their_task_shelf() {
         let mut ws = saved(&["t1"], Some("t1"));
         let effects = ws.apply(&CoreEvent::Snapshot(vec![
             info("t1", "live"),
@@ -3123,6 +3298,7 @@ mod tests {
         assert!(effects.is_empty(), "{effects:?}");
         assert_eq!(ws.tabs.len(), 1);
         assert_eq!(ws.task_of_child("t2"), Some(ws.tabs[0].id));
+        assert_eq!(shelf(&ws, 0), ["t2"]);
         // Listed before its parent, it still waits for it.
         let mut ws = Workspace::default();
         ws.apply(&CoreEvent::Snapshot(vec![
@@ -3130,25 +3306,62 @@ mod tests {
             info("t1", "live"),
         ]));
         assert_eq!(order(&ws), ["t1"]);
+        assert_eq!(shelf(&ws, 0), ["t2"]);
         assert_eq!(ws.task_of_child("t2"), Some(ws.tabs[0].id));
     }
 
     #[test]
-    fn a_relaunch_keeps_the_finished_children_of_a_task() {
+    fn a_child_keeps_its_place_across_a_resync() {
+        let mut ws = Workspace::default();
+        ws.apply(&live(&["t1"]));
+        created(&mut ws, "t2", "t1");
+        created(&mut ws, "t3", "t1");
+        ws.focus("t3");
+        let before = ws.tabs[0].clone();
+        ws.apply(&CoreEvent::Snapshot(vec![
+            info("t1", "live"),
+            child("t2", "t1"),
+            child("t3", "t1"),
+        ]));
+        assert_eq!(
+            ws.tabs[0], before,
+            "the open one stays open, the shelved one shelved"
+        );
+    }
+
+    #[test]
+    fn a_failed_child_the_window_never_saw_comes_back_as_a_chip() {
         let mut ws = saved(&["t1"], Some("t1"));
-        let mut done = child("t2", "t1");
-        done.state = "finished".into();
-        done.exit_code = Some(1);
-        let effects = ws.apply(&CoreEvent::Snapshot(vec![info("t1", "live"), done.clone()]));
+        let mut failed = child("t2", "t1");
+        failed.state = "finished".into();
+        failed.exit_code = Some(1);
+        let mut fine = child("t3", "t1");
+        fine.state = "finished".into();
+        fine.exit_code = Some(0);
+        let effects = ws.apply(&CoreEvent::Snapshot(vec![
+            info("t1", "live"),
+            failed.clone(),
+            fine.clone(),
+        ]));
         assert!(effects.is_empty(), "{effects:?}");
         let pane = ws.pane("t2").unwrap();
         assert!(pane.finished);
         assert_eq!(pane.exit_code, Some(1));
-        assert_eq!(children(&ws, ws.tabs[0].id), ["t2"]);
+        assert_eq!(children(&ws, ws.tabs[0].id), ["t2", "t3"], "both readable");
+        assert_eq!(
+            shelf(&ws, 0),
+            ["t2"],
+            "only the failure waits for the owner"
+        );
         // Its parent gone, nothing holds it: it goes.
-        let effects = ws.apply(&CoreEvent::Snapshot(vec![done]));
-        assert_eq!(effects, [Effect::Remove("t2".into())]);
+        let mut effects = ws.apply(&CoreEvent::Snapshot(vec![failed, fine]));
+        effects.sort_by_key(|e| format!("{e:?}"));
+        assert_eq!(
+            effects,
+            [Effect::Remove("t2".into()), Effect::Remove("t3".into())]
+        );
         assert!(ws.panes.is_empty());
+        assert!(ws.tabs.is_empty());
     }
 
     #[test]
@@ -3157,41 +3370,71 @@ mod tests {
         created(&mut ws, "t2", "t1");
         assert_eq!(ws.tabs.len(), 1);
         assert_eq!(ws.task_of_child("t2"), Some(ws.tabs[0].id));
+        assert_eq!(shelf(&ws, 0), ["t1", "t2"]);
     }
 
     #[test]
-    fn a_finished_child_keeps_its_exit_code_until_the_task_goes() {
+    fn a_failed_command_stays_until_its_task_goes() {
         let mut ws = Workspace::default();
         ws.apply(&live(&["t1"]));
-        created(&mut ws, "t2", "t1");
+        ws.apply(&CoreEvent::Created(command("t2", "t1", "cargo")));
+        ws.apply(&CoreEvent::Created(command("t3", "t1", "pnpm")));
+        ws.focus("t3");
+        ws.focus("t1");
         assert!(finished(&mut ws, "t2", Some(1)).is_empty());
+        assert!(finished(&mut ws, "t3", Some(2)).is_empty());
         let pane = ws.pane("t2").unwrap();
         assert!(pane.finished);
-        assert_eq!(pane.exit_code, Some(1));
-        assert_eq!(children(&ws, ws.tabs[0].id), ["t2"]);
+        assert!(pane.failed_command());
+        assert_eq!(shelf(&ws, 0), ["t2"], "a failed chip stays");
+        assert_eq!(
+            ws.tabs[0].layout,
+            split(Dir::Row, "t1", "t3"),
+            "a failed pane stays open"
+        );
+        assert_eq!(children(&ws, ws.tabs[0].id), ["t2", "t3"]);
         let effects = finished(&mut ws, "t1", Some(0));
         assert!(ws.tabs.is_empty());
         assert_eq!(
             effects,
-            [Effect::Remove("t1".into()), Effect::Remove("t2".into())]
+            [
+                Effect::Remove("t1".into()),
+                Effect::Remove("t2".into()),
+                Effect::Remove("t3".into())
+            ]
         );
         assert!(ws.panes.is_empty());
     }
 
     #[test]
-    fn a_finished_child_leaves_the_tree_and_stays() {
-        let mut ws = Workspace::default();
-        ws.apply(&live(&["t1"]));
-        created(&mut ws, "t2", "t1");
-        assert!(ws.open_child("t2", true));
-        assert!(finished(&mut ws, "t2", Some(0)).is_empty());
-        assert_eq!(ws.tabs[0].layout, Layout::Leaf("t1".into()));
-        assert_eq!(children(&ws, ws.tabs[0].id), ["t2"]);
-        ws.apply(&CoreEvent::Removed {
-            terminal: "t2".into(),
-        });
-        assert!(ws.pane("t2").is_none(), "removed drops it");
-        assert!(children(&ws, ws.tabs[0].id).is_empty());
+    fn a_child_that_ended_well_leaves_its_task_and_stays_readable() {
+        // Exit 0, stopped by a signal, an agent whatever its code: none is a failure.
+        let ends = [
+            (command("t2", "t1", "cargo"), Some(0)),
+            (command("t2", "t1", "vite"), None),
+            (agent("t2", "t1", "working"), Some(1)),
+        ];
+        for (info, exit_code) in ends {
+            for open in [false, true] {
+                let mut ws = Workspace::default();
+                ws.apply(&live(&["t1"]));
+                ws.apply(&CoreEvent::Created(info.clone()));
+                if open {
+                    ws.focus("t2");
+                }
+                assert!(finished(&mut ws, "t2", exit_code).is_empty());
+                assert_eq!(ws.tabs[0].layout, Layout::Leaf("t1".into()), "{open}");
+                assert!(ws.tabs[0].shelf.is_empty(), "{open}");
+                assert_eq!(ws.tabs[0].focused, "t1");
+                assert!(!ws.pane("t2").unwrap().failed_command());
+                assert_eq!(children(&ws, ws.tabs[0].id), ["t2"], "still readable");
+                ws.apply(&CoreEvent::Removed {
+                    terminal: "t2".into(),
+                });
+                assert!(ws.pane("t2").is_none(), "removed drops it");
+                assert!(children(&ws, ws.tabs[0].id).is_empty());
+            }
+        }
     }
 
     #[test]
@@ -3209,6 +3452,7 @@ mod tests {
             Some(ws.tabs[0].id),
             "its own child follows"
         );
+        assert_eq!(shelf(&ws, 0), ["t3"]);
     }
 
     #[test]
@@ -3227,53 +3471,47 @@ mod tests {
     }
 
     #[test]
-    fn a_finished_child_does_not_open() {
+    fn focusing_a_shelved_child_brings_it_beside_its_parent() {
         let mut ws = Workspace::default();
-        ws.apply(&live(&["t1"]));
-        created(&mut ws, "t2", "t1");
-        finished(&mut ws, "t2", Some(0));
-        assert!(!ws.open_child("t2", true));
-        assert_eq!(ws.tabs[0].layout, Layout::Leaf("t1".into()));
-    }
-
-    #[test]
-    fn opening_a_child_puts_it_beside_its_parent() {
-        let mut ws = Workspace::default();
-        ws.apply(&live(&["t1"]));
+        ws.apply(&live(&["t1", "t5"]));
         created(&mut ws, "t2", "t1");
         let task = ws.tabs[0].id;
-        assert!(ws.open_child("t2", true));
+        ws.select(ws.tabs[1].id);
+        ws.focus("t2");
         assert_eq!(ws.tabs[0].layout, split(Dir::Row, "t1", "t2"));
         assert_eq!(sel(&ws), Some("t2"));
         assert_eq!(ws.selected, Some(task));
-        assert!(!ws.open_child("t2", true), "already open");
-        assert!(ws.hide_child("t2"));
-        assert_eq!(ws.tabs[0].layout, Layout::Leaf("t1".into()));
-        assert!(ws.pane("t2").is_some());
-        assert_eq!(children(&ws, task), ["t2"]);
-        assert!(!ws.hide_child("t2"), "already hidden");
-        assert!(!ws.hide_child("t1"), "no child");
-        assert!(!ws.open_child("t1", true), "no child");
+        assert!(ws.tabs[0].shelf.is_empty());
+        // One that ended well has nothing left to show.
+        created(&mut ws, "t4", "t1");
+        finished(&mut ws, "t4", Some(0));
+        let before = ws.saved();
+        ws.focus("t4");
+        assert_eq!(ws.saved(), before);
     }
 
     #[test]
-    fn opening_a_child_in_the_background_keeps_the_selection() {
+    fn a_pane_child_expands_without_the_selection_or_the_focus() {
         let mut ws = Workspace::default();
         ws.apply(&live(&["t1", "t3"]));
         let second = ws.tabs[1].id;
         ws.select(second);
         created(&mut ws, "t2", "t1");
-        assert!(ws.open_child("t2", false));
+        assert!(ws.expand_child("t2"));
         assert_eq!(ws.selected, Some(second));
         assert_eq!(ws.tabs[0].layout, split(Dir::Row, "t1", "t2"));
         assert_eq!(ws.tabs[0].focused, "t1", "the focus stays");
+        assert!(ws.tabs[0].shelf.is_empty());
+        assert!(!ws.expand_child("t2"), "already open");
+        assert!(!ws.expand_child("t1"), "no child");
+        assert!(!ws.expand_child("t9"), "unknown");
     }
 
     #[test]
     fn a_child_of_a_shelved_parent_opens_beside_the_focused_pane() {
         let mut ws = shelved_parent();
         created(&mut ws, "t2", "t1");
-        assert!(ws.open_child("t2", true));
+        ws.focus("t2");
         assert_eq!(ws.tabs[0].layout, split(Dir::Row, "t5", "t2"));
         assert_eq!(sel(&ws), Some("t2"));
         assert_eq!(ws.shelf_chips(), ["t1"]);
@@ -3285,16 +3523,17 @@ mod tests {
         ws.apply(&live(&["t1", "t3"]));
         let second = ws.tabs[1].id;
         ws.select(second);
-        ws.expect_beside("t2", "t1", Dir::Row);
+        ws.expect_child_pane("t2", "t1");
         created(&mut ws, "t2", "t1");
         assert_eq!(ws.tabs.len(), 2);
         assert_eq!(ws.tabs[0].layout, split(Dir::Row, "t1", "t2"));
         assert_eq!(ws.selected, Some(second));
-        // The terminal showed up before the reply named it.
+        // The terminal showed up before the reply named it: off its shelf, beside its parent.
         created(&mut ws, "t4", "t3");
         ws.select(ws.tabs[0].id);
-        ws.expect_beside("t4", "t3", Dir::Row);
+        ws.expect_child_pane("t4", "t3");
         assert_eq!(ws.tabs[1].layout, split(Dir::Row, "t3", "t4"));
+        assert!(ws.tabs[1].shelf.is_empty());
         assert_eq!(ws.selected, Some(ws.tabs[0].id));
     }
 
@@ -3310,50 +3549,163 @@ mod tests {
     }
 
     #[test]
-    fn revealing_a_hidden_child_opens_it() {
-        let mut ws = Workspace::default();
-        ws.apply(&live(&["t1", "t3"]));
-        created(&mut ws, "t2", "t1");
-        ws.select(ws.tabs[1].id);
-        ws.reveal("t2");
-        assert_eq!(ws.tabs[0].layout, split(Dir::Row, "t1", "t2"));
-        assert_eq!(ws.selected, Some(ws.tabs[0].id));
-        assert_eq!(sel(&ws), Some("t2"));
-        // A finished one has nothing to show.
-        created(&mut ws, "t4", "t1");
-        finished(&mut ws, "t4", Some(1));
-        let before = ws.saved();
-        ws.reveal("t4");
-        assert_eq!(ws.saved(), before);
-    }
-
-    #[test]
-    fn a_child_is_a_child_open_or_hidden() {
+    fn a_child_is_a_child_shelved_or_open() {
         let mut ws = Workspace::default();
         ws.apply(&live(&["t1"]));
         created(&mut ws, "t2", "t1");
-        assert!(ws.is_child("t2"));
-        assert!(ws.open_child("t2", true));
+        assert!(ws.is_child("t2"), "shelved");
+        ws.focus("t2");
         assert!(ws.is_child("t2"), "open");
         assert!(!ws.is_child("t1"));
         assert!(!ws.is_child("t9"));
+        assert_eq!(
+            ws.open_children(&ws.tabs[0])
+                .iter()
+                .map(|p| p.address.as_str())
+                .collect::<Vec<_>>(),
+            ["t2"]
+        );
     }
 
     #[test]
-    fn a_finished_child_lets_its_view_go() {
+    fn a_finished_child_lets_its_view_go_unless_it_failed() {
         let mut ws = Workspace::default();
         ws.apply(&live(&["t1"]));
         created(&mut ws, "t2", "t1");
-        assert!(ws.open_child("t2", true));
-        ws.set_view("t2", ViewState::Attached);
+        ws.apply(&CoreEvent::Created(command("t3", "t1", "cargo")));
+        for address in ["t2", "t3"] {
+            ws.set_view(address, ViewState::Attached);
+        }
         assert!(ws.runs("t2"));
         finished(&mut ws, "t2", Some(0));
-        let pane = ws.pane("t2").unwrap();
-        assert_eq!(pane.view, ViewState::None);
+        finished(&mut ws, "t3", Some(101));
+        assert_eq!(ws.pane("t2").unwrap().view, ViewState::None);
         assert!(!ws.runs("t2"), "its view, watch and token go");
+        assert!(!ws.runs("t3"), "no token for a finished one");
+        assert_eq!(
+            ws.pane("t3").unwrap().view,
+            ViewState::Attached,
+            "a failure keeps its last screen"
+        );
+        assert!(ws.shows("t3"));
+        assert!(!ws.shows("t2"));
+        assert!(ws.shows("t1"));
         assert!(!ws.runs("t9"));
         assert!(ws.runs("t1"));
-        assert!(!ws.open_child("t2", true));
+    }
+
+    #[test]
+    fn closing_a_live_child_takes_it_out_for_good() {
+        let mut ws = Workspace::default();
+        ws.apply(&live(&["t1"]));
+        created(&mut ws, "t2", "t1");
+        created(&mut ws, "t3", "t1");
+        ws.focus("t3");
+        assert!(ws.close_child("t2"), "from the shelf");
+        assert!(ws.close_child("t3"), "from the tree");
+        assert_eq!(ws.tabs[0].layout, Layout::Leaf("t1".into()));
+        assert!(ws.tabs[0].shelf.is_empty());
+        assert_eq!(sel(&ws), Some("t1"));
+        assert!(!ws.close_child("t1"), "no child");
+        assert!(!ws.close_child("t9"), "unknown");
+        // Until the kill lands, nothing puts it back: no event, no resync.
+        report(&mut ws, "t2", "working");
+        ws.apply(&CoreEvent::Snapshot(vec![
+            info("t1", "live"),
+            child("t2", "t1"),
+            command("t3", "t1", "cargo"),
+        ]));
+        assert!(ws.tabs[0].shelf.is_empty());
+        assert_eq!(ws.tabs[0].layout, Layout::Leaf("t1".into()));
+        // Killed, even a failure stays out; the record stays readable.
+        finished(&mut ws, "t3", Some(143));
+        assert!(ws.tabs[0].shelf.is_empty());
+        assert_eq!(children(&ws, ws.tabs[0].id), ["t2", "t3"]);
+    }
+
+    /// t1 minimized, t3 a `--pane` child alone in the tree, t2 a child on the shelf before t1.
+    fn parent_shelved_behind_a_child() -> Workspace {
+        let mut ws = Workspace::default();
+        ws.apply(&live(&["t1"]));
+        ws.expect_child_pane("t3", "t1");
+        created(&mut ws, "t3", "t1");
+        created(&mut ws, "t2", "t1");
+        assert_eq!(ws.tabs[0].layout, split(Dir::Row, "t1", "t3"));
+        ws.focus("t1");
+        assert!(ws.minimize_focused());
+        assert_eq!(shelf(&ws, 0), ["t2", "t1"]);
+        assert_eq!(ws.tabs[0].layout, Layout::Leaf("t3".into()));
+        ws
+    }
+
+    #[test]
+    fn a_child_leaving_the_tree_brings_back_its_parent_not_a_sibling() {
+        let mut ws = parent_shelved_behind_a_child();
+        finished(&mut ws, "t3", Some(0));
+        assert_eq!(ws.tabs[0].layout, Layout::Leaf("t1".into()));
+        assert_eq!(ws.tabs[0].focused, "t1");
+        assert_eq!(shelf(&ws, 0), ["t2"], "the child stays minimized");
+    }
+
+    #[test]
+    fn closing_the_last_pane_of_the_tree_brings_back_the_parent() {
+        let mut ws = parent_shelved_behind_a_child();
+        assert!(ws.close_child("t3"));
+        assert_eq!(ws.tabs[0].layout, Layout::Leaf("t1".into()));
+        assert_eq!(shelf(&ws, 0), ["t2"]);
+    }
+
+    #[test]
+    fn with_only_children_left_the_one_nearest_the_task_comes_back() {
+        // t2, a child of t1, moved to t5's task; its child t3 and grandchild t4 follow it there.
+        let mut ws = Workspace::default();
+        ws.apply(&live(&["t1", "t5"]));
+        created(&mut ws, "t2", "t1");
+        ws.focus("t2");
+        let other = ws.tabs[1].id;
+        assert!(ws.move_leaf("t2", other));
+        created(&mut ws, "t3", "t2");
+        created(&mut ws, "t4", "t3");
+        assert_eq!(ws.task_of_child("t4"), Some(other));
+        ws.focus("t3");
+        ws.focus("t4");
+        for leaf in ["t4", "t3", "t2"] {
+            ws.focus(leaf);
+            assert!(ws.minimize_focused(), "{leaf}");
+        }
+        assert_eq!(shelf(&ws, 1), ["t4", "t3", "t2"]);
+        assert_eq!(ws.tabs[1].layout, Layout::Leaf("t5".into()));
+        finished(&mut ws, "t5", Some(0));
+        assert_eq!(
+            ws.tabs[1].layout,
+            Layout::Leaf("t2".into()),
+            "nearest the task"
+        );
+        assert_eq!(shelf(&ws, 1), ["t4", "t3"]);
+    }
+
+    #[test]
+    fn closing_a_failed_child_dismisses_its_chip() {
+        let mut ws = Workspace::default();
+        ws.apply(&live(&["t1"]));
+        ws.apply(&CoreEvent::Created(command("t2", "t1", "cargo")));
+        finished(&mut ws, "t2", Some(1));
+        assert_eq!(shelf(&ws, 0), ["t2"]);
+        assert!(ws.close_child("t2"));
+        assert!(ws.tabs[0].shelf.is_empty());
+        let mut record = command("t2", "t1", "cargo");
+        record.state = "finished".into();
+        record.exit_code = Some(1);
+        ws.apply(&CoreEvent::Snapshot(vec![info("t1", "live"), record]));
+        assert!(
+            ws.tabs[0].shelf.is_empty(),
+            "a resync does not bring it back"
+        );
+        assert_eq!(
+            children(&ws, ws.tabs[0].id),
+            ["t2"],
+            "the parent still reads it"
+        );
     }
 
     #[test]
@@ -3384,7 +3736,7 @@ mod tests {
         ws.select(ws.tabs[1].id);
         let before = ws.selected;
         created(&mut ws, "t2", "t1");
-        // t2 is out of the tree: its own child opens beside t1, the task's pane.
+        // t2 is on the shelf: its own child opens beside t1, the task's pane in the tree.
         ws.expect_child_pane("t3", "t2");
         created(&mut ws, "t3", "t2");
         assert_eq!(ws.tabs[0].layout.leaves(), ["t1", "t3"]);
@@ -3476,7 +3828,7 @@ mod tests {
         ws.apply(&live(&["t1", "t5"]));
         ws.select(ws.tabs[1].id);
         let before = ws.selected;
-        // The core's `created` beat the run's answer: t2 waits hidden under t1's task.
+        // The core's `created` beat the run's answer: t2 waits on t1's task shelf.
         created(&mut ws, "t2", "t1");
         assert_eq!(ws.tabs[0].layout.leaves(), ["t1"]);
         assert!(

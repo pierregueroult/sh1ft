@@ -21,11 +21,10 @@ use crate::fuzzy;
 use crate::keymap::{Command, command};
 use crate::panebar::bar_text;
 use crate::sections::{
-    agent_pane, focused_terminal, own_agent, own_terminal, recorded_mr, repo_name, task_sections,
-    task_title,
+    focused_terminal, own_agent, own_terminal, recorded_mr, repo_name, task_sections, task_title,
 };
 use crate::tab::Tab;
-use crate::window::{RestorePane, StopChild};
+use crate::window::RestorePane;
 use crate::workspace::{Pane, Workspace, now_ms};
 
 /// One line of the palette.
@@ -229,7 +228,7 @@ pub const AGENTS: [Agent; 3] = [
 pub fn start_place(ws: &Workspace, home: &Path) -> (PathBuf, String) {
     let pane = ws
         .selected_tab()
-        .and_then(|tab| focused_terminal(ws, tab).or_else(|| agent_pane(ws, tab)));
+        .and_then(|tab| focused_terminal(ws, tab).or_else(|| own_agent(ws, tab)));
     let Some(cwd) = pane.and_then(|p| p.cwd.clone()) else {
         return (home.to_path_buf(), folder_name(home));
     };
@@ -339,22 +338,11 @@ pub fn entries(workspace: &Workspace, problems: usize, theme: &ThemeChoice) -> V
         .into_iter()
         .chain(panes)
         .chain(actions)
-        .chain(stop_child(workspace))
         .chain(appearance)
         .chain(restores)
         .chain([Entry::OpenConfig, Entry::AddGitLabToken])
         .chain(problems)
         .collect()
-}
-
-/// `Stop child terminal` while the focused pane is a child: `cmd-w` only hides its pane.
-fn stop_child(ws: &Workspace) -> Option<Entry> {
-    let address = ws.focused_address().filter(|a| ws.is_child(a))?;
-    Some(Entry::Action {
-        name: "stop_child",
-        label: "Stop child terminal".into(),
-        run: Command::Action(Box::new(StopChild(address.to_owned()))),
-    })
 }
 
 /// A task's row, then its actions: Open the merge request only when one is recorded for the
@@ -379,7 +367,7 @@ fn task_entries(ws: &Workspace, tab: &Tab) -> Vec<Entry> {
     };
     let has_mr = recorded_mr(ws, tab).is_some();
     // A shell task has no agent to reply to.
-    let has_agent = agent_pane(ws, tab).is_some();
+    let has_agent = own_agent(ws, tab).is_some();
     // Shelving minimizes the focused pane, which the last pane in view never is.
     let can_shelve = tab.visible().len() > 1;
     let actions = [
@@ -455,7 +443,7 @@ pub fn add_entries(ws: &Workspace, now_ms: u64) -> Vec<Entry> {
 fn visible_terminal<'a>(ws: &'a Workspace, tab: &Tab) -> Option<&'a Pane> {
     let visible = tab.visible();
     let usable = |p: &&Pane| visible.contains(&p.address.as_str()) && p.cwd.is_some();
-    agent_pane(ws, tab)
+    own_agent(ws, tab)
         .filter(usable)
         .or_else(|| ws.tab_pane(tab).filter(usable))
         .or_else(|| {
@@ -1278,43 +1266,6 @@ mod tests {
         }
     }
 
-    /// The `stop_child` entry: its label and the terminal it stops.
-    fn stop_entry(ws: &Workspace) -> Option<(String, String)> {
-        entries(ws, 0, &Config::default().theme)
-            .into_iter()
-            .find_map(|e| match e {
-                Entry::Action {
-                    name: "stop_child",
-                    label,
-                    run: Command::Action(a),
-                } => a
-                    .as_any()
-                    .downcast_ref::<crate::window::StopChild>()
-                    .map(|s| (label, s.0.clone())),
-                _ => None,
-            })
-    }
-
-    #[test]
-    fn the_palette_stops_only_a_focused_child() {
-        use sh1ft_hc::{CoreEvent, TerminalInfo};
-        let mut ws = three_tasks();
-        assert_eq!(stop_entry(&ws), None, "no child focused");
-        ws.apply(&CoreEvent::Created(TerminalInfo {
-            address: "d".into(),
-            state: "live".into(),
-            parent: Some("a".into()),
-            die_with_parent: true,
-            ..TerminalInfo::default()
-        }));
-        assert_eq!(stop_entry(&ws), None, "a hidden child is not focused");
-        assert!(ws.open_child("d", true));
-        assert_eq!(
-            stop_entry(&ws),
-            Some(("Stop child terminal".into(), "d".into()))
-        );
-    }
-
     #[test]
     fn typing_filters_and_moving_wraps() {
         let mut p = Palette::new(entries(&Workspace::default(), 0, &Config::default().theme));
@@ -1789,7 +1740,8 @@ mod tests {
                 pane.project = own;
             }
         }
-        assert!(ws.open_child("b", true));
+        ws.focus("b");
+        assert_eq!(ws.tabs[0].visible(), ["a", "b"]);
         let entries = task_entries(&ws, &ws.tabs[0]);
         let Some(Entry::Tab { repo, branch, .. }) = entries.first() else {
             panic!("the task's row first: {entries:?}");
