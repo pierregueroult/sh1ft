@@ -2,7 +2,9 @@
 //!
 //! A call naming a folder (`diff.show`, `diff.get`, `mr.open`) acts on the task of that folder
 //! only when it belongs to the repository bound to the caller's token ([`AppHandler::task_for`]):
-//! the repository of the terminal's spawn folder, else of the first request that names one.
+//! the repository of the terminal's spawn folder, else of the first request that names one. A
+//! pane and the children it starts share one binding, in a family record keyed by the root's
+//! token, which outlives the root while a member lives.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -20,7 +22,7 @@ use sh1ft_api::{
 use sh1ft_git::{GitError, Limits, Task};
 
 use super::mr::{self, ForgeAccess, MrRefused, MrRequest, git_error};
-use super::server::{Caller, Handler, InFlight, ServerHandle};
+use super::server::{Caller, Handler, InFlight, Pane, ServerHandle};
 use super::tokens::Tokens;
 
 /// Requests queued for the window before their senders wait.
@@ -31,7 +33,8 @@ const LIVE_DEADLINE: Duration = Duration::from_secs(5);
 const GIT_DEADLINE: Duration = Duration::from_secs(30);
 /// The longest `mr.open` may take: its push runs the owner's pre-push hooks.
 pub const MR_DEADLINE: Duration = Duration::from_secs(120);
-/// The longest a `child.*` call may take, but a wait.
+/// The longest the window and the core may take on a `child.*` call, but a wait; a run's
+/// lookup of its caller's repository comes before, within [`LIVE_DEADLINE`].
 const CHILD_DEADLINE: Duration = Duration::from_secs(10);
 /// The core's wait on a child checks in after this many seconds, the child still working.
 pub const CHILD_WAIT_SECONDS: u32 = 170;
@@ -73,8 +76,21 @@ pub enum UiRequest {
     Child {
         caller: String,
         call: Call,
+        /// For a run: the caller's token, whose family the child's token joins (`None` for any
+        /// other call).
+        family: Option<String>,
         reply: oneshot::Sender<Result<serde_json::Value, ApiError>>,
     },
+}
+
+/// A folder's repository, for the one a token acts on.
+enum Spawned {
+    /// The window could not say where the terminal started, or git could not read the folder.
+    Unknown,
+    /// A folder in no repository (a shell opened in `$HOME`).
+    NoRepo,
+    /// The canonical `git-common-dir` of the folder's repository.
+    Repo(PathBuf),
 }
 
 /// The handler behind the socket; reaches the window through `ui`, and the tokens' repository
@@ -159,23 +175,21 @@ impl AppHandler {
         let (task, repo) = smol::unblock(move || resolve_repo(&cwd))
             .await
             .map_err(git_error)?;
-        let Caller::Terminal(terminal) = caller else {
+        let Caller::Terminal(pane) = caller else {
             return Ok(task);
         };
-        let bound = match self.bound_repo(terminal)? {
+        let bound = match self.bound_repo(pane)? {
             Some(bound) => bound,
             None => {
-                // The spawn folder's repository, else this request's. Looked up before taking
+                // The spawn folder's repository, else, for a folder in no repository, this
+                // request's; a folder that cannot be told binds nothing. Looked up before taking
                 // the lock, so the check below binds only if no other request did meanwhile.
-                let spawned = match self.spawn_folder(terminal).await {
-                    // `common_dir`, not `resolve`: a shell started on a detached HEAD
-                    // still binds its repository.
-                    Some(folder) => {
-                        smol::unblock(move || sh1ft_git::common_dir(&folder).ok()).await
-                    }
-                    None => None,
+                let spawned = match self.spawn_repo(&pane.terminal).await {
+                    Spawned::Repo(spawned) => spawned,
+                    Spawned::NoRepo => repo.clone(),
+                    Spawned::Unknown => return Err(unresolved_repo()),
                 };
-                self.bind_once(terminal, spawned.unwrap_or_else(|| repo.clone()))?
+                self.bind_once(pane, spawned)?
             }
         };
         if bound != repo {
@@ -191,25 +205,72 @@ impl AppHandler {
         Ok(task)
     }
 
-    /// The repository bound to `terminal`'s token, if any.
-    fn bound_repo(&self, terminal: &str) -> Result<Option<PathBuf>, ApiError> {
-        let tokens = self.tokens.lock().unwrap_or_else(PoisonError::into_inner);
-        let token = tokens.token_of_terminal(terminal).ok_or_else(token_gone)?;
-        Ok(tokens.repo_of(token).map(Path::to_path_buf))
+    /// The family a child of `pane`, started in `cwd`, joins: the caller's token. A family
+    /// not bound yet is bound first to the first of the caller's spawn folder's and `cwd`'s
+    /// repositories, as the caller's own first request would; neither in one leaves it unbound,
+    /// and the child's or any member's first request binds it for all. A lookup that cannot
+    /// tell, or takes over [`LIVE_DEADLINE`] in all, refuses: the family would otherwise bind
+    /// the repository of a folder of its caller's choosing.
+    async fn caller_family(&self, pane: &Pane, cwd: &Path) -> Result<String, ApiError> {
+        if self.bound_repo(pane)?.is_none() {
+            self.bind_from_folders(pane, cwd).await?;
+        }
+        self.family_token(pane)
     }
 
-    /// Binds `repo` to `terminal`'s token unless one is bound already; the bound one.
-    fn bind_once(&self, terminal: &str, repo: PathBuf) -> Result<PathBuf, ApiError> {
+    /// Binds `pane`'s family to the repository of its spawn folder, else of `cwd`.
+    async fn bind_from_folders(&self, pane: &Pane, cwd: &Path) -> Result<(), ApiError> {
+        let lookup = async {
+            match self.spawn_repo(&pane.terminal).await {
+                Spawned::NoRepo => repo_of_folder(cwd.to_path_buf()).await,
+                spawned => spawned,
+            }
+        };
+        let found = smol::future::or(lookup, async {
+            smol::Timer::after(LIVE_DEADLINE).await;
+            Spawned::Unknown
+        })
+        .await;
+        match found {
+            // A concurrent request may have bound another one first: its is the family's.
+            Spawned::Repo(repo) => self.bind_once(pane, repo).map(drop),
+            Spawned::NoRepo => Ok(()),
+            Spawned::Unknown => Err(unresolved_repo()),
+        }
+    }
+
+    /// The repository of the folder `terminal` started in, as far as the window and git say.
+    async fn spawn_repo(&self, terminal: &str) -> Spawned {
+        match self.spawn_folder(terminal).await {
+            Some(folder) => repo_of_folder(folder).await,
+            None => Spawned::Unknown,
+        }
+    }
+
+    /// `pane`'s token, whose family a child joins. A member whose family's record is missing
+    /// is refused: it never binds a repository of its own.
+    fn family_token(&self, pane: &Pane) -> Result<String, ApiError> {
+        let tokens = self.tokens.lock().unwrap_or_else(PoisonError::into_inner);
+        family_token_of(&tokens, pane)
+    }
+
+    /// The repository bound to `pane`'s family, if any.
+    fn bound_repo(&self, pane: &Pane) -> Result<Option<PathBuf>, ApiError> {
+        let tokens = self.tokens.lock().unwrap_or_else(PoisonError::into_inner);
+        let token = family_token_of(&tokens, pane)?;
+        Ok(tokens.repo_of(&token).map(Path::to_path_buf))
+    }
+
+    /// Binds `repo` to `pane`'s family unless one is bound already; the bound one. The first
+    /// repository any member binds is the whole family's.
+    fn bind_once(&self, pane: &Pane, repo: PathBuf) -> Result<PathBuf, ApiError> {
         let mut tokens = self.tokens.lock().unwrap_or_else(PoisonError::into_inner);
-        let token = tokens
-            .token_of_terminal(terminal)
-            .ok_or_else(token_gone)?
-            .to_owned();
+        let token = family_token_of(&tokens, pane)?;
         if let Some(bound) = tokens.repo_of(&token) {
             return Ok(bound.to_path_buf());
         }
         // Best effort: the binding holds in memory, which is what this run checks; an unsaved
-        // file only lets a crash's next run bind again.
+        // file only lets a crash's next run bind again (the family's record was checked above).
         let _ = tokens.bind_repo(&token, &repo);
         Ok(repo)
     }
@@ -235,7 +296,7 @@ impl AppHandler {
     /// Hands a `child.*` call to the window, past the checks that need no window: a pane's
     /// terminal only, and a run names a program and an absolute folder.
     async fn child(self, caller: Caller, call: Call) -> Response {
-        let Caller::Terminal(caller) = caller else {
+        let Caller::Terminal(pane) = caller else {
             return Response::failure(ErrorCode::BadRequest, "child calls name a pane's terminal");
         };
         if let Call::Run { cwd, argv, .. } = &call {
@@ -255,13 +316,24 @@ impl AppHandler {
         } else {
             CHILD_DEADLINE
         };
+        // A run's child joins its caller's family, and acts on that family's one repository,
+        // never on one of its own choosing. Looked up before the deadline below, which is the
+        // window's and the core's alone.
+        let family = match &call {
+            Call::Run { cwd, .. } => match self.caller_family(&pane, cwd).await {
+                Ok(token) => Some(token),
+                Err(error) => return refusal(error),
+            },
+            _ => None,
+        };
         let (reply, answer) = oneshot::channel();
         let asked = async {
             if self
                 .ui
                 .send(UiRequest::Child {
-                    caller,
+                    caller: pane.terminal,
                     call,
+                    family,
                     reply,
                 })
                 .await
@@ -314,7 +386,7 @@ impl AppHandler {
 
     /// Opens (or focuses) the diff pane beside the caller's pane, for the task of `cwd`.
     async fn diff_show(self, caller: Caller, cwd: PathBuf) -> Response {
-        let Caller::Terminal(terminal) = caller.clone() else {
+        let Caller::Terminal(Pane { terminal, .. }) = caller.clone() else {
             return Response::failure(ErrorCode::BadRequest, "diff.show names a pane's terminal");
         };
         let task = match self.task_for(&caller, cwd).await {
@@ -342,7 +414,7 @@ impl Handler for AppHandler {
     fn handle(&self, caller: Caller, call: Call) -> BoxFuture<'static, Response> {
         let this = self.clone();
         match (caller, call) {
-            (Caller::Terminal(terminal), Call::Hello) => {
+            (Caller::Terminal(Pane { terminal, .. }), Call::Hello) => {
                 futures::future::ready(Response::success(HelloResult {
                     version: PROTOCOL_VERSION,
                     terminal,
@@ -433,6 +505,16 @@ async fn within_git_deadline(deadline: Duration, work: impl Future<Output = Resp
     .await
 }
 
+/// The repository of `folder`, read off the calling thread. `common_dir`, not `resolve`: a
+/// folder on a detached HEAD still has its repository.
+async fn repo_of_folder(folder: PathBuf) -> Spawned {
+    match smol::unblock(move || sh1ft_git::common_dir(&folder)).await {
+        Ok(repo) => Spawned::Repo(repo),
+        Err(GitError::NotInRepo) => Spawned::NoRepo,
+        Err(_) => Spawned::Unknown,
+    }
+}
+
 /// The task of `cwd` and its repository's canonical `git-common-dir`.
 fn resolve_repo(cwd: &Path) -> Result<(Task, PathBuf), GitError> {
     let task = sh1ft_git::resolve(cwd)?;
@@ -441,6 +523,31 @@ fn resolve_repo(cwd: &Path) -> Result<(Task, PathBuf), GitError> {
         .canonicalize()
         .map_err(|e| GitError::Failed(format!("cannot read the repository folder: {e}")))?;
     Ok((task, repo))
+}
+
+/// The token `pane` presented, from `tokens` already locked: still bound to its terminal, and
+/// its family's record found. Never an address lookup: a stale token from an old core may
+/// name the same address.
+fn family_token_of(tokens: &Tokens, pane: &Pane) -> Result<String, ApiError> {
+    if tokens.terminal_of(&pane.token) != Some(pane.terminal.as_str()) {
+        return Err(token_gone());
+    }
+    if tokens.family_root(&pane.token).is_none() {
+        return Err(api_error(
+            ErrorCode::Unauthorized,
+            "this pane's family record is missing: its repository cannot be resolved",
+        ));
+    }
+    Ok(pane.token.clone())
+}
+
+/// The repository a pane acts on cannot be told (where it started, or what git says of that
+/// folder): it binds nothing, and the call may be tried again.
+pub fn unresolved_repo() -> ApiError {
+    api_error(
+        ErrorCode::Internal,
+        "this pane's repository could not be resolved: try again",
+    )
 }
 
 /// The token went between the server's check and the handler (its pane closed).
@@ -507,9 +614,29 @@ mod tests {
     use super::*;
 
     fn handler() -> (AppHandler, smol::channel::Receiver<UiRequest>) {
-        let (ui, requests) = smol::channel::bounded(UI_QUEUE);
         let dir = std::env::temp_dir().join("sh1ft-handler-tests-unused");
-        let tokens = Arc::new(Mutex::new(Tokens::load(dir.join("tokens.json"))));
+        handler_with(Tokens::load(dir.join("tokens.json")))
+    }
+
+    /// A handler whose tokens hold one bound to `t1`, saved in a folder kept as long as it;
+    /// that token.
+    fn handler_with_t1() -> (
+        AppHandler,
+        smol::channel::Receiver<UiRequest>,
+        tempfile::TempDir,
+        String,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut tokens = Tokens::load(dir.path().join("tokens.json"));
+        let token = tokens.issue();
+        tokens.bind(&token, "t1").unwrap();
+        let (handler, requests) = handler_with(tokens);
+        (handler, requests, dir, token)
+    }
+
+    fn handler_with(tokens: Tokens) -> (AppHandler, smol::channel::Receiver<UiRequest>) {
+        let (ui, requests) = smol::channel::bounded(UI_QUEUE);
+        let tokens = Arc::new(Mutex::new(tokens));
         let forge = ForgeAccess {
             store: Arc::new(sh1ft_forge::MemoryStore::new()),
             connect: Arc::new(|_, _| Err(sh1ft_forge::ForgeError::Network)),
@@ -520,7 +647,8 @@ mod tests {
     #[test]
     fn hello_names_the_caller() {
         let (handler, _requests) = handler();
-        let response = block_on(handler.handle(Caller::Terminal("t1".into()), Call::Hello));
+        let response =
+            block_on(handler.handle(Caller::Terminal(Pane::new("t1", "unbound")), Call::Hello));
         let hello: HelloResult = serde_json::from_value(response.result.unwrap()).unwrap();
         assert_eq!(hello.terminal, "t1");
         assert_eq!(hello.version, PROTOCOL_VERSION);
@@ -623,18 +751,51 @@ mod tests {
 
     #[test]
     fn a_child_call_goes_to_the_window() {
-        let (handler, requests) = handler();
-        let calls = child_calls();
+        let (handler, requests, dir, t1) = handler_with_t1();
+        let presented = t1.clone();
+        let plain = dir.path().to_path_buf();
+        // The run in a folder in no repository either, so its child is unbound.
+        let calls: Vec<Call> = child_calls()
+            .into_iter()
+            .map(|call| match call {
+                Call::Run {
+                    cwd: _,
+                    argv,
+                    name,
+                    pane,
+                    rm,
+                    outlive,
+                    wait,
+                } => Call::Run {
+                    cwd: plain.clone(),
+                    argv,
+                    name,
+                    pane,
+                    rm,
+                    outlive,
+                    wait,
+                },
+                other => other,
+            })
+            .collect();
         let count = calls.len();
+        let spawned = plain.clone();
         let window = std::thread::spawn(move || {
             let mut seen = Vec::new();
-            for _ in 0..count {
+            while seen.len() < count {
                 match requests.recv_blocking() {
+                    // The run asks where its caller started: a folder in no repository.
+                    Ok(UiRequest::SpawnFolder { reply, .. }) => {
+                        let _ = reply.send(Some(spawned.clone()));
+                    }
                     Ok(UiRequest::Child {
                         caller,
                         call,
+                        family,
                         reply,
                     }) => {
+                        let expected = matches!(call, Call::Run { .. }).then(|| t1.clone());
+                        assert_eq!(family, expected, "a run joins t1's family");
                         seen.push((caller, call));
                         let _ = reply.send(Ok(serde_json::json!({"text": "hi"})));
                     }
@@ -644,12 +805,25 @@ mod tests {
             seen
         });
         for call in calls.clone() {
-            let response = block_on(handler.handle(Caller::Terminal("t1".into()), call));
+            let caller = Caller::Terminal(Pane::new("t1", presented.clone()));
+            let response = block_on(handler.handle(caller, call));
             assert_eq!(response.result.unwrap()["text"], "hi");
         }
         let seen = window.join().unwrap();
         let expected: Vec<(String, Call)> = calls.into_iter().map(|c| ("t1".into(), c)).collect();
         assert_eq!(seen, expected);
+    }
+
+    /// The caller's token went (its pane closed) before its run asked for its repository.
+    #[test]
+    fn a_run_without_the_caller_token_is_unauthorized() {
+        let (handler, requests) = handler();
+        let response = block_on(handler.handle(
+            Caller::Terminal(Pane::new("t1", "unbound")),
+            child_calls().remove(0),
+        ));
+        assert_eq!(response.error.unwrap().code, ErrorCode::Unauthorized);
+        assert!(requests.try_recv().is_err(), "nothing reaches the window");
     }
 
     #[test]
@@ -662,7 +836,7 @@ mod tests {
             _ => panic!("a child call"),
         });
         let response = block_on(handler.handle(
-            Caller::Terminal("t1".into()),
+            Caller::Terminal(Pane::new("t1", "unbound")),
             Call::Stop { child: "t9".into() },
         ));
         assert_eq!(response.error.unwrap().code, ErrorCode::NotAChild);
@@ -682,7 +856,8 @@ mod tests {
             wait: false,
         };
         for call in [run("/r", Vec::new()), run("relative", vec!["ls".into()])] {
-            let response = block_on(handler.handle(Caller::Terminal("t1".into()), call));
+            let response =
+                block_on(handler.handle(Caller::Terminal(Pane::new("t1", "unbound")), call));
             assert_eq!(response.error.unwrap().code, ErrorCode::BadRequest);
         }
         assert!(requests.try_recv().is_err(), "nothing reaches the window");
@@ -692,7 +867,8 @@ mod tests {
     fn a_child_call_without_a_window_is_internal() {
         let (handler, requests) = handler();
         drop(requests);
-        let response = block_on(handler.handle(Caller::Terminal("t1".into()), Call::Ls));
+        let response =
+            block_on(handler.handle(Caller::Terminal(Pane::new("t1", "unbound")), Call::Ls));
         assert_eq!(response.error.unwrap().code, ErrorCode::Internal);
     }
 

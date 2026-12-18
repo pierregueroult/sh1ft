@@ -22,8 +22,11 @@ tokens live. Spec: [lot 1](../superpowers/specs/2026-12-16-lot-1-api-diff-mr-des
 
 ## `mr.open`
 
-On the caller's task (the command's folder, checked against the token's repository). Each step's
-refusal code:
+On the caller's task (the command's folder, checked against the token's repository). A pane
+and the children it starts with `child.run` (theirs included) are one family with one
+repository, kept in a record keyed by the root pane's token, which outlives that pane while a
+member lives: the first any member binds is the family's, so no member can open a merge request
+in another one. Each step's refusal code:
 
 1. Folder: `not_in_repo`, `detached_head`, `outside_task`.
 2. Local default branch, from the repository only (`origin/HEAD`, else `main`, else `master`),

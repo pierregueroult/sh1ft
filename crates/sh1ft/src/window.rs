@@ -1069,8 +1069,9 @@ impl WorkspaceWindow {
             UiRequest::Child {
                 caller,
                 call,
+                family,
                 reply,
-            } => self.child_call(caller, call, reply, window, cx),
+            } => self.child_call(caller, call, family, reply, window, cx),
         }
     }
 
@@ -1855,7 +1856,7 @@ impl WorkspaceWindow {
         };
         let client = self.client.clone();
         cx.spawn_in(window, async move |this, cx| {
-            let Ok(info) = run_with_token(&client, request, issued).await else {
+            let Ok(info) = run_with_token(&client, request, issued, None).await else {
                 return;
             };
             let _ = this.update_in(cx, |w, window, cx| match split {
@@ -2757,18 +2758,20 @@ fn new_shell_env(cx: &App) -> (BTreeMap<String, String>, Option<Issued>) {
     crate::api::shell_env::new_shell(cx.try_global::<ShellEnv>(), cx.try_global::<ApiTokens>())
 }
 
-/// Runs `request`; binds its token to the new terminal, or drops it if the run failed.
+/// Runs `request`; binds its token to the new terminal, in the family of the token `family`
+/// when given, or drops it if the run failed.
 async fn run_with_token(
     client: &Client,
     request: RunRequest,
     issued: Option<Issued>,
+    family: Option<String>,
 ) -> Result<sh1ft_hc::TerminalInfo, HcError> {
     let result = client.run(request).await;
     if let Some(issued) = issued {
         match &result {
             // Unsaved, the binding still holds for this run.
             Ok(info) => {
-                let _ = issued.bind(&info.address);
+                let _ = issued.bind(&info.address, family.as_deref());
             }
             Err(_) => issued.discard(),
         }

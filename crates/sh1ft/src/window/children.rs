@@ -13,7 +13,7 @@ use sh1ft_api::{ApiError, Call, ChildInfo, ErrorCode, LsResult, ReadResult, RunR
 use sh1ft_hc::{Client, CoreEvent, HcError, RunRequest, TerminalInfo, WaitOutcome};
 
 use super::{WorkspaceWindow, new_shell_env, run_with_token};
-use crate::api::handlers::CHILD_WAIT_SECONDS;
+use crate::api::handlers::{CHILD_WAIT_SECONDS, unresolved_repo};
 use crate::workspace::{LABEL, Pane};
 
 type Reply = oneshot::Sender<Result<serde_json::Value, ApiError>>;
@@ -36,6 +36,8 @@ struct ChildRun {
     pane: bool,
     /// Answers once it stops working.
     wait: bool,
+    /// The caller's token, whose family its token joins: the family's one repository.
+    family: String,
 }
 
 /// What a `child.*` call answers when it has nothing to say but that it was done.
@@ -43,11 +45,13 @@ struct ChildRun {
 struct Done {}
 
 impl WorkspaceWindow {
-    /// Answers a `child.*` call from the terminal `caller` on `reply`.
+    /// Answers a `child.*` call from the terminal `caller` on `reply`; a run's child token joins
+    /// the family of the caller's token `family`, which the handler checked.
     pub(super) fn child_call(
         &mut self,
         caller: String,
         call: Call,
+        family: Option<String>,
         reply: Reply,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -62,6 +66,11 @@ impl WorkspaceWindow {
                 outlive,
                 wait,
             } => {
+                // The handler names the family of every run: a run without one starts nothing.
+                let Some(family) = family else {
+                    let _ = reply.send(Err(unresolved_repo()));
+                    return;
+                };
                 let run = ChildRun {
                     request: RunRequest {
                         argv,
@@ -75,6 +84,7 @@ impl WorkspaceWindow {
                     },
                     pane,
                     wait,
+                    family,
                 };
                 self.run_child(caller, run, reply, window, cx);
             }
@@ -196,7 +206,8 @@ impl WorkspaceWindow {
         .detach();
     }
 
-    /// Starts a child of `caller`, with a pane's environment and its own token.
+    /// Starts a child of `caller`, with a pane's environment and its own token, in the caller's
+    /// family.
     fn run_child(
         &mut self,
         caller: String,
@@ -217,6 +228,7 @@ impl WorkspaceWindow {
             mut request,
             pane,
             wait,
+            family,
         } = run;
         let (env, issued) = new_shell_env(cx);
         request.env = env;
@@ -224,7 +236,7 @@ impl WorkspaceWindow {
         let generation = self.generation;
         let snapshots = self.workspace.snapshots();
         cx.spawn_in(window, async move |this, cx| {
-            let info = match run_with_token(&client, request, issued).await {
+            let info = match run_with_token(&client, request, issued, Some(family)).await {
                 Ok(info) => info,
                 Err(error) => {
                     let _ = reply.send(Err(core_error(error)));

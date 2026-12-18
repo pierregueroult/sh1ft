@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use futures::FutureExt;
 use futures::future::BoxFuture;
-use sh1ft::api::server::{Caller, Handler, Limits, ServerHandle, serve, serve_with};
+use sh1ft::api::server::{Caller, Handler, Limits, Pane, ServerHandle, serve, serve_with};
 use sh1ft::api::tokens::{FILE, Tokens};
 use sh1ft_api::{Call, ErrorCode, HelloResult, PROTOCOL_VERSION, Request, Response};
 
@@ -28,10 +28,12 @@ impl Handler for Stub {
         let gate = self.gate.lock().unwrap().clone();
         async move {
             match (caller, call) {
-                (Caller::Terminal(terminal), Call::Hello) => Response::success(HelloResult {
-                    version: PROTOCOL_VERSION,
-                    terminal,
-                }),
+                (Caller::Terminal(Pane { terminal, .. }), Call::Hello) => {
+                    Response::success(HelloResult {
+                        version: PROTOCOL_VERSION,
+                        terminal,
+                    })
+                }
                 (_, Call::DiffGet { .. }) => {
                     if let Some(gate) = gate {
                         let _ = gate.recv().await;
@@ -139,7 +141,10 @@ fn owner_word_is_not_a_token() {
     assert_eq!(code(&response), Some(ErrorCode::Unauthorized));
     call(&server.socket, &server.token, Call::Hello);
     let callers = server.stub.callers.lock().unwrap();
-    assert_eq!(*callers, [Caller::Terminal("t1".into())]);
+    assert_eq!(
+        *callers,
+        [Caller::Terminal(Pane::new("t1", server.token.clone()))]
+    );
 }
 
 #[test]
@@ -464,6 +469,7 @@ fn default_cap_is_64() {
 // The app's handler behind the socket: the task's folder against the token's repository.
 
 mod app {
+    use std::collections::BTreeMap;
     use std::path::{Path, PathBuf};
     use std::process::Command;
     use std::sync::{Arc, Mutex, Once};
@@ -548,6 +554,9 @@ mod app {
         _server: ServerHandle,
     }
 
+    /// The terminal the stub window starts for the first `child.run`; the next are `c2`, `c3`...
+    const CHILD: &str = "c1";
+
     /// What the stub window answers a diff view request: it has no view to open.
     fn not_available() -> ApiError {
         ApiError {
@@ -580,17 +589,41 @@ mod app {
         let tokens = Arc::new(Mutex::new(tokens));
         let (ui, requests) = smol::channel::bounded(UI_QUEUE);
         let spawned = spawn(dir.path());
+        let window_tokens = tokens.clone();
         std::thread::spawn(move || {
+            // The children started, by terminal, with the folder each started in.
+            let mut children: BTreeMap<String, PathBuf> = BTreeMap::new();
             while let Ok(request) = requests.recv_blocking() {
                 match request {
                     UiRequest::Live { terminal, reply } => {
-                        let _ = reply.send(terminal == "t1");
+                        let _ = reply.send(terminal == "t1" || children.contains_key(&terminal));
                     }
                     UiRequest::SpawnFolder { terminal, reply } => {
-                        let _ = reply.send(spawned.clone().filter(|_| terminal == "t1"));
+                        let folder = match terminal.as_str() {
+                            "t1" => spawned.clone(),
+                            child => children.get(child).cloned(),
+                        };
+                        let _ = reply.send(folder);
                     }
                     UiRequest::DiffShow { reply, .. } => {
                         let _ = reply.send(Err(not_available()));
+                    }
+                    // A run binds its child's token as the window does once the core started
+                    // it (`run_with_token`), and answers that token.
+                    UiRequest::Child {
+                        call: Call::Run { cwd, .. },
+                        family,
+                        reply,
+                        ..
+                    } => {
+                        let terminal = format!("c{}", children.len() + 1);
+                        children.insert(terminal.clone(), cwd);
+                        let mut tokens = window_tokens.lock().unwrap();
+                        let token = tokens.issue();
+                        tokens
+                            .bind_in(&token, &terminal, family.as_deref())
+                            .unwrap();
+                        let _ = reply.send(Ok(serde_json::json!({ "token": token })));
                     }
                     UiRequest::Child { reply, .. } => {
                         let _ = reply.send(Err(not_available()));
@@ -658,12 +691,57 @@ mod app {
         }
 
         fn bound_repo(&self) -> Option<PathBuf> {
+            self.repo_of(&self.token)
+        }
+
+        fn repo_of(&self, token: &str) -> Option<PathBuf> {
             self.tokens
                 .lock()
                 .unwrap()
-                .repo_of(&self.token)
+                .repo_of(token)
                 .map(Path::to_path_buf)
         }
+
+        /// `t1` starts a child in `cwd`; the child's token.
+        fn run_child(&self, cwd: &Path) -> String {
+            self.run_child_as(&self.token, cwd)
+        }
+
+        /// The pane holding `token` starts a child in `cwd`; the child's token.
+        fn run_child_as(&self, token: &str, cwd: &Path) -> String {
+            let response = call(
+                &self.socket,
+                token,
+                Call::Run {
+                    cwd: cwd.to_path_buf(),
+                    argv: vec!["sh".into()],
+                    name: None,
+                    pane: false,
+                    rm: false,
+                    outlive: false,
+                    wait: false,
+                },
+            );
+            assert!(response.error.is_none(), "{response:?}");
+            response.result.unwrap()["token"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        }
+    }
+
+    /// `mr.open` on `cwd` with `token`.
+    fn mr_open_as(app: &App, token: &str, cwd: &Path) -> Response {
+        call(
+            &app.socket,
+            token,
+            Call::MrOpen {
+                cwd: cwd.to_path_buf(),
+                title: None,
+                description: None,
+                draft: false,
+            },
+        )
     }
 
     fn unified(response: Response) -> DiffGetResult {
@@ -764,19 +842,75 @@ mod app {
         assert!(app.diff_get(&a).error.is_none());
     }
 
-    /// The window cannot say where the terminal started: the first request binds.
+    /// The window cannot say where the terminal started: the request is refused and binds
+    /// nothing, whatever folder it names.
     #[test]
-    fn unknown_spawn_folder_binds_the_first_request() {
+    fn unknown_spawn_folder_binds_nothing() {
         let app = start(|_| None);
         let a = repo(app.dir.path(), "hotel-vaulnaire-demo");
         let b = repo(app.dir.path(), "auberge-marnegrise-demo");
-        assert!(app.diff_get(&b).error.is_none());
-        let response = app.diff_get(&a);
+        for cwd in [&b, &a] {
+            let response = app.diff_get(cwd);
+            assert_eq!(code(&response), Some(ErrorCode::Internal), "{response:?}");
+        }
+        assert_eq!(app.bound_repo(), None);
+    }
+
+    /// A stale token from an old core still names `t1`, which a new core reused for this pane,
+    /// and its family is B's: the pane acts through the token it presented, A's, never through
+    /// the stale one an address lookup may find first.
+    #[test]
+    fn a_stale_token_on_a_reused_address_is_not_the_caller() {
+        let app = start(|dir| Some(repo(dir, "hotel-vaulnaire-demo")));
+        let a = app.dir.path().join("hotel-vaulnaire-demo");
+        let b = repo(app.dir.path(), "auberge-marnegrise-demo");
+        let file = app.dir.path().join(FILE);
+        // `!` sorts before any hex token: an address lookup finds the stale one first.
+        let stale = serde_json::json!({
+            "!stale": { "terminal": "t1", "repo": common_dir(&b) },
+            app.token.clone(): "t1",
+        });
+        std::fs::write(&file, serde_json::to_vec(&stale).unwrap()).unwrap();
+        *app.tokens.lock().unwrap() = Tokens::load(file);
+        assert!(app.diff_get(&a).error.is_none());
+        assert_eq!(app.bound_repo(), Some(common_dir(&a)));
+        let response = app.diff_get(&b);
         assert_eq!(
             code(&response),
             Some(ErrorCode::OutsideTask),
             "{response:?}"
         );
+        let child = app.run_child(&b);
+        assert_eq!(app.repo_of(&child), Some(common_dir(&a)));
+    }
+
+    /// A pane started in A renames A away, then names B: its spawn folder's repository cannot
+    /// be told, so the request is refused rather than binding B. A back in place, A binds.
+    #[test]
+    fn a_renamed_spawn_folder_binds_nothing() {
+        let app = start(|dir| Some(repo(dir, "hotel-vaulnaire-demo")));
+        let a = app.dir.path().join("hotel-vaulnaire-demo");
+        let moved = app.dir.path().join("hotel-vaulnaire-demo.bak");
+        let b = repo(app.dir.path(), "auberge-marnegrise-demo");
+        std::fs::rename(&a, &moved).unwrap();
+        for response in [app.diff_get(&b), app.mr_open(&b)] {
+            let error = response.error.expect("refused");
+            assert_eq!(error.code, ErrorCode::Internal);
+            assert!(
+                error.message.contains("could not be resolved"),
+                "{}",
+                error.message
+            );
+        }
+        assert_eq!(app.bound_repo(), None, "nothing bound");
+        std::fs::rename(&moved, &a).unwrap();
+        let response = app.diff_get(&b);
+        assert_eq!(
+            code(&response),
+            Some(ErrorCode::OutsideTask),
+            "{response:?}"
+        );
+        assert_eq!(app.bound_repo(), Some(common_dir(&a)));
     }
 
     #[test]
@@ -820,6 +954,257 @@ mod app {
             Some(ErrorCode::OutsideTask),
             "{response:?}"
         );
+    }
+
+    /// A pane bound to A starts a child in B: the child acts on A, as its caller does, so its
+    /// first request cannot bind B.
+    #[test]
+    fn a_child_inherits_its_caller_repository() {
+        let app = start(|dir| Some(repo(dir, "hotel-vaulnaire-demo")));
+        let a = app.dir.path().join("hotel-vaulnaire-demo");
+        let b = repo(app.dir.path(), "auberge-marnegrise-demo");
+        assert!(app.diff_get(&a).error.is_none());
+        let child = app.run_child(&b);
+        assert_eq!(app.repo_of(&child), Some(common_dir(&a)));
+        let response = mr_open_as(&app, &child, &b);
+        assert_eq!(
+            code(&response),
+            Some(ErrorCode::OutsideTask),
+            "{response:?}"
+        );
+        let response = call(&app.socket, &child, Call::DiffGet { cwd: b });
+        assert_eq!(
+            code(&response),
+            Some(ErrorCode::OutsideTask),
+            "{response:?}"
+        );
+        assert_eq!(app.repo_of(&child), Some(common_dir(&a)));
+    }
+
+    /// A caller not bound yet, spawned in A: its child acts on A, and so does the caller now,
+    /// as its own first request would have bound it.
+    #[test]
+    fn a_child_of_an_unbound_caller_gets_the_spawn_repository() {
+        let app = start(|dir| Some(repo(dir, "hotel-vaulnaire-demo")));
+        let a = app.dir.path().join("hotel-vaulnaire-demo");
+        let b = repo(app.dir.path(), "auberge-marnegrise-demo");
+        assert_eq!(app.bound_repo(), None);
+        let child = app.run_child(&b);
+        assert_eq!(app.repo_of(&child), Some(common_dir(&a)));
+        assert_eq!(app.bound_repo(), Some(common_dir(&a)));
+        let response = mr_open_as(&app, &child, &b);
+        assert_eq!(
+            code(&response),
+            Some(ErrorCode::OutsideTask),
+            "{response:?}"
+        );
+    }
+
+    /// A caller spawned outside any repository, nothing bound: its first child's `cwd` binds
+    /// the caller, as its own first request there would, and every later child shares that
+    /// repository, so its children cannot reach one repository each.
+    #[test]
+    fn children_of_a_caller_without_repository_share_the_first_one() {
+        let app = start(|dir| {
+            let home = dir.join("home");
+            std::fs::create_dir(&home).unwrap();
+            Some(home)
+        });
+        let a = repo(app.dir.path(), "hotel-vaulnaire-demo");
+        let b = repo(app.dir.path(), "auberge-marnegrise-demo");
+        let first = app.run_child(&a);
+        assert_eq!(app.repo_of(&first), Some(common_dir(&a)));
+        assert_eq!(
+            app.bound_repo(),
+            Some(common_dir(&a)),
+            "the caller is bound to A"
+        );
+        let second = app.run_child(&b);
+        assert_eq!(app.repo_of(&second), Some(common_dir(&a)));
+        let response = mr_open_as(&app, &second, &b);
+        assert_eq!(
+            code(&response),
+            Some(ErrorCode::OutsideTask),
+            "{response:?}"
+        );
+    }
+
+    /// Neither the caller's spawn folder nor the run's `cwd` is in a repository: the family
+    /// stays unbound, and the child's first request binds it for the caller too.
+    #[test]
+    fn a_child_outside_any_repository_binds_through_its_family() {
+        let app = start(|dir| {
+            let home = dir.join("home");
+            std::fs::create_dir(&home).unwrap();
+            Some(home)
+        });
+        let plain = app.dir.path().join("plain");
+        std::fs::create_dir(&plain).unwrap();
+        let child = app.run_child(&plain);
+        assert_eq!(app.repo_of(&child), None);
+        assert_eq!(app.bound_repo(), None, "the caller stays unbound");
+        let a = repo(app.dir.path(), "hotel-vaulnaire-demo");
+        let response = call(&app.socket, &child, Call::DiffGet { cwd: a.clone() });
+        assert!(response.error.is_none(), "{response:?}");
+        assert_eq!(app.bound_repo(), Some(common_dir(&a)), "the family is A's");
+    }
+
+    /// A root outside any repository starts C1 in a plain folder, then C2 in B, which binds
+    /// the family to B: C1, unbound until then, cannot bind A of its own, and nor can a child of
+    /// C1. A family reaches one repository.
+    #[test]
+    fn a_family_shares_one_repository() {
+        let app = start(|dir| {
+            let home = dir.join("home");
+            std::fs::create_dir(&home).unwrap();
+            Some(home)
+        });
+        let plain = app.dir.path().join("plain");
+        std::fs::create_dir(&plain).unwrap();
+        let a = repo(app.dir.path(), "hotel-vaulnaire-demo");
+        let b = repo(app.dir.path(), "auberge-marnegrise-demo");
+        let c1 = app.run_child(&plain);
+        let _c2 = app.run_child(&b);
+        assert_eq!(app.bound_repo(), Some(common_dir(&b)), "the family is B's");
+        let response = mr_open_as(&app, &c1, &a);
+        assert_eq!(
+            code(&response),
+            Some(ErrorCode::OutsideTask),
+            "{response:?}"
+        );
+        let response = call(&app.socket, &c1, Call::DiffGet { cwd: b.clone() });
+        assert!(response.error.is_none(), "{response:?}");
+
+        let grandchild = app.run_child_as(&c1, &a);
+        assert_eq!(app.repo_of(&grandchild), Some(common_dir(&b)));
+        let response = mr_open_as(&app, &grandchild, &a);
+        assert_eq!(
+            code(&response),
+            Some(ErrorCode::OutsideTask),
+            "{response:?}"
+        );
+        assert_eq!(app.bound_repo(), Some(common_dir(&b)));
+    }
+
+    /// A root outside any repository whose family `c1` bound A, closes: `c1` (an `outlive`
+    /// child) keeps acting on A, and only on A.
+    #[test]
+    fn a_family_outlives_its_root() {
+        let app = start(|dir| {
+            let home = dir.join("home");
+            std::fs::create_dir(&home).unwrap();
+            Some(home)
+        });
+        let a = repo(app.dir.path(), "hotel-vaulnaire-demo");
+        let b = repo(app.dir.path(), "auberge-marnegrise-demo");
+        let child = app.run_child(&a);
+        app.tokens.lock().unwrap().forget_terminal("t1");
+        assert_eq!(app.repo_of(&child), Some(common_dir(&a)));
+        let response = mr_open_as(&app, &child, &b);
+        assert_eq!(
+            code(&response),
+            Some(ErrorCode::OutsideTask),
+            "{response:?}"
+        );
+        let response = call(&app.socket, &app.token, Call::Hello);
+        assert_eq!(
+            code(&response),
+            Some(ErrorCode::Unauthorized),
+            "the root's token is no credential any more"
+        );
+        // A member still starts children, in the same family.
+        let grandchild = app.run_child_as(&child, &b);
+        assert_eq!(app.repo_of(&grandchild), Some(common_dir(&a)));
+    }
+
+    /// The root closes while its family is unbound: a member's first bind still binds the whole
+    /// family, so a sibling cannot bind another repository.
+    #[test]
+    fn a_family_without_its_root_binds_once() {
+        let app = start(|dir| {
+            let home = dir.join("home");
+            std::fs::create_dir(&home).unwrap();
+            Some(home)
+        });
+        let plain = app.dir.path().join("plain");
+        std::fs::create_dir(&plain).unwrap();
+        let a = repo(app.dir.path(), "hotel-vaulnaire-demo");
+        let b = repo(app.dir.path(), "auberge-marnegrise-demo");
+        let c1 = app.run_child(&plain);
+        let c2 = app.run_child(&plain);
+        app.tokens.lock().unwrap().forget_terminal("t1");
+        let response = call(&app.socket, &c1, Call::DiffGet { cwd: a.clone() });
+        assert!(response.error.is_none(), "{response:?}");
+        assert_eq!(app.repo_of(&c2), Some(common_dir(&a)));
+        let response = call(&app.socket, &c2, Call::DiffGet { cwd: b });
+        assert_eq!(
+            code(&response),
+            Some(ErrorCode::OutsideTask),
+            "{response:?}"
+        );
+    }
+
+    /// An unbound caller removed the folder it started in: git cannot say its repository, so
+    /// the run is refused rather than read as "no repository", which would let the run's `cwd`
+    /// choose it.
+    #[test]
+    fn a_run_of_a_caller_whose_folder_went_is_refused() {
+        let app = start(|dir| {
+            let home = dir.join("home");
+            std::fs::create_dir(&home).unwrap();
+            Some(home)
+        });
+        std::fs::remove_dir(app.dir.path().join("home")).unwrap();
+        let b = repo(app.dir.path(), "auberge-marnegrise-demo");
+        let response = call(
+            &app.socket,
+            &app.token,
+            Call::Run {
+                cwd: b,
+                argv: vec!["sh".into()],
+                name: None,
+                pane: false,
+                rm: false,
+                outlive: false,
+                wait: false,
+            },
+        );
+        let error = response.error.expect("refused");
+        assert_eq!(error.code, ErrorCode::Internal);
+        assert_eq!(app.bound_repo(), None, "the caller stays unbound");
+        let tokens = app.tokens.lock().unwrap();
+        assert_eq!(tokens.token_of_terminal(CHILD), None, "no child token");
+    }
+
+    /// The window cannot say where an unbound caller started: its repository is unknown, so
+    /// the run is refused rather than letting the child bind the repository of its `cwd`.
+    #[test]
+    fn a_run_of_a_caller_with_unknown_folder_is_refused() {
+        let app = start(|_| None);
+        let b = repo(app.dir.path(), "auberge-marnegrise-demo");
+        let response = call(
+            &app.socket,
+            &app.token,
+            Call::Run {
+                cwd: b,
+                argv: vec!["sh".into()],
+                name: None,
+                pane: false,
+                rm: false,
+                outlive: false,
+                wait: false,
+            },
+        );
+        let error = response.error.expect("refused");
+        assert_eq!(error.code, ErrorCode::Internal);
+        assert!(
+            error.message.contains("repository could not be resolved"),
+            "{}",
+            error.message
+        );
+        assert_eq!(app.bound_repo(), None, "the caller stays unbound");
+        let tokens = app.tokens.lock().unwrap();
+        assert_eq!(tokens.token_of_terminal(CHILD), None, "no child token");
     }
 
     #[test]

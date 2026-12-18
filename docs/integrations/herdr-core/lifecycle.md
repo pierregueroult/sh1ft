@@ -104,12 +104,16 @@ and others read `XDG_CONFIG_HOME`: to check before setting them.
 - A call naming a folder (`diff.show`, `diff.get`, `mr.open`; the command sends its own working
   folder, absolute) acts only on that folder's repository when it is the one bound to the
   token (`api::handlers::task_for`), else `outside_task`; any worktree of it is the same
-  repository. The binding is the repository of the terminal's spawn folder (`TerminalInfo.cwd`
+  repository. The handler acts through the token the request presented (`Caller::Terminal`
+  carries it), never a lookup by address: a token from an old core may still name an
+  address a new core gave again. The binding is the repository of the terminal's spawn folder (`TerminalInfo.cwd`
   from `terminal.list`, asked by the window; never `foreground.cwd`, which is the command
   itself when it runs; read with `sh1ft_git::common_dir`, so a detached HEAD there still
-  binds), else, when that folder is in no repository (a shell opened in `$HOME`)
-  or the window cannot say within 5 s, the repository of the first request that names one.
-  Outside a repository: `not_in_repo`; on a detached HEAD: `detached_head`. A call that runs
+  binds), else, when git says that folder is in no repository (a shell opened in `$HOME`),
+  the repository of the first request that names one. When the spawn folder cannot be told
+  (the window cannot say within 5 s, the folder is gone or renamed, git refuses it), the
+  request is refused, `internal` "this pane's repository could not be resolved: try again",
+  and binds nothing. Outside a repository: `not_in_repo`; on a detached HEAD: `detached_head`. A call that runs
   git answers `internal` "git did not answer in 30 seconds" past that deadline; the git process
   already started still runs to its end on the blocking pool. `mr.open` has 120 s (its push runs
   pre-push hooks), one at a time per work tree (`busy`); see [forge.md](../forge.md).
@@ -128,6 +132,19 @@ and others read `XDG_CONFIG_HOME`: to check before setting them.
   came since the run started, the core's truth then, or the window has reconnected), so a call naming the child right after the answer finds it. With
   `pane`, a child whose `created` came first opens beside the caller at once. A run whose wait fails
   still answers with the child, `wait` null: the caller can `child.wait` it again.
+  A pane and its children (theirs included) are one family with one repository, kept in a
+  family record keyed by the root's token (`api::tokens`, persisted with the tokens); each
+  child's token names it, every read and bind of a member goes to it, and the first repository
+  any member binds is the family's. The record outlives the root pane (its token is then no
+  credential) while a member lives, so an `outlive` child keeps its access, and goes with the
+  last member. So a child's `cwd` never chooses the repository its calls act on. A
+  run in a family not bound yet binds it first to the caller's spawn folder's repository, or
+  when that is in no repository the run `cwd`'s, as the caller's own first request would;
+  neither in one leaves it unbound until a member's first request. A member whose family
+  record is missing (a damaged file) is refused (`unauthorized`), never bound alone. A run whose caller's folder
+  is unknown (the window or git cannot say within 5 s, looked up before the run's own
+  deadline) is refused, `internal`. "In no repository" is only git's own answer for an existing
+  folder (`sh1ft_git::common_dir`); a missing folder or any other git refusal is unknown.
   `wait` (and `run` with `wait`) asks `terminal.wait` with a 170 s check-in (`working: true`
   then), within 180 s; the rest within 10 s, else `internal`. A finished child is still read
   and waited on (at once); `send` and `interrupt` refuse it (`bad_request`), `stop` succeeds

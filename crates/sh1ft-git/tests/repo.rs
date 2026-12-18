@@ -170,6 +170,35 @@ fn common_dir_works_on_detached_head() {
     assert_eq!(sh1ft_git::common_dir(tmp.path()), Err(GitError::NotInRepo));
 }
 
+/// Only a folder git positively says is in no repository is `NotInRepo`: a missing one, a file,
+/// or a folder inside `.git` (no work tree) is a failure, never "no repository".
+#[test]
+fn common_dir_tells_no_repository_from_a_failure() {
+    let tmp = TempDir::new().unwrap();
+    let plain = tmp.path().join("plain");
+    std::fs::create_dir(&plain).unwrap();
+    assert_eq!(sh1ft_git::common_dir(&plain), Err(GitError::NotInRepo));
+    let missing = tmp.path().join("gone");
+    assert!(
+        matches!(sh1ft_git::common_dir(&missing), Err(GitError::Failed(_))),
+        "a missing folder"
+    );
+    let file = tmp.path().join("rooms.txt");
+    std::fs::write(&file, "Chambre 11\n").unwrap();
+    assert!(
+        matches!(sh1ft_git::common_dir(&file), Err(GitError::Failed(_))),
+        "a file"
+    );
+    let repo = Repo::new(&[("a.txt", "a\n")]);
+    assert!(
+        matches!(
+            sh1ft_git::common_dir(&repo.path.join(".git")),
+            Err(GitError::Failed(_))
+        ),
+        "inside .git, no work tree"
+    );
+}
+
 #[test]
 fn worktree_is_same_repository() {
     let repo = Repo::new(&[("a.txt", "a\n")]);

@@ -1416,7 +1416,7 @@ fn each_pane_gets_its_api_token(cx: &mut TestAppContext) {
     // quit's clear drops it.
     cx.update(|_, cx| {
         let issued = cx.global::<ApiTokens>().issue();
-        issued.bind("t-without-pane").unwrap();
+        issued.bind("t-without-pane", None).unwrap();
     });
     assert!(token_of(&file, "t-without-pane").is_some());
     cx.dispatch_action(Quit);

@@ -146,7 +146,7 @@ mod tests {
         let bin = tmp.path().join("bin");
         assert!(vars["PATH"].starts_with(&format!("{}:", bin.display())));
         let token = issued.token.clone();
-        issued.bind("t1").unwrap();
+        issued.bind("t1", None).unwrap();
         assert_eq!(tokens.lock().terminal_of(&token), Some("t1"));
     }
 
