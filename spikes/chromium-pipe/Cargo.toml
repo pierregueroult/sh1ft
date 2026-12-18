@@ -1,0 +1,13 @@
+[package]
+name = "chromium-pipe"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "Throwaway spike: ungoogled-chromium driven over a CDP pipe, its screencast painted in GPUI"
+
+[dependencies]
+gpui = "=0.2.2"
+image = { version = "0.25", default-features = false, features = ["jpeg"] }
+libc = "0.2"
+serde_json = "1"
+smol = "2"

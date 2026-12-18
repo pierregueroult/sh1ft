@@ -18,7 +18,7 @@
 - Apple Silicon only for the browser; no x64 Chromium shipped. Chrome for Testing and Playwright's browsers are never downloaded by the build nor embedded, not even for development: we develop on the shipped binary.
 - No tokio. CDP client in house on `smol`. `chromiumoxide` is not used.
 - Each new crate dependency is asked of the owner first (Task 2 gate lists them); nothing else is added.
-- No TCP debugging port, ever: `--remote-debugging-port` is never passed. `--user-data-dir` always passed. Flags: `--headless`, `--remote-debugging-pipe`, `--use-mock-keychain`, `--no-first-run`, `--no-default-browser-check`; never `--no-sandbox`, never `--ignore-certificate-errors`.
+- No TCP debugging port, ever: `--remote-debugging-port` is never passed. `--user-data-dir` always passed. Flags: `--headless`, `--remote-debugging-pipe`, `--use-mock-keychain`, `--no-first-run`, `--no-default-browser-check`, `--force-device-scale-factor=2` (Retina, approved at the Task 2 gate); never `--no-sandbox`, never `--ignore-certificate-errors`.
 - Certificate errors accepted only for the exact hosts `localhost`, `127.0.0.1`, `::1`, redirections included; no suffix match, no `*.localhost`.
 - `browser.*` calls never use `Handler::caller_family`: the caller's task is resolved by the window from the token's terminal (its tab, or its root ancestor's tab for a child on no layout), never from a `cwd` or anything the command sends. A pane only ever reaches its own task's browser.
 - Profile folder `<run folder>/browser/<task key>/profile`, mode 0700; files `<run folder>/browser/<task key>/files/`. A normal end deletes the profile, a crash keeps it.
@@ -60,12 +60,12 @@ Throwaway crate, never product code (AGENTS.md "Spikes under `spikes/` are throw
 - [ ] **Step 2: Pipe.** `main.rs` starts `Chromium.app/Contents/MacOS/Chromium --headless --remote-debugging-pipe --user-data-dir=<tmp> --use-mock-keychain --no-first-run --no-default-browser-check about:blank` with fd 3 (Chromium reads) and fd 4 (Chromium writes) set through `std::os::unix::process::CommandExt::pre_exec` + `libc::dup2` (spike only), sends `Browser.getVersion`, prints the reply. Expected: a reply with `product`; `lsof -p <pid> -i` shows no TCP listener.
 - [ ] **Step 3: Target and screencast.** `Target.setAutoAttach {autoAttach:true, waitForDebuggerOnStart:false, flatten:true}`, `Target.createTarget`, `Page.navigate` to a local page with a CSS animation, `Page.startScreencast {format:"jpeg", quality:Q, maxWidth, maxHeight}`, ack each frame with `Page.screencastFrameAck`. Paint each frame in a GPUI window as one `RenderImage`, `cx.drop_image` the previous. Measure `fps_moving` for Q in 60, 75, 85 at 1280x800 and at the pane size 900x560.
 - [ ] **Step 4: Decode.** Decode JPEG with `image::load_from_memory_with_format(.., ImageFormat::Jpeg)` (already compiled through GPUI) off the UI thread, swap to BGRA as `repos/gpui/src/elements/img.rs:681-692` does. Record decode time per frame. Expected: under 8 ms at 1280x800 on this machine, else note it.
-- [ ] **Step 5: Leak.** Run the moving page 5 minutes at 30 fps; sample the spike's RSS every 10 s. Expected: growth under 50 MB (spec). Then once without `drop_image` to confirm the ~120 MB/s growth the spec predicts.
+- [ ] **Step 5: Leak.** Run the moving page 5 minutes at 30 fps; sample the spike's physical footprint (`proc_pid_rusage`) every 10 s. Expected: growth under 50 MB (spec). Then once without `drop_image` to confirm the ~120 MB/s growth the spec predicts.
 - [ ] **Step 6: Input and latency.** Click from the GPUI window through `Input.dispatchMouseEvent` (mapped from window to page coordinates), wheel, `Input.dispatchKeyEvent` and `Input.insertText` into an `<input>`; time from mouse down to the first screencast frame showing the change. Expected: `click_to_pixel_ms` under 100.
 - [ ] **Step 7: Emulation and rendering.** `Emulation.setDeviceMetricsOverride {width:1280,height:800,deviceScaleFactor:2,mobile:false}`, `Page.captureScreenshot` (with and without `captureBeyondViewport`), then a real app (any local Vite or Next dev server from the owner's projects, read only) loads and paints. Note anything that renders differently from Chrome.
 - [ ] **Step 8: Certificates.** Find a CDP mechanism that accepts a certificate error per request by exact host. Try in order: `Security.setOverrideCertificateErrors` + `Security.certificateError` (deprecated, may be gone), `Fetch.enable` with `handleAuthRequests` (does not cover TLS), `Security.setIgnoreCertificateErrors` scoped to a browser context created per host. Record what works on the pinned release; if none can say "this host only", write that down: Task 2 escalates it to the owner.
 - [ ] **Step 9: Events.** Check each event of the spec's "Facts this design rests on", CDP events line, against https://chromedevtools.github.io/devtools-protocol/ and observe `Runtime.consoleAPICalled`, `Runtime.exceptionThrown`, `Network.loadingFailed` once each on a fixture page.
-- [ ] **Step 10: Memory.** RSS of the whole process tree (`ps -o rss= -g`) with 1, 4 and 8 browsers, each with one tab on the same local page, after 30 s.
+- [ ] **Step 10: Memory.** Physical footprint (`proc_pid_rusage`) of the whole process tree with 1, 4 and 8 browsers, each with one tab on the same local page, after 30 s.
 - [ ] **Step 11: Bundle and second Mac.** Copy the app under a test bundle `Contents/Helpers/Chromium.app`, `xattr -cr`, sign inside-out (frameworks and helpers first, then the app) with an ad-hoc identity and with the entitlements of Chromium's `chrome/installer/mac/signing` scripts (helpers: renderer, GPU, plugin, alerts), without `disable-library-validation` unless a launch fails without it. Build a dmg, copy it to a second Mac, open with Gatekeeper on. Record `app_mb`, `dmg_delta_mb` (compare `cargo xtask dmg` with and without), `entitlements`, `second_mac`. If `dmg_delta_mb` > 250, say so in the results in bold.
 - [ ] **Step 12: Write `docs/spikes/03-chromium-pipe.md`** with the results table and lessons; update `docs/risks.md` with a row "Embedded Chromium" (size, memory, signing, page content untrusted).
 - [ ] **Step 13: Commit** `docs(runtime): record the chromium pipe spike` (the spike crate stays in `spikes/` like the others).
@@ -124,6 +124,7 @@ Throwaway crate, never product code (AGENTS.md "Spikes under `spikes/` are throw
   - `frames_split_on_nul`: a reader fed `{"id":1}\0{"method":"X"}\0{"id` yields two messages and keeps the tail.
   - `a_reply_wakes_its_caller_only`: two calls in flight, replies out of order, each gets its own.
   - `a_closed_pipe_fails_every_pending_call`.
+  - `chromium_gets_a_cleared_environment`: the child's environment holds only `HOME`, `PATH`, `TMPDIR`, `LANG` (check with `ps eww` on the child pid, filtered on `SH1FT_` and `HC_` names, never printing the whole environment).
   - `args_never_open_a_port`: `args(p)` contains `--remote-debugging-pipe`, `--user-data-dir=<p>`, and no item starts with `--remote-debugging-port`, `--no-sandbox`, `--ignore-certificate-errors`.
   - `tests/pipe.rs`: `chromium_answers_on_the_pipe` (`Browser.getVersion` has `product`); `no_tcp_listener` (`lsof -a -p <pid> -iTCP -sTCP:LISTEN` prints nothing for the whole process group); `dropping_cdp_ends_chromium` (after drop, `pgrep -f <profile>` empty within 5 s); `a_killed_chromium_fails_the_call_in_flight` (kill -9 during a `Runtime.evaluate` of a 10 s promise: `Closed`).
 - [ ] **Step 2: Run** `cargo test -p sh1ft-browser` - Expected: FAIL.
@@ -141,7 +142,7 @@ Throwaway crate, never product code (AGENTS.md "Spikes under `spikes/` are throw
 - Consumes: `Cdp` (Task 4).
 - Produces:
   - `Viewport { width: u32, height: u32, scale: f64 }`, `Viewport::DEFAULT` = 1280, 800, 2.0
-  - `Browser::start(exe: &Path, profile: &Path, viewport: Viewport) -> Result<Browser, BrowserError>`: launches, `Target.setAutoAttach` with `flatten: true`, opens one page, applies the viewport, installs the certificate rule.
+  - `Browser::start(exe: &Path, profile: &Path, viewport: Viewport) -> Result<Browser, BrowserError>`: launches, `Target.setAutoAttach` with `flatten: true`, opens one page, applies the viewport, installs the certificate rule per page session, on each attach (`Security.enable`, then `Security.setOverrideCertificateErrors`; spike 03 saw the browser session refuse it).
   - `Browser::page(&self) -> &Page`, `Browser::cdp(&self) -> &Cdp`, `Browser::close(&self)` (marks the browser closed so every call in flight or to come answers `Closed` at once, sends `Browser.close`, waits for the child, 5 s then kill). It takes `&self` because the window shares the browser as `Arc<Browser>` (Task 9) while calls wait on it.
   - `PageInfo { url: String, title: String }`
   - `Page::goto(&self, url: &str, timeout: Duration) -> Result<PageInfo, BrowserError>`: retries `net::ERR_CONNECTION_REFUSED` (the `errorText` of `Page.navigate`) every 250 ms for up to 30 s or `timeout` if longer, then waits for `Page.loadEventFired` within `timeout`.
@@ -284,10 +285,11 @@ The spec names profiles and leaves by task, and "a crash keeps the profile" need
   - Pane display comes with Task 11, which makes `open` show it.
   - CLI timeout per call: `timeout_ms` (default 10 000) + 30 000 for `open`/`goto`, + 5 000 margin. Output: `Page: <url> - <title>`, then `File: <path>` when a file was written, then `Browser restarted (cookies kept, tabs lost)` when `restarted`. `sh1ft browser help` prints the step 1 reference without calling the app.
 - [ ] **Step 1: Write the failing tests**
-  - `wire.rs`: one round trip per `BrowserCommand` against fixed JSON; the three new codes serialize as above.
+  - `wire.rs`: one round trip per `BrowserCommand` against fixed JSON; the two new codes serialize as above.
   - `args.rs`: `browser_goto_takes_a_url`; `browser_screenshot_flags` (`--full-page --filename shot.png` -> absolute path under the current folder); `intent_and_timeout_parse_on_every_command`; `browser_without_command_is_a_usage_error`.
   - `output.rs`: `a_browser_answer_prints_page_then_file`; `a_restart_is_said`.
   - `handlers.rs`: `browser_calls_from_the_owner_are_refused`; `a_browser_call_goes_to_the_window_with_the_caller`.
+  - `a_screenshot_goes_to_the_task_files_folder_by_default` (path under `<run>/browser/<key>/files/`, not the cwd).
   - `tests/api.rs`: `a_pane_drives_its_tasks_browser` (open a local fixture, `Page:` line with its title); `two_tasks_get_two_browsers` (two tasks' panes open, each sees only its own URL in `--json`); `an_owner_in_control_refuses_goto` (`set_control(Owner)` through the window, `goto` exits 1 with `owner_has_control`, `screenshot` exits 0).
   - `command.rs`: `browser_help_needs_no_app` (no socket: exits 0 and lists the eight commands).
 - [ ] **Step 2: Run** `cargo test -p sh1ft-api -p sh1ft-cli -p sh1ft` - Expected: FAIL.
@@ -317,11 +319,11 @@ The spec names profiles and leaves by task, and "a crash keeps the profile" need
 - [ ] **Step 1: Write the failing tests**
   - `browser/mod.rs`: `a_wide_frame_letterboxes_top_and_bottom`; `a_click_maps_back_through_the_scale` (frame 1280x800 in a 640x600 pane: pane point at the frame's center maps to (640, 400)); `a_click_in_the_bars_is_outside`.
   - `workspace.rs`: `browser_leaf_not_saved`; `browser_leaf_skipped_by_pane_lookup` (as the two diff tests).
-  - `tests/window.rs`: `open_shows_the_pane_beside_without_focus`; `a_minimized_pane_stops_the_screencast` (no frame in 1 s after minimize); `a_task_not_shown_stops_the_screencast` (select another task: no frame in 1 s; the window not active counts as shown, hidden or minimized window as not); `closing_the_pane_keeps_the_browser_on_the_shelf`; `only_one_frame_image_lives` (paint 50 frames: the view's live image count is 1).
+  - `tests/window.rs`: `open_shows_the_pane_beside_without_focus`; `a_minimized_pane_stops_the_screencast` (no frame in 1 s after minimize); `a_task_not_shown_stops_the_screencast` (select another task: no frame in 1 s; the window not active counts as shown, hidden or minimized window as not); `closing_the_pane_keeps_the_browser_on_the_shelf`; `only_one_frame_image_lives` (paint 50 frames: the view's live image count is 1); `resizing_the_pane_never_resizes_the_page` (`window.innerWidth` stays 1280 after the pane shrinks); `the_shelf_keeps_a_chip_for_a_live_browser`.
 - [ ] **Step 2: Run** - Expected: FAIL.
 - [ ] **Step 3: Implement.**
 - [ ] **Step 4: Run** - Expected: PASS.
-- [ ] **Step 5: Leak check in the bundle**: `cargo xtask bundle`, relaunch sh1ft, open the spike's animated fixture from a pane, sample sh1ft's RSS every 10 s for 5 minutes. Expected: growth under 50 MB.
+- [ ] **Step 5: Leak check in the bundle**: `cargo xtask bundle`, relaunch sh1ft, open the spike's animated fixture from a pane, sample sh1ft's physical footprint (`proc_pid_rusage`) every 10 s for 5 minutes. Expected: growth under 50 MB.
 - [ ] **Step 6: Commit** `feat(ui): show the task browser as a pane`
 
 ### Task 12: The look: cursor, target, spotlight, intent, history, control, chips, thumbnail
