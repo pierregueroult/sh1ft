@@ -2,6 +2,7 @@
 //! bottom, one row per task.
 
 use std::path::PathBuf;
+use std::time::Duration;
 
 use gpui::{
     AnyElement, BoxShadow, Context, FontWeight, IntoElement, ParentElement, SharedString, Styled,
@@ -12,13 +13,16 @@ use super::{
     ATTENTION, HEADER_PAD_X, RowBounds, SETTLED, SHELLS, SidebarMotion, WORKING, folding, header,
     header_row, icon, is_open, opens_by_default,
 };
+use crate::diff::review::sanitize;
 use crate::keymap::KeymapView;
 use crate::layout::Rect;
 use crate::panes::{Ghost, RowDrag};
-use crate::sections::{self, AgentIcon, RowState, TaskRow, TaskSections};
+use crate::sections::{
+    self, AgentIcon, Chip, ChipState, RowState, TaskChildren, TaskRow, TaskSections,
+};
 use crate::theme::{self, Chrome, KbdSize};
 use crate::window::WorkspaceWindow;
-use crate::workspace::{SidebarPrefs, Workspace};
+use crate::workspace::{Pane, SidebarPrefs, Workspace, display_title};
 
 /// A row's padding above and below; its sides take `theme::ROW_INSET`.
 const ROW_PAD_Y: f32 = 8.;
@@ -30,8 +34,24 @@ const TILE: f32 = 24.;
 const TILE_ICON: f32 = 14.;
 /// The space between a section's rows.
 const ROWS_GAP: f32 = 2.;
-/// A task row's height before one is measured.
+/// A task row's height before it is measured, children block left out.
 const ROW_GUESS: f32 = 64.;
+
+/// The child agents a row lists before it folds the rest into `+ N more`.
+const AGENT_LINES: usize = 3;
+/// What the row's lines leave of the sidebar's width: its insets, the row's, the tile and the
+/// gap beside it.
+const LINES_INSET: f32 = 2. * theme::SIDEBAR_INSET + 2. * theme::ROW_INSET + TILE + ROW_GAP;
+/// A chip, as its width is told before drawing: its padding on each side, its glyph with the
+/// gap after it (one [`CHIP_GAP`]), each character of its label at the small text's average advance, the gap
+/// between two chips, and the `+N` that ends a folded line.
+const CHIP_PAD_X: f32 = 5.;
+const CHIP_GLYPH: f32 = 12.;
+const CHIP_CHAR: f32 = 6.;
+const CHIP_GAP: f32 = 4.;
+const CHIP_MORE: f32 = 28.;
+/// A chip's label past this many characters is cut short.
+const CHIP_LABEL_MAX: usize = 16;
 
 /// The sections in drawn order: key, label, their tasks.
 fn sections(s: &TaskSections) -> [(&'static str, &'static str, &[u64]); 4] {
@@ -85,29 +105,38 @@ pub(crate) fn drawn(ws: &Workspace, open: &SidebarPrefs) -> Vec<u64> {
 
 /// The top list and the bottom list, each one element per section: its header and rows; the
 /// rows show their key caps when `caps`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the sidebar's inputs, each read once"
+)]
 pub(super) fn tasks(
     ws: &Workspace,
     open: &SidebarPrefs,
     keymap: &KeymapView,
     caps: bool,
+    width: f32,
     motion: &SidebarMotion,
     c: &Chrome,
     cx: &mut Context<WorkspaceWindow>,
 ) -> (Vec<AnyElement>, Vec<AnyElement>) {
     let rows_measured = &motion.rows;
-    // Rows share one height: a measured one sizes a fold, else a close guess.
-    let row_h = rows_measured
-        .borrow()
-        .values()
-        .next()
-        .map_or(ROW_GUESS, |r| r.h);
+    // A row's children block makes rows differ in height: a fold sums each row's own measured
+    // height, and guesses only for a row not measured yet.
+    let row_h = |id: u64| {
+        rows_measured
+            .borrow()
+            .get(&id)
+            .map_or(ROW_GUESS, |r| r.h)
+    };
     let home = std::env::var_os("HOME").map(PathBuf::from);
     let now = crate::workspace::now_ms();
     let mono = cx
         .try_global::<sh1ft_term::Appearance>()
         .map(|a| a.font_family.clone());
     let (mut top, mut bottom) = (Vec::new(), Vec::new());
-    for (key, label, ids) in sections(&sections::task_sections(ws)) {
+    // Read once for every row: asking per task walks every terminal each time.
+    let children = ws.children_by_task();
+    for (key, label, ids) in sections(&sections::task_sections_in(ws, &children)) {
         if !listed(key, ids) {
             continue;
         }
@@ -131,11 +160,13 @@ pub(super) fn tasks(
             items.push(empty_line(key, text, c).into_any_element());
         }
         let mut rows = Vec::new();
+        let mut full = 0.;
         for &id in ids.iter().filter(|_| shown || fold.is_some()) {
             let Some(tab) = ws.tabs.iter().find(|t| t.id == id) else {
                 continue;
             };
-            let mut row = sections::task_row(ws, tab, now, home.as_deref(), keymap);
+            let kids = sections::kids(&children, tab);
+            let mut row = sections::task_row_in(ws, tab, kids, now, home.as_deref(), keymap);
             if !caps {
                 row.key = None;
             }
@@ -145,15 +176,17 @@ pub(super) fn tasks(
                 .map(|p| p.address.clone());
             let measure = rows_measured.clone();
             let selected = ws.selected == Some(id);
+            let family = sections::task_children(kids);
+            let under = children_block(&family, now, width, c, cx);
+            full += row_h(id);
             rows.push(
-                task_row(id, row, selected, done, mono.clone(), c, cx)
+                task_row(id, row, selected, done, under, mono.clone(), c, cx)
                     .child(measured(id, measure))
                     .into_any_element(),
             );
         }
         if fold.is_some() && !rows.is_empty() {
-            let n = rows.len() as f32;
-            let full = n * row_h + (n - 1.) * ROWS_GAP;
+            let full = full + (rows.len() - 1) as f32 * ROWS_GAP;
             items.push(
                 div()
                     .flex_none()
@@ -201,11 +234,16 @@ fn empty_line(key: &'static str, text: &'static str, c: &Chrome) -> impl IntoEle
 
 /// A task's row: its agent's tile on the left; then its project, state and key; its title; where
 /// it works and one fact.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "a row's parts, each read once by the caller's loop"
+)]
 fn task_row(
     id: u64,
     row: TaskRow,
     selected: bool,
     done: Option<String>,
+    children: Option<AnyElement>,
     mono: Option<SharedString>,
     c: &Chrome,
     cx: &mut Context<WorkspaceWindow>,
@@ -297,7 +335,8 @@ fn task_row(
                         .child(place(row.place, mono))
                         .children(row.fact.map(|fact| div().flex_none().child(fact)))
                         .children(done.map(|address| diff_control(address, id, c, cx))),
-                ),
+                )
+                .children(children),
         )
 }
 
@@ -317,6 +356,274 @@ fn measured(id: u64, rows: RowBounds) -> impl IntoElement {
     )
     .absolute()
     .size_full()
+}
+
+/// What a row lists of its children under its lines, in order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum ChildLine {
+    /// A live child agent's line, by its address.
+    Agent(String),
+    /// The live child agents past [`AGENT_LINES`].
+    More(usize),
+    /// The child agents whose program ended.
+    Done(usize),
+}
+
+/// The lines a row lists for its child agents: the most urgent [`AGENT_LINES`], then how many
+/// more live ones, then how many ended.
+pub(super) fn child_lines(children: &TaskChildren) -> Vec<ChildLine> {
+    let mut out: Vec<ChildLine> = children
+        .agents
+        .iter()
+        .take(AGENT_LINES)
+        .map(|p| ChildLine::Agent(p.address.clone()))
+        .collect();
+    let more = children.agents.len().saturating_sub(AGENT_LINES);
+    if more > 0 {
+        out.push(ChildLine::More(more));
+    }
+    if children.done > 0 {
+        out.push(ChildLine::Done(children.done));
+    }
+    out
+}
+
+/// A label from the terminal (a title, a program's name) on one line: without its control
+/// characters, a tab read as a space.
+fn clean(label: &str) -> String {
+    sanitize(label).replace('\t', " ")
+}
+
+/// A chip's label as drawn: [`clean`], cut short past [`CHIP_LABEL_MAX`] characters.
+fn chip_label(label: &str) -> String {
+    let label = clean(label);
+    match label.char_indices().nth(CHIP_LABEL_MAX) {
+        Some((cut, _)) => format!("{}…", &label[..cut]),
+        None => label,
+    }
+}
+
+fn chip_width(chip: &Chip) -> f32 {
+    let chars = chip_label(&chip.label).chars().count() as f32;
+    2. * CHIP_PAD_X + CHIP_GLYPH + chars * CHIP_CHAR
+}
+
+/// How many of `chips` fit on one line in a sidebar `width` wide, and how many fold into the
+/// `+N` that ends it.
+pub(super) fn chips_shown(chips: &[Chip], width: f32) -> (usize, usize) {
+    let room = width - LINES_INSET;
+    let widths: Vec<f32> = chips.iter().map(chip_width).collect();
+    let gaps = CHIP_GAP * widths.len().saturating_sub(1) as f32;
+    if widths.iter().sum::<f32>() + gaps <= room {
+        return (chips.len(), 0);
+    }
+    let mut used = CHIP_MORE;
+    let mut shown = 0;
+    for w in widths {
+        used += CHIP_GAP + w;
+        if used > room {
+            break;
+        }
+        shown += 1;
+    }
+    (shown, chips.len() - shown)
+}
+
+/// A child agent's line, as drawn: `<agent> · <title>` on the left, `<state> <age>` on the
+/// right, in the attention colour while it waits.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct AgentLine {
+    pub name: String,
+    pub state: String,
+    pub waiting: bool,
+}
+
+pub(super) fn agent_line(pane: &Pane, now_ms: u64) -> AgentLine {
+    let status = pane.status.as_ref();
+    let agent = status
+        .map(|s| s.app.as_str())
+        .or(pane.program.as_deref())
+        .map(sections::agent_name)
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| "Agent".into());
+    let title = status
+        .map(|s| s.title.clone())
+        .filter(|t| !t.is_empty())
+        .unwrap_or_else(|| display_title(pane, None));
+    let age = pane
+        .since
+        .map(|since| sections::age(Duration::from_millis(now_ms.saturating_sub(since))));
+    let state = [status.map(sections::state_label), age]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(" ");
+    AgentLine {
+        name: clean(&format!("{agent} · {title}")),
+        state,
+        waiting: sections::hidden_child_waits(pane),
+    }
+}
+
+/// What a row shows under its lines for its children no pane shows: its agent lines, then one
+/// line of chips for its commands. None without any.
+fn children_block(
+    children: &TaskChildren,
+    now_ms: u64,
+    width: f32,
+    c: &Chrome,
+    cx: &mut Context<WorkspaceWindow>,
+) -> Option<AnyElement> {
+    let lines = child_lines(children);
+    if lines.is_empty() && children.commands.is_empty() {
+        return None;
+    }
+    let mut items: Vec<AnyElement> = Vec::new();
+    for line in lines {
+        items.push(match line {
+            ChildLine::Agent(address) => {
+                let Some(pane) = children.agents.iter().find(|p| p.address == address) else {
+                    continue;
+                };
+                agent_row(pane, now_ms, c, cx).into_any_element()
+            }
+            ChildLine::More(n) => {
+                // A click opens the first agent the lines left out.
+                let first = children.agents.get(AGENT_LINES).map(|p| p.address.clone());
+                fold_line("child-more", format!("+ {n} more"), first, c, cx).into_any_element()
+            }
+            ChildLine::Done(n) => {
+                fold_line("child-done", format!("+ {n} done"), None, c, cx).into_any_element()
+            }
+        });
+    }
+    if !children.commands.is_empty() {
+        items.push(chip_line(&children.commands, width, c, cx).into_any_element());
+    }
+    Some(
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(LINE_GAP))
+            .text_size(px(theme::TEXT_XS))
+            .text_color(c.muted)
+            .children(items)
+            .into_any_element(),
+    )
+}
+
+/// A click that opens child `address` beside its parent, and leaves the row's own click alone.
+fn opens_child(
+    address: String,
+    cx: &mut Context<WorkspaceWindow>,
+) -> impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static {
+    cx.listener(move |w, _, window, cx| {
+        cx.stop_propagation();
+        w.open_child(&address, window, cx);
+    })
+}
+
+/// `↳ <agent> · <title>`, then its state and age.
+fn agent_row(
+    pane: &Pane,
+    now_ms: u64,
+    c: &Chrome,
+    cx: &mut Context<WorkspaceWindow>,
+) -> impl IntoElement {
+    let line_text = agent_line(pane, now_ms);
+    let state_color = if line_text.waiting {
+        c.attention
+    } else {
+        c.muted
+    };
+    let hover = c.hover;
+    line()
+        .id(SharedString::from(format!("child:{}", pane.address)))
+        .px(px(4.))
+        .rounded(px(4.))
+        .hover(move |s| s.bg(hover))
+        .cursor_pointer()
+        .on_click(opens_child(pane.address.clone(), cx))
+        .child(div().flex_none().child("↳"))
+        .child(text(line_text.name).text_color(c.text))
+        .when(!line_text.state.is_empty(), |l| {
+            l.child(
+                div()
+                    .flex_none()
+                    .text_color(state_color)
+                    .child(line_text.state),
+            )
+        })
+}
+
+/// `+ N more`, opening `opens` on a click, or `+ N done`.
+fn fold_line(
+    id: &'static str,
+    label: String,
+    opens: Option<String>,
+    c: &Chrome,
+    cx: &mut Context<WorkspaceWindow>,
+) -> impl IntoElement {
+    let hover = c.hover;
+    let line = line().id(id).px(px(4.)).rounded(px(4.)).child(label);
+    match opens {
+        Some(address) => line
+            .hover(move |s| s.bg(hover))
+            .cursor_pointer()
+            .on_click(opens_child(address, cx)),
+        None => line,
+    }
+}
+
+/// One line of chips, `●` running, `✓` succeeded, `✗` failed, then `+N` past what fits.
+fn chip_line(
+    chips: &[Chip],
+    width: f32,
+    c: &Chrome,
+    cx: &mut Context<WorkspaceWindow>,
+) -> impl IntoElement {
+    let (shown, more) = chips_shown(chips, width);
+    let drawn: Vec<AnyElement> = chips
+        .iter()
+        .take(shown)
+        .map(|chip| command_chip(chip, c, cx).into_any_element())
+        .collect();
+    line()
+        .gap(px(CHIP_GAP))
+        .overflow_hidden()
+        .children(drawn)
+        .when(more > 0, |l| {
+            l.child(div().flex_none().child(format!("+{more}")))
+        })
+}
+
+fn command_chip(chip: &Chip, c: &Chrome, cx: &mut Context<WorkspaceWindow>) -> impl IntoElement {
+    let (glyph, color) = match chip.state {
+        ChipState::Running => ("●", c.muted),
+        ChipState::Succeeded => ("✓", c.muted),
+        ChipState::Failed => ("✗", c.danger),
+    };
+    let hover = c.hover;
+    let running = chip.state == ChipState::Running;
+    div()
+        .id(SharedString::from(format!("chip:{}", chip.address)))
+        .flex_none()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(CHIP_GAP))
+        .px(px(CHIP_PAD_X))
+        .rounded(px(4.))
+        .bg(c.raised)
+        .text_color(color)
+        .child(glyph)
+        .child(chip_label(&chip.label))
+        // A finished command has nothing left to show.
+        .when(running, |d| {
+            d.hover(move |s| s.bg(hover))
+                .cursor_pointer()
+                .on_click(opens_child(chip.address.clone(), cx))
+        })
 }
 
 /// The agent's icon on a `raised` tile, a shell's terminal without one.
@@ -388,9 +695,13 @@ fn text(content: String) -> gpui::Div {
 mod tests {
     use sh1ft_hc::{CoreEvent, Status, TerminalInfo};
 
-    use super::{drawn, empty_shown, folds, listed, sections, shown};
-    use crate::sections::task_sections;
+    use super::{
+        ChildLine, agent_line, child_lines, chips_shown, drawn, empty_shown, folds, listed,
+        sections, shown,
+    };
+    use crate::sections::{Chip, ChipState, task_children, task_sections};
     use crate::sidebar::{ATTENTION, SETTLED, SHELLS, WORKING, opens_by_default};
+    use crate::theme::SIDEBAR_WIDTH;
     use crate::workspace::{SidebarPrefs, Workspace};
 
     #[test]
@@ -462,6 +773,121 @@ mod tests {
         let expected = vec![id(3), id(1), id(2), id(0)];
         assert_eq!(drawn(&ws, &open), expected, "settled last once opened");
         assert_eq!(rendered_rows(&ws, &open), expected);
+    }
+
+    /// `address`, started from `parent`, a Claude Code agent in `state`.
+    fn child_agent(address: &str, parent: &str, state: &str) -> CoreEvent {
+        CoreEvent::Created(TerminalInfo {
+            address: address.into(),
+            state: "live".into(),
+            parent: Some(parent.into()),
+            die_with_parent: true,
+            status: Some(Status {
+                state: state.into(),
+                app: "claude-code".into(),
+                ..Status::default()
+            }),
+            ..TerminalInfo::default()
+        })
+    }
+
+    #[test]
+    fn child_lines_show_at_most_three_agents() {
+        let mut ws = Workspace::default();
+        ws.apply(&CoreEvent::Snapshot(vec![TerminalInfo {
+            address: "a".into(),
+            state: "live".into(),
+            ..TerminalInfo::default()
+        }]));
+        for address in ["b", "c", "d", "e", "f", "g", "h"] {
+            ws.apply(&child_agent(address, "a", "working"));
+        }
+        for address in ["g", "h"] {
+            ws.apply(&CoreEvent::Finished {
+                terminal: address.into(),
+                exit_code: Some(0),
+            });
+        }
+        let children = task_children(&ws.children_of(ws.tabs[0].id));
+        assert_eq!(
+            child_lines(&children),
+            [
+                ChildLine::Agent("b".into()),
+                ChildLine::Agent("c".into()),
+                ChildLine::Agent("d".into()),
+                ChildLine::More(2),
+                ChildLine::Done(2),
+            ]
+        );
+        // Few agents and none done: no fold line.
+        let mut few = Workspace::default();
+        few.apply(&CoreEvent::Snapshot(vec![TerminalInfo {
+            address: "a".into(),
+            state: "live".into(),
+            ..TerminalInfo::default()
+        }]));
+        few.apply(&child_agent("b", "a", "blocked"));
+        let children = task_children(&few.children_of(few.tabs[0].id));
+        assert_eq!(child_lines(&children), [ChildLine::Agent("b".into())]);
+        assert!(child_lines(&task_children(&[])).is_empty());
+    }
+
+    fn chip(label: &str) -> Chip {
+        Chip {
+            address: label.into(),
+            label: label.into(),
+            state: ChipState::Running,
+        }
+    }
+
+    #[test]
+    fn chips_fold_past_the_width() {
+        let six: Vec<Chip> = ["cargo", "pnpm", "build", "test", "lint", "serve"]
+            .into_iter()
+            .map(chip)
+            .collect();
+        assert_eq!(chips_shown(&six, SIDEBAR_WIDTH), (3, 3));
+        assert_eq!(chips_shown(&six[..3], SIDEBAR_WIDTH), (3, 0), "all fit");
+        assert_eq!(
+            chips_shown(&six, 420.),
+            (6, 0),
+            "a wider sidebar shows them all"
+        );
+        let (shown, more) = chips_shown(&six, 220.);
+        assert_eq!(shown + more, 6);
+        assert!(shown < 3, "{shown}");
+        assert_eq!(chips_shown(&[], SIDEBAR_WIDTH), (0, 0));
+        // A label longer than the line is cut short, never dropped for a lone chip.
+        assert_eq!(
+            chips_shown(&[chip(&"x".repeat(200))], SIDEBAR_WIDTH),
+            (1, 0)
+        );
+    }
+
+    #[test]
+    fn an_agent_line_strips_what_the_terminal_sent() {
+        let mut ws = Workspace::default();
+        ws.apply(&CoreEvent::Snapshot(vec![TerminalInfo {
+            address: "a".into(),
+            state: "live".into(),
+            ..TerminalInfo::default()
+        }]));
+        let CoreEvent::Created(mut info) = child_agent("b", "a", "blocked") else {
+            unreachable!()
+        };
+        info.status_ms = Some(1_000);
+        if let Some(status) = info.status.as_mut() {
+            status.title = "fix\u{1b}[31m the\u{7}\u{9b} build".into();
+        }
+        ws.apply(&CoreEvent::Created(info));
+        let line = agent_line(ws.pane("b").unwrap(), 1_000 + 3 * 60_000);
+        assert_eq!(line.name, "Claude Code · fix[31m the build");
+        assert_eq!(line.state, "Needs you 3m");
+        assert!(line.waiting);
+        ws.apply(&child_agent("c", "a", "working"));
+        let line = agent_line(ws.pane("c").unwrap(), 0);
+        assert_eq!(line.name, "Claude Code · c");
+        assert!(!line.waiting);
     }
 
     /// The sections `tasks` draws and the line each empty one shows, walked as it walks them.

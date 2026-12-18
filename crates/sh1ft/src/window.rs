@@ -108,6 +108,12 @@ pub struct GotoTab(pub usize);
 #[action(namespace = sh1ft, no_json)]
 pub struct RestorePane(pub usize);
 
+/// Stops the child terminal at that address: the palette's explicit stop, where `cmd-w` only
+/// hides its pane.
+#[derive(Clone, PartialEq, Debug, gpui::Action)]
+#[action(namespace = sh1ft, no_json)]
+pub struct StopChild(pub String);
+
 /// Writes text to the focused pane's program, as if typed.
 #[derive(Clone, PartialEq, Debug, gpui::Action)]
 #[action(namespace = sh1ft, no_json)]
@@ -1496,6 +1502,7 @@ impl WorkspaceWindow {
             self.workspace
                 .panes
                 .iter()
+                .filter(|p| !p.finished)
                 .map(|p| p.address.clone())
                 .collect()
         } else {
@@ -1517,12 +1524,13 @@ impl WorkspaceWindow {
             }
         }
         // A pane gone for any reason (finished, removed, stale) takes its view along, and its
-        // token: nothing may act as that terminal any more.
+        // token: nothing may act as that terminal any more. A finished child keeps its pane for
+        // its chip, nothing else.
         let ws = &self.workspace;
-        self.views.retain(|address, _| ws.pane(address).is_some());
-        self.watches.retain(|address, _| ws.pane(address).is_some());
+        self.views.retain(|address, _| ws.runs(address));
+        self.watches.retain(|address, _| ws.runs(address));
         if let Some(tokens) = cx.try_global::<ApiTokens>() {
-            for gone in panes_before.iter().filter(|a| ws.pane(a).is_none()) {
+            for gone in panes_before.iter().filter(|a| !ws.runs(a)) {
                 tokens.lock().forget_terminal(gone);
             }
         }
@@ -2188,7 +2196,8 @@ impl WorkspaceWindow {
         }
     }
 
-    /// Kills a terminal; its tab goes on `finished`. A diff pane's leaf closes the diff pane.
+    /// Closes a leaf as [`WorkspaceWindow::close_leaf_now`] says; a diff pane holding unsent
+    /// comments asks first.
     pub(crate) fn close_address(
         &mut self,
         address: &str,
@@ -2201,16 +2210,41 @@ impl WorkspaceWindow {
         }
     }
 
-    /// Closes a leaf without asking: a diff pane closes, a terminal is killed.
+    /// Closes a leaf without asking: a diff pane closes, a child's pane goes back under its
+    /// task (its terminal runs on), any other terminal is killed.
     fn close_leaf_now(&mut self, address: &str, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(terminal) = diff_target(address) {
             let terminal = terminal.to_owned();
             self.close_diff(&terminal, window, cx);
             return;
         }
+        let before = self.before_change();
+        if self.workspace.hide_child(address) {
+            self.after_change(before, window, cx);
+            return;
+        }
+        self.kill(address, cx);
+    }
+
+    /// The palette's `Stop child terminal`: kills a child, which then shows as finished under
+    /// its task. Anything that is no child any more is left alone.
+    fn stop_child(&mut self, address: &str, cx: &mut Context<Self>) {
+        if self.workspace.is_child(address) {
+            self.kill(address, cx);
+        }
+    }
+
+    /// Opens a child no pane shows beside its parent, in its task, selected and focused.
+    pub fn open_child(&mut self, address: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.select_with(window, cx, |ws| {
+            ws.open_child(address, true);
+        });
+    }
+
+    /// Asks the core to kill a terminal; its pane goes on `finished`, a child's stays as a chip.
+    fn kill(&self, address: &str, cx: &mut Context<Self>) {
         let address = address.to_owned();
         let client = self.client.clone();
-        // The tab goes on `finished`, which also removes the terminal.
         cx.background_spawn(async move {
             let _ = client.kill(&address).await;
         })
@@ -2540,6 +2574,7 @@ impl Render for WorkspaceWindow {
             .on_action(cx.listener(|w, restore: &RestorePane, window, cx| {
                 w.restore_chip(restore.0, window, cx)
             }))
+            .on_action(cx.listener(|w, stop: &StopChild, _, cx| w.stop_child(&stop.0, cx)))
             .on_action(cx.listener(|w, _: &NextWaiting, window, cx| {
                 if let Some(leaf) = crate::sections::next_waiting(&w.workspace) {
                     w.select_with(window, cx, |ws| ws.reveal(&leaf));

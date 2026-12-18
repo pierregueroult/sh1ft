@@ -2,7 +2,7 @@
 //! tab is selected and which pane has its focus. The core decides which terminals exist;
 //! `ui.json` keeps the rest.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -540,7 +540,17 @@ impl Workspace {
         std::fs::rename(&tmp, path)
     }
 
+    /// Applies a core event; tabs left without a selection select their first, as a task
+    /// promoted after the last one went would otherwise stay unselected.
     pub fn apply(&mut self, event: &CoreEvent) -> Vec<Effect> {
+        let effects = self.apply_event(event);
+        if self.selected_index().is_none() {
+            self.selected = self.tabs.first().map(|t| t.id);
+        }
+        effects
+    }
+
+    fn apply_event(&mut self, event: &CoreEvent) -> Vec<Effect> {
         match event {
             CoreEvent::Snapshot(infos) => self.snapshot(infos),
             CoreEvent::Created(info) => {
@@ -761,9 +771,12 @@ impl Workspace {
     }
 
     /// Brings `leaf` in front of the user: selects its task and focuses it, back from the shelf
-    /// or out from under another pane's fill. An unknown leaf changes nothing.
+    /// or out from under another pane's fill; a child no pane shows opens beside its parent. An
+    /// unknown leaf, or a finished child, changes nothing.
     pub fn reveal(&mut self, leaf: &str) {
-        self.focus(leaf);
+        if !self.open_child(leaf, true) {
+            self.focus(leaf);
+        }
     }
 
     /// Focuses the pane across the focused one's edge, if any.
@@ -1001,9 +1014,6 @@ impl Workspace {
             }
         }
         effects.extend(self.settle());
-        if self.selected_index().is_none() {
-            self.selected = self.tabs.first().map(|t| t.id);
-        }
         effects
     }
 
@@ -1037,6 +1047,10 @@ impl Workspace {
         pane.exit_code = exit_code;
         let owned = pane.owned;
         if self.ancestor_task(address).is_some() {
+            // Nothing left to show: the window lets its view go.
+            if let Some(pane) = self.pane_mut(address) {
+                pane.view = ViewState::None;
+            }
             self.pending.retain(|p| p.new != address);
             self.remove_leaf(address);
             return Vec::new();
@@ -1133,6 +1147,29 @@ impl Workspace {
             .collect()
     }
 
+    /// [`Workspace::children_of`] for every task in one pass, by task id: what a render reads
+    /// once instead of asking for each task.
+    pub fn children_by_task(&self) -> HashMap<u64, Vec<&Pane>> {
+        let mut out: HashMap<u64, Vec<&Pane>> = HashMap::new();
+        for pane in &self.panes {
+            if let Some(tab) = self.task_of_child(&pane.address) {
+                out.entry(tab).or_default().push(pane);
+            }
+        }
+        out
+    }
+
+    /// Whether `address` was started from a terminal of a task, its pane open or not.
+    pub fn is_child(&self, address: &str) -> bool {
+        self.ancestor_task(address).is_some()
+    }
+
+    /// Whether `address` is a known terminal whose program has not ended: only such a one
+    /// keeps a view, a stream watch and an API token in the window.
+    pub fn runs(&self, address: &str) -> bool {
+        self.pane(address).is_some_and(|p| !p.finished)
+    }
+
     /// Whether `address` descends from `ancestor`; never from itself.
     pub fn is_descendant(&self, ancestor: &str, address: &str) -> bool {
         self.ancestors(address).contains(&ancestor)
@@ -1168,7 +1205,7 @@ impl Workspace {
     /// Takes a child's pane out of the tree (or off the shelf); it stays under its task. False
     /// for a terminal that is no child, or not open.
     pub fn hide_child(&mut self, address: &str) -> bool {
-        if self.tab_of(address).is_none() || self.ancestor_task(address).is_none() {
+        if self.tab_of(address).is_none() || !self.is_child(address) {
             return false;
         }
         self.remove_leaf(address);
@@ -3106,6 +3143,64 @@ mod tests {
         ws.expect_beside("t4", "t3", Dir::Row);
         assert_eq!(ws.tabs[1].layout, split(Dir::Row, "t3", "t4"));
         assert_eq!(ws.selected, Some(ws.tabs[0].id));
+    }
+
+    #[test]
+    fn an_orphan_made_a_task_after_the_last_one_went_is_selected() {
+        let mut ws = Workspace::default();
+        ws.apply(&live(&["t1"]));
+        ws.apply(&CoreEvent::Created(outliving("t2", "t1")));
+        finished(&mut ws, "t1", Some(0));
+        assert_eq!(ws.tabs.len(), 1);
+        assert_eq!(ws.selected, Some(ws.tabs[0].id));
+        assert_eq!(sel(&ws), Some("t2"));
+    }
+
+    #[test]
+    fn revealing_a_hidden_child_opens_it() {
+        let mut ws = Workspace::default();
+        ws.apply(&live(&["t1", "t3"]));
+        created(&mut ws, "t2", "t1");
+        ws.select(ws.tabs[1].id);
+        ws.reveal("t2");
+        assert_eq!(ws.tabs[0].layout, split(Dir::Row, "t1", "t2"));
+        assert_eq!(ws.selected, Some(ws.tabs[0].id));
+        assert_eq!(sel(&ws), Some("t2"));
+        // A finished one has nothing to show.
+        created(&mut ws, "t4", "t1");
+        finished(&mut ws, "t4", Some(1));
+        let before = ws.saved();
+        ws.reveal("t4");
+        assert_eq!(ws.saved(), before);
+    }
+
+    #[test]
+    fn a_child_is_a_child_open_or_hidden() {
+        let mut ws = Workspace::default();
+        ws.apply(&live(&["t1"]));
+        created(&mut ws, "t2", "t1");
+        assert!(ws.is_child("t2"));
+        assert!(ws.open_child("t2", true));
+        assert!(ws.is_child("t2"), "open");
+        assert!(!ws.is_child("t1"));
+        assert!(!ws.is_child("t9"));
+    }
+
+    #[test]
+    fn a_finished_child_lets_its_view_go() {
+        let mut ws = Workspace::default();
+        ws.apply(&live(&["t1"]));
+        created(&mut ws, "t2", "t1");
+        assert!(ws.open_child("t2", true));
+        ws.set_view("t2", ViewState::Attached);
+        assert!(ws.runs("t2"));
+        finished(&mut ws, "t2", Some(0));
+        let pane = ws.pane("t2").unwrap();
+        assert_eq!(pane.view, ViewState::None);
+        assert!(!ws.runs("t2"), "its view, watch and token go");
+        assert!(!ws.runs("t9"));
+        assert!(ws.runs("t1"));
+        assert!(!ws.open_child("t2", true));
     }
 
     #[test]

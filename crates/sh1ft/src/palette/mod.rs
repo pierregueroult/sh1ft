@@ -24,7 +24,7 @@ use crate::sections::{
     agent_pane, focused_terminal, recorded_mr, repo_name, task_sections, task_title,
 };
 use crate::tab::Tab;
-use crate::window::RestorePane;
+use crate::window::{RestorePane, StopChild};
 use crate::workspace::{Pane, Workspace, now_ms};
 
 /// One line of the palette.
@@ -285,7 +285,7 @@ pub(crate) const ACTIONS: [(&str, &str); 34] = [
 ];
 
 /// Everything the palette lists from the workspace and the config: the open tasks in sidebar
-/// order with their actions, every pane of every task, then the commands: actions, the appearance modes (only for a
+/// order with their actions, every pane of every task, then the commands: actions, the stop of a focused child, the appearance modes (only for a
 /// light/dark pair, the only theme they pick a side of), the shelf's chips to restore, then the
 /// config.
 pub fn entries(workspace: &Workspace, problems: usize, theme: &ThemeChoice) -> Vec<Entry> {
@@ -338,11 +338,22 @@ pub fn entries(workspace: &Workspace, problems: usize, theme: &ThemeChoice) -> V
         .into_iter()
         .chain(panes)
         .chain(actions)
+        .chain(stop_child(workspace))
         .chain(appearance)
         .chain(restores)
         .chain([Entry::OpenConfig, Entry::AddGitLabToken])
         .chain(problems)
         .collect()
+}
+
+/// `Stop child terminal` while the focused pane is a child: `cmd-w` only hides its pane.
+fn stop_child(ws: &Workspace) -> Option<Entry> {
+    let address = ws.focused_address().filter(|a| ws.is_child(a))?;
+    Some(Entry::Action {
+        name: "stop_child",
+        label: "Stop child terminal".into(),
+        run: Command::Action(Box::new(StopChild(address.to_owned()))),
+    })
 }
 
 /// A task's row, then its actions: Open the merge request only when one is recorded for the
@@ -1262,6 +1273,43 @@ mod tests {
         for wanted in ["Fill pane", "Add pane", "Minimize pane"] {
             assert!(labels.iter().any(|l| l == wanted), "{wanted}");
         }
+    }
+
+    /// The `stop_child` entry: its label and the terminal it stops.
+    fn stop_entry(ws: &Workspace) -> Option<(String, String)> {
+        entries(ws, 0, &Config::default().theme)
+            .into_iter()
+            .find_map(|e| match e {
+                Entry::Action {
+                    name: "stop_child",
+                    label,
+                    run: Command::Action(a),
+                } => a
+                    .as_any()
+                    .downcast_ref::<crate::window::StopChild>()
+                    .map(|s| (label, s.0.clone())),
+                _ => None,
+            })
+    }
+
+    #[test]
+    fn the_palette_stops_only_a_focused_child() {
+        use sh1ft_hc::{CoreEvent, TerminalInfo};
+        let mut ws = three_tasks();
+        assert_eq!(stop_entry(&ws), None, "no child focused");
+        ws.apply(&CoreEvent::Created(TerminalInfo {
+            address: "d".into(),
+            state: "live".into(),
+            parent: Some("a".into()),
+            die_with_parent: true,
+            ..TerminalInfo::default()
+        }));
+        assert_eq!(stop_entry(&ws), None, "a hidden child is not focused");
+        assert!(ws.open_child("d", true));
+        assert_eq!(
+            stop_entry(&ws),
+            Some(("Stop child terminal".into(), "d".into()))
+        );
     }
 
     #[test]
