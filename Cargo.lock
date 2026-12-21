@@ -5092,6 +5092,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "sh1ft-browser"
+version = "0.0.0"
+dependencies = [
+ "libc",
+ "serde",
+ "serde_json",
+ "smol",
+]
+
+[[package]]
 name = "sh1ft-cli"
 version = "0.0.0"
 dependencies = [
