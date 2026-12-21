@@ -4,6 +4,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use crate::browser::browser_target;
 use crate::diff::diff_target;
 use crate::diff::review::sanitize;
 use crate::sections::{age, agent_name, folder_label, short_label, state_label};
@@ -27,6 +28,12 @@ fn bar_text_in(ws: &Workspace, leaf: &str, now_ms: u64, home: Option<&Path>) -> 
     if diff_target(leaf).is_some() {
         return BarText {
             title: "Diff".into(),
+            sub: String::new(),
+        };
+    }
+    if browser_target(leaf).is_some() {
+        return BarText {
+            title: "Browser".into(),
             sub: String::new(),
         };
     }
@@ -241,5 +248,15 @@ mod tests {
         ws.open_diff("a").unwrap();
         let leaf = crate::diff::diff_leaf("a");
         assert_eq!(bar_text_in(&ws, &leaf, 0, None).title, "Diff");
+    }
+
+    #[test]
+    fn a_browser_bar_is_titled_browser() {
+        let mut ws = Workspace::default();
+        ws.apply(&CoreEvent::Snapshot(vec![terminal("a", None)]));
+        let task = ws.tabs[0].key.clone();
+        ws.open_browser(&task, "a", false).unwrap();
+        let leaf = crate::browser::browser_leaf(&task);
+        assert_eq!(bar_text_in(&ws, &leaf, 0, None).title, "Browser");
     }
 }

@@ -29,6 +29,31 @@ fn an_alert_during_load_is_dismissed_and_reported() {
     });
 }
 
+/// What the owner's pane reads, and the owner's own navigations, leave the dismissed dialogs
+/// for the agent's next answer.
+#[test]
+fn the_owner_leaves_the_dialogs_to_the_agent() {
+    let profile = Profile::new("alert-owner");
+    let server = Server::start();
+    smol::block_on(async {
+        let browser = start(&profile).await;
+        let page = browser.page();
+        let owner = sh1ft_browser::Navigation::Goto(server.url("/alert.html"));
+        let seen = page
+            .navigate_as_owner(&owner, TIMEOUT)
+            .await
+            .expect("owner goto");
+        assert_eq!(seen.title, "Brumelonde - alerte");
+        assert!(seen.dismissed_dialogs.is_empty(), "the owner saw the page");
+        let shown = page.location().await.expect("location");
+        assert_eq!(shown.title, "Brumelonde - alerte");
+        assert!(shown.dismissed_dialogs.is_empty());
+        let info = page.info().await.expect("info");
+        assert_eq!(info.dismissed_dialogs, ["Brumelonde"]);
+        browser.close().await;
+    });
+}
+
 #[test]
 fn goto_waits_for_a_late_server() {
     let profile = Profile::new("late");

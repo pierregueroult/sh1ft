@@ -12,6 +12,7 @@ use sh1ft_browser::fleet::is_task_key;
 use sh1ft_hc::{CoreEvent, Status, TerminalInfo};
 
 use crate::appearance::AppearanceMode;
+use crate::browser::{browser_leaf, browser_target};
 use crate::diff::{diff_leaf, diff_target};
 use crate::layout::{Dir, Direction, Layout, Rect, RemoveResult};
 use crate::tab::{Shelved, Tab};
@@ -817,6 +818,32 @@ impl Workspace {
         Some(true)
     }
 
+    /// Shows the browser pane of the task keyed `task` right of `beside` (else of the task's
+    /// focused pane): `Some(true)`. Already there, in the tree or on the shelf: `Some(false)`,
+    /// left where it is unless `focus`. `None` for an unknown task.
+    pub fn open_browser(&mut self, task: &str, beside: &str, focus: bool) -> Option<bool> {
+        let leaf = browser_leaf(task);
+        if self.tab_of(&leaf).is_some() {
+            if focus {
+                self.focus(&leaf);
+            }
+            return Some(false);
+        }
+        let tab = self.tabs.iter_mut().find(|t| t.key == task)?;
+        let beside = if tab.layout.contains(beside) {
+            beside.to_owned()
+        } else {
+            tab.focused.clone()
+        };
+        tab.layout.split(&beside, Dir::Row, &leaf);
+        if focus {
+            tab.focused = leaf;
+            tab.zoomed = false;
+            self.selected = Some(tab.id);
+        }
+        Some(true)
+    }
+
     /// Closes a leaf that is no terminal (a diff pane): its sibling takes its place.
     pub fn close_leaf(&mut self, leaf: &str) {
         if self.pane(leaf).is_none() {
@@ -1003,6 +1030,14 @@ impl Workspace {
                 after: true,
             });
         }
+    }
+
+    /// Takes `leaf` onto its tab's shelf; the last pane in the tree stays.
+    pub fn minimize_leaf(&mut self, leaf: &str) -> bool {
+        self.tabs
+            .iter_mut()
+            .find(|t| t.layout.contains(leaf))
+            .is_some_and(|tab| tab.minimize(leaf))
     }
 
     /// Takes the focused pane onto its tab's shelf; the last pane in the tree stays.
@@ -1515,13 +1550,13 @@ impl Workspace {
             .unwrap_or(0)
     }
 
-    /// A tab as `ui.json` keeps it: without its diff panes, in the tree or on the shelf, never
-    /// restored; `None` when nothing else is left. A diff pane leaving the tree empty brings
+    /// A tab as `ui.json` keeps it: without its diff and browser panes, in the tree or on the
+    /// shelf, never restored; `None` when nothing else is left. A diff pane leaving the tree empty brings
     /// back the pane [`Workspace::comes_back`] picks.
     fn saved_tab(&self, tab: &Tab) -> Option<SavedTab> {
         let mut kept = tab.clone();
         for leaf in tab.leaves() {
-            if diff_target(leaf).is_some() {
+            if diff_target(leaf).is_some() || browser_target(leaf).is_some() {
                 let back = self.comes_back(&kept);
                 if kept.forget_back(leaf, back) == RemoveResult::Empty {
                     return None;
@@ -1531,7 +1566,8 @@ impl Workspace {
         let focused = match diff_target(&tab.focused) {
             Some(terminal) if kept.layout.contains(terminal) => terminal.to_owned(),
             Some(_) => kept.visible().first()?.to_string(),
-            None => tab.focused.clone(),
+            None if kept.layout.contains(&kept.focused) => kept.focused.clone(),
+            None => kept.visible().first()?.to_string(),
         };
         Some(SavedTab {
             layout: kept.layout,
@@ -1577,7 +1613,8 @@ impl Workspace {
         else {
             return false;
         };
-        if from == to {
+        // A browser pane shows its own task's browser: it never moves to another task.
+        if from == to || browser_target(leaf).is_some() {
             return false;
         }
         let diff = Some(diff_leaf(leaf))
@@ -3146,6 +3183,81 @@ mod tests {
         ws.close_leaf("diff:t1");
         assert_eq!(order(&ws), ["t2"]);
         assert_eq!(sel(&ws), Some("t2"));
+    }
+
+    /// `with_diff`'s workspace, `t1`'s task showing its browser right of `t1`, `t1` focused.
+    fn with_browser() -> (Workspace, String) {
+        let mut ws = Workspace::default();
+        ws.apply(&live(&["t1", "t2"]));
+        ws.focus("t1");
+        let key = ws.tabs[0].key.clone();
+        assert_eq!(ws.open_browser(&key, "t1", false), Some(true));
+        (ws, browser_leaf(&key))
+    }
+
+    #[test]
+    fn a_browser_opens_beside_its_caller_without_the_focus() {
+        let (mut ws, leaf) = with_browser();
+        assert_eq!(ws.tabs[0].layout, split(Dir::Row, "t1", &leaf));
+        assert_eq!(ws.focused_leaf(), Some("t1"), "the caller keeps the focus");
+        let key = ws.tabs[0].key.clone();
+        assert_eq!(ws.open_browser(&key, "t1", true), Some(false), "found");
+        assert_eq!(
+            ws.focused_leaf(),
+            Some(leaf.as_str()),
+            "and focused when asked"
+        );
+        assert_eq!(ws.open_browser("no-such-task", "t1", false), None);
+    }
+
+    #[test]
+    fn browser_leaf_not_saved() {
+        let (mut ws, leaf) = with_browser();
+        let mut plain = Workspace::default();
+        plain.apply(&live(&["t1", "t2"]));
+        plain.focus("t1");
+        for (tab, other) in plain.tabs.iter_mut().zip(&ws.tabs) {
+            tab.key.clone_from(&other.key);
+        }
+        assert_eq!(
+            ws.saved(),
+            plain.saved(),
+            "the browser pane leaves no trace"
+        );
+        // Focused, or on the shelf, it is not saved either.
+        ws.focus(&leaf);
+        assert_eq!(ws.saved().tabs[0].focused, "t1");
+        assert!(ws.minimize_focused());
+        assert_eq!(shelf(&ws, 0), [leaf.as_str()]);
+        assert_eq!(ws.saved(), plain.saved());
+        // Its terminal gone, a browser pane alone in its tab: the tab is not saved.
+        let (mut ws, leaf) = with_browser();
+        ws.apply(&CoreEvent::Removed {
+            terminal: "t1".into(),
+        });
+        assert_eq!(order(&ws), [leaf.as_str(), "t2"]);
+        let saved = serde_json::to_value(ws.saved()).unwrap();
+        assert_eq!(saved["tabs"].as_array().unwrap().len(), 1, "{saved}");
+    }
+
+    #[test]
+    fn browser_leaf_skipped_by_pane_lookup() {
+        let (mut ws, leaf) = with_browser();
+        ws.focus(&leaf);
+        assert_eq!(ws.focused_pane(), None, "a browser pane is no terminal");
+        assert_eq!(ws.focused_address(), None);
+        let tab = ws.selected_tab().unwrap();
+        assert_eq!(ws.tab_pane(tab).map(|p| p.address.as_str()), Some("t1"));
+        ws.apply(&live(&["t1", "t2"]));
+        assert_eq!(order(&ws), ["t1", leaf.as_str(), "t2"]);
+        assert!(ws.pane(&leaf).is_none());
+        assert_eq!(ws.panes.len(), 2);
+        // It never moves to another task: its browser is its task's.
+        let other = ws.tabs[1].id;
+        assert!(!ws.move_leaf(&leaf, other));
+        assert_eq!(order(&ws), ["t1", leaf.as_str(), "t2"]);
+        ws.close_leaf(&leaf);
+        assert_eq!(order(&ws), ["t1", "t2"]);
     }
 
     #[test]

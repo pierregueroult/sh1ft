@@ -2,7 +2,7 @@
 
 mod support;
 
-use sh1ft_browser::{Browser, BrowserError, Control, MouseButton, OwnerInput};
+use sh1ft_browser::{Browser, BrowserError, Control, MouseButton, Navigation, OwnerInput};
 use std::time::{Duration, Instant};
 use support::{Profile, Server, evaluate, start};
 
@@ -121,6 +121,53 @@ fn typed_text_lands_in_the_input() {
     });
 }
 
+/// A key pressed and released with Cmd (Meta, 4), plus Shift (8) when `shift`.
+async fn shortcut(browser: &Browser, letter: &str, shift: bool) {
+    let modifiers = if shift { 12 } else { 4 };
+    let code = format!("Key{}", letter.to_ascii_uppercase());
+    for down in [true, false] {
+        let input = OwnerInput::Key {
+            down,
+            key: letter.into(),
+            code: code.clone(),
+            text: None,
+            modifiers,
+        };
+        browser.page().input(input).await.expect("shortcut");
+    }
+}
+
+#[test]
+fn mac_editing_shortcuts_edit_the_input() {
+    let profile = Profile::new("input-editing");
+    let server = Server::start();
+    smol::block_on(async {
+        let browser = start(&profile).await;
+        let page = browser.page();
+        page.goto(&server.url("/input.html"), TIMEOUT)
+            .await
+            .expect("goto");
+        let at = center(&browser, "#nom").await;
+        click(&browser, at).await;
+        page.input(OwnerInput::Text("Vaulnaire".into()))
+            .await
+            .expect("text");
+        let value = "document.querySelector('#nom').value";
+        let selected = "(() => { const e = document.querySelector('#nom'); \
+                        return `${e.selectionStart}-${e.selectionEnd}`; })()";
+        shortcut(&browser, "a", false).await;
+        eventually(&browser, selected, "0-9").await;
+        assert_eq!(page.selection().await.expect("selection"), "Vaulnaire");
+        shortcut(&browser, "x", false).await;
+        eventually(&browser, value, "").await;
+        shortcut(&browser, "z", false).await;
+        eventually(&browser, value, "Vaulnaire").await;
+        shortcut(&browser, "z", true).await;
+        eventually(&browser, value, "").await;
+        browser.close().await;
+    });
+}
+
 #[test]
 fn the_owner_in_control_blocks_agent_navigation() {
     let profile = Profile::new("input-control");
@@ -158,6 +205,41 @@ fn the_owner_in_control_blocks_agent_navigation() {
             .await
             .expect("agents act again");
         assert_eq!(info.title, "Brumelonde - Chambres");
+        browser.close().await;
+    });
+}
+
+#[test]
+fn the_owner_navigates_while_in_control() {
+    let profile = Profile::new("input-owner-nav");
+    let server = Server::start();
+    smol::block_on(async {
+        let browser = start(&profile).await;
+        let page = browser.page();
+        page.goto(&server.url("/index.html"), TIMEOUT)
+            .await
+            .expect("goto");
+        browser.set_control(Control::Owner);
+        let to = Navigation::Goto(server.url("/title.html"));
+        let info = page
+            .navigate_as_owner(&to, TIMEOUT)
+            .await
+            .expect("owner goto");
+        assert_eq!(info.title, "Brumelonde - Chambres");
+        let back = page.navigate_as_owner(&Navigation::Back, TIMEOUT).await;
+        assert_eq!(back.expect("owner back").title, "Brumelonde");
+        let forward = page.navigate_as_owner(&Navigation::Forward, TIMEOUT).await;
+        assert_eq!(
+            forward.expect("owner forward").title,
+            "Brumelonde - Chambres"
+        );
+        let reload = page.navigate_as_owner(&Navigation::Reload, TIMEOUT).await;
+        assert_eq!(reload.expect("owner reload").title, "Brumelonde - Chambres");
+        let edge = page.navigate_as_owner(&Navigation::Forward, TIMEOUT).await;
+        assert_eq!(
+            edge.err(),
+            Some(BrowserError::Refused("no next page".into()))
+        );
         browser.close().await;
     });
 }

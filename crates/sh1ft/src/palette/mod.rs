@@ -16,6 +16,7 @@ use sh1ft_config::{BindAction, Problem, ThemeChoice};
 pub(crate) use view::{Around, overlay};
 
 use crate::appearance::AppearanceMode;
+use crate::browser::browser_target;
 use crate::diff::diff_target;
 use crate::fuzzy;
 use crate::keymap::{Command, command};
@@ -64,6 +65,8 @@ pub enum Entry {
     AddNvim,
     /// `+ Add`: a shell right of the focused pane.
     AddShell,
+    /// `+ Add`: the task's browser right of the focused pane, started if it has none.
+    AddBrowser,
     /// `+ Add`: another task's pane, moved into task `to`.
     MovePane {
         leaf: String,
@@ -176,6 +179,7 @@ impl Entry {
             Entry::AddDiff { .. } => "Diff".into(),
             Entry::AddNvim => "nvim".into(),
             Entry::AddShell => "Shell".into(),
+            Entry::AddBrowser => "Browser".into(),
             Entry::MovePane { title, task, .. } => format!("{title}  {task}"),
             Entry::Pane { title, task, .. } => format!("{title} {task}"),
             Entry::Branch { name, project, .. } => format!("{name} {project}"),
@@ -403,7 +407,8 @@ fn pane_entries(ws: &Workspace, tab: &Tab, now_ms: u64) -> Vec<Entry> {
 }
 
 /// What `+ Add` offers, in order: the diff of the selected task's agent (none without a
-/// terminal), nvim, a shell, then each pane of every other task. Read from the workspace alone.
+/// terminal), nvim, a shell, the task's browser, then each pane of every other task. Read from
+/// the workspace alone.
 pub fn add_entries(ws: &Workspace, now_ms: u64) -> Vec<Entry> {
     let tab = ws.selected_tab();
     let diff = tab
@@ -417,11 +422,12 @@ pub fn add_entries(ws: &Workspace, now_ms: u64) -> Vec<Entry> {
             .filter(|other| other.id != here.id)
             .flat_map(|other| {
                 let task = task_title(ws, other);
-                // A diff pane moves with its terminal, never alone.
+                // A diff pane moves with its terminal, never alone; a browser pane stays with
+                // its task's browser.
                 let terminals = other
                     .leaves()
                     .into_iter()
-                    .filter(|l| diff_target(l).is_none());
+                    .filter(|l| diff_target(l).is_none() && browser_target(l).is_none());
                 terminals.map(move |leaf| Entry::MovePane {
                     leaf: leaf.to_owned(),
                     to: here.id,
@@ -433,6 +439,8 @@ pub fn add_entries(ws: &Workspace, now_ms: u64) -> Vec<Entry> {
     });
     diff.into_iter()
         .chain([Entry::AddNvim, Entry::AddShell])
+        // The task's own browser pane: one per task, never moved to another.
+        .chain(tab.map(|_| Entry::AddBrowser))
         .chain(moves)
         .collect()
 }
@@ -1102,22 +1110,23 @@ mod tests {
     }
 
     #[test]
-    fn add_lists_diff_nvim_shell_then_other_panes() {
+    fn add_lists_diff_nvim_shell_browser_then_other_panes() {
         let mut ws = three_tasks();
         let here = ws.tabs[1].id;
         ws.select(here);
         let list = add_entries(&ws, 0);
         assert_eq!(
-            list[..3],
+            list[..4],
             [
                 Entry::AddDiff {
                     terminal: "b".into()
                 },
                 Entry::AddNvim,
                 Entry::AddShell,
+                Entry::AddBrowser,
             ]
         );
-        let moves: Vec<(&str, u64)> = list[3..]
+        let moves: Vec<(&str, u64)> = list[4..]
             .iter()
             .map(|e| match e {
                 Entry::MovePane { leaf, to, .. } => (leaf.as_str(), *to),
@@ -1126,8 +1135,8 @@ mod tests {
             .collect();
         assert_eq!(moves, [("a", here), ("c", here)]);
         assert_eq!(
-            list.iter().map(Entry::text).take(3).collect::<Vec<_>>(),
-            ["Diff", "nvim", "Shell"]
+            list.iter().map(Entry::text).take(4).collect::<Vec<_>>(),
+            ["Diff", "nvim", "Shell", "Browser"]
         );
         let p = Palette::add(list);
         assert_eq!(p.mode, Mode::Add);
@@ -1148,9 +1157,11 @@ mod tests {
     }
 
     #[test]
-    fn add_moves_terminals_never_diff_panes() {
+    fn add_moves_terminals_never_diff_or_browser_panes() {
         let mut ws = three_tasks();
         ws.open_diff("a").unwrap();
+        let first = ws.tabs[0].key.clone();
+        ws.open_browser(&first, "a", false).unwrap();
         let here = ws.tabs[1].id;
         ws.select(here);
         let moved: Vec<String> = add_entries(&ws, 0)

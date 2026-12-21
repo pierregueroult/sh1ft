@@ -18,6 +18,6 @@ pub use browser::{Browser, Control};
 pub use cdp::{Cdp, Event};
 pub use error::BrowserError;
 pub use input::{MouseButton, OwnerInput};
-pub use page::{Page, PageInfo, Viewport};
+pub use page::{Navigation, Page, PageInfo, Viewport};
 pub use queue::{Queue, QueueGuard};
 pub use screencast::Frame;

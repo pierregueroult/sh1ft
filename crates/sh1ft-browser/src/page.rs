@@ -50,6 +50,30 @@ pub struct PageInfo {
     pub more_dialogs: usize,
 }
 
+/// A navigation the owner asks for from the pane's bar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Navigation {
+    Goto(String),
+    Reload,
+    Back,
+    Forward,
+}
+
+/// Who sends a navigation: an agent waits behind the owner and is refused while the owner has
+/// control; the owner goes first and always may.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Actor {
+    Agent,
+    Owner,
+}
+
+/// The text the owner has selected: in a text field, its selected part; else the document's
+/// selection.
+const SELECTION: &str = "(() => { const e = document.activeElement; \
+    if (e && typeof e.selectionStart === 'number' && typeof e.value === 'string') \
+    { return e.value.slice(e.selectionStart, e.selectionEnd); } \
+    return String(window.getSelection() ?? ''); })()";
+
 pub struct Page {
     cdp: Arc<Cdp>,
     session: String,
@@ -115,24 +139,65 @@ impl Page {
     /// A later agent navigation, sent meanwhile, ends this one at once with
     /// `Refused("another navigation replaced this one: <its URL>")`.
     pub async fn goto(&self, url: &str, timeout: Duration) -> Result<PageInfo, BrowserError> {
-        self.guarded(self.navigate(url, timeout)).await
+        self.guarded(self.navigate(url, timeout, Actor::Agent))
+            .await
     }
 
     pub async fn reload(&self, timeout: Duration) -> Result<PageInfo, BrowserError> {
-        self.guarded(self.move_in_history("the reload", timeout, || {
-            self.call("Page.reload", json!({}))
-        }))
-        .await
+        self.guarded(self.reload_as(timeout, Actor::Agent)).await
     }
 
     /// Fails with `Refused("no previous page")` at the start of the history.
     pub async fn go_back(&self, timeout: Duration) -> Result<PageInfo, BrowserError> {
-        self.guarded(self.step(-1, timeout)).await
+        self.guarded(self.step(-1, timeout, Actor::Agent)).await
     }
 
     /// Fails with `Refused("no next page")` at the end of the history.
     pub async fn go_forward(&self, timeout: Duration) -> Result<PageInfo, BrowserError> {
-        self.guarded(self.step(1, timeout)).await
+        self.guarded(self.step(1, timeout, Actor::Agent)).await
+    }
+
+    /// The owner's navigation, ahead of waiting agents and whoever has control; it replaces an
+    /// agent navigation under way as a later agent one would.
+    pub async fn navigate_as_owner(
+        &self,
+        navigation: &Navigation,
+        timeout: Duration,
+    ) -> Result<PageInfo, BrowserError> {
+        let owner = Actor::Owner;
+        match navigation {
+            Navigation::Goto(url) => self.guarded(self.navigate(url, timeout, owner)).await,
+            Navigation::Reload => self.guarded(self.reload_as(timeout, owner)).await,
+            Navigation::Back => self.guarded(self.step(-1, timeout, owner)).await,
+            Navigation::Forward => self.guarded(self.step(1, timeout, owner)).await,
+        }
+    }
+
+    /// The text selected in the page, for the owner's copy: Chromium's own clipboard is not
+    /// the system's.
+    pub async fn selection(&self) -> Result<String, BrowserError> {
+        let read = async {
+            let _slot = self.queue.owner().await?;
+            self.call(
+                "Runtime.evaluate",
+                json!({"expression": SELECTION, "returnByValue": true}),
+            )
+            .await
+        };
+        let reply = self
+            .guarded(self.within_call_timeout("the selection", read))
+            .await?;
+        Ok(reply["result"]["value"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned())
+    }
+
+    async fn reload_as(&self, timeout: Duration, actor: Actor) -> Result<PageInfo, BrowserError> {
+        self.move_in_history("the reload", timeout, actor, || {
+            self.call("Page.reload", json!({}))
+        })
+        .await
     }
 
     /// New size in CSS pixels; the scale stays.
@@ -225,8 +290,37 @@ impl Page {
     }
 
     pub async fn info(&self) -> Result<PageInfo, BrowserError> {
-        self.guarded(self.within_call_timeout("the page's address", self.current(None)))
+        let current = self.current(None, Actor::Agent);
+        self.guarded(self.within_call_timeout("the page's address", current))
             .await
+    }
+
+    /// The page's address and title for the owner's pane, read from its target alone (never
+    /// its whole history): the dismissed dialogs stay for the agent's next answer.
+    pub async fn location(&self) -> Result<PageInfo, BrowserError> {
+        let read = self.cdp.call(
+            None,
+            "Target.getTargetInfo",
+            json!({"targetId": self.target}),
+        );
+        let reply = self
+            .guarded(self.within_call_timeout("the page's address", read))
+            .await?;
+        let field = |key: &str| {
+            reply["targetInfo"][key]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned()
+        };
+        let (url, title) = (field("url"), field("title"));
+        // A page without a title of its own is named by its address.
+        let title = if title == url { String::new() } else { title };
+        Ok(PageInfo {
+            url,
+            title,
+            dismissed_dialogs: Vec::new(),
+            more_dialogs: 0,
+        })
     }
 
     pub(crate) async fn apply_viewport(&self, viewport: Viewport) -> Result<(), BrowserError> {
@@ -280,13 +374,17 @@ impl Page {
         &self,
         target: &str,
         previous: Option<&Receiver<()>>,
+        actor: Actor,
         send: impl FnOnce() -> F,
     ) -> Result<(Value, Receiver<()>), BrowserError>
     where
         F: Future<Output = Result<Value, BrowserError>>,
     {
         let (answer, replaced) = {
-            let _slot = self.agent_slot().await?;
+            let _slot = match actor {
+                Actor::Agent => self.agent_slot().await?,
+                Actor::Owner => self.queue.owner().await?,
+            };
             if previous.is_some_and(Receiver::is_closed) {
                 return Err(self.replaced_error());
             }
@@ -352,7 +450,12 @@ impl Page {
         before(Instant::now() + CALL_TIMEOUT, work, || what.to_owned()).await
     }
 
-    async fn navigate(&self, url: &str, timeout: Duration) -> Result<PageInfo, BrowserError> {
+    async fn navigate(
+        &self,
+        url: &str,
+        timeout: Duration,
+        actor: Actor,
+    ) -> Result<PageInfo, BrowserError> {
         let retry_for = timeout.max(RETRY_REFUSED);
         let retry_until = Instant::now() + retry_for;
         let mut previous = None;
@@ -361,7 +464,7 @@ impl Page {
             let events = self.subscribers.subscribe();
             let (reply, replaced) = before(
                 Instant::now() + timeout,
-                self.send_navigation(url, previous.as_ref(), || {
+                self.send_navigation(url, previous.as_ref(), actor, || {
                     self.call("Page.navigate", json!({"url": url}))
                 }),
                 || format!("{url}: no answer within {timeout:?}"),
@@ -408,7 +511,7 @@ impl Page {
                 })
                 .await?;
             }
-            self.current(Some(&replaced)).await
+            self.current(Some(&replaced), actor).await
         };
         // Polled first: once replaced, this navigation never answers with the later one's page.
         smol::future::or(self.until_replaced(&replaced), settle).await
@@ -433,9 +536,16 @@ impl Page {
         })
     }
 
-    async fn step(&self, by: i64, timeout: Duration) -> Result<PageInfo, BrowserError> {
+    async fn step(
+        &self,
+        by: i64,
+        timeout: Duration,
+        actor: Actor,
+    ) -> Result<PageInfo, BrowserError> {
         // Before the history is read, so the owner's control wins over an edge of the history.
-        self.agents_may_act()?;
+        if actor == Actor::Agent {
+            self.agents_may_act()?;
+        }
         let history = self.history().await?;
         let current = history["currentIndex"].as_i64().unwrap_or_default();
         let entry = usize::try_from(current + by)
@@ -456,7 +566,7 @@ impl Page {
         } else {
             "going forward"
         };
-        self.move_in_history(what, timeout, command).await
+        self.move_in_history(what, timeout, actor, command).await
     }
 
     /// Sends a history command, then waits for the main frame to commit and load; a later
@@ -465,6 +575,7 @@ impl Page {
         &self,
         what: &str,
         timeout: Duration,
+        actor: Actor,
         command: impl FnOnce() -> F,
     ) -> Result<PageInfo, BrowserError>
     where
@@ -472,9 +583,11 @@ impl Page {
     {
         let events = self.subscribers.subscribe();
         let deadline = Instant::now() + timeout;
-        let (_, replaced) = before(deadline, self.send_navigation(what, None, command), || {
-            format!("{what}: no answer within {timeout:?}")
-        })
+        let (_, replaced) = before(
+            deadline,
+            self.send_navigation(what, None, actor, command),
+            || format!("{what}: no answer within {timeout:?}"),
+        )
         .await?;
         let settle = async {
             let late = || format!("{what}: load did not fire within {timeout:?}");
@@ -482,7 +595,7 @@ impl Page {
             if let Some(loader) = loader {
                 self.wait_load(&events, &loader, deadline, late).await?;
             }
-            self.current(Some(&replaced)).await
+            self.current(Some(&replaced), actor).await
         };
         smol::future::or(self.until_replaced(&replaced), settle).await
     }
@@ -541,11 +654,16 @@ impl Page {
         }
     }
 
-    /// The current history entry, and the dialogs dismissed since the previous answer.
+    /// The current history entry, and for an agent the dialogs dismissed since the previous
+    /// agent answer: the owner, who saw the page, leaves them to the agent.
     /// For a navigation's answer, `replaced` is its channel: if a later navigation was sent
     /// meanwhile, the history may already be the later one's, so the answer is refused and the
     /// dialogs stay for the later one's answer.
-    async fn current(&self, replaced: Option<&Receiver<()>>) -> Result<PageInfo, BrowserError> {
+    async fn current(
+        &self,
+        replaced: Option<&Receiver<()>>,
+        actor: Actor,
+    ) -> Result<PageInfo, BrowserError> {
         let history = self.history().await?;
         if replaced.is_some_and(Receiver::is_closed) {
             return Err(self.replaced_error());
@@ -559,7 +677,10 @@ impl Page {
                 .unwrap_or_default()
                 .to_owned()
         };
-        let (dismissed_dialogs, more_dialogs) = lock(&self.dismissed).take();
+        let (dismissed_dialogs, more_dialogs) = match actor {
+            Actor::Agent => lock(&self.dismissed).take(),
+            Actor::Owner => (Vec::new(), 0),
+        };
         Ok(PageInfo {
             url: field("url"),
             title: field("title"),

@@ -119,7 +119,27 @@ fn key_event(down: bool, key: &str, code: &str, text: Option<&str>, modifiers: u
         event["text"] = text.into();
         event["unmodifiedText"] = text.into();
     }
+    if let (true, Some(command)) = (down, editing_command(key, modifiers)) {
+        event["commands"] = json!([command]);
+    }
     event
+}
+
+/// A headless Chromium has no macOS menu to turn Cmd-A, Cmd-C, Cmd-X, Cmd-V, Cmd-Z and
+/// Shift-Cmd-Z into editing commands: the key down names its command.
+fn editing_command(key: &str, modifiers: u8) -> Option<&'static str> {
+    const META: u8 = 4;
+    const SHIFT: u8 = 8;
+    let command = match (modifiers, key.to_ascii_lowercase().as_str()) {
+        (META, "a") => "selectAll",
+        (META, "c") => "copy",
+        (META, "x") => "cut",
+        (META, "v") => "paste",
+        (META, "z") => "undo",
+        (m, "z") if m == META | SHIFT => "redo",
+        _ => return None,
+    };
+    Some(command)
 }
 
 /// The Windows virtual key code Chromium's editing commands read, from the DOM `code`.
@@ -216,6 +236,49 @@ mod tests {
         };
         assert_eq!(released.command().1["type"], "keyUp");
         assert!(released.command().1.get("text").is_none());
+    }
+
+    #[test]
+    fn mac_editing_shortcuts_carry_their_command() {
+        let down = |key: &str, modifiers| OwnerInput::Key {
+            down: true,
+            key: key.into(),
+            code: format!("Key{}", key.to_ascii_uppercase()),
+            text: None,
+            modifiers,
+        };
+        for (key, modifiers, command) in [
+            ("a", 4, "selectAll"),
+            ("c", 4, "copy"),
+            ("x", 4, "cut"),
+            ("v", 4, "paste"),
+            ("z", 4, "undo"),
+            ("z", 12, "redo"),
+            ("Z", 12, "redo"),
+        ] {
+            assert_eq!(
+                down(key, modifiers).command().1["commands"],
+                json!([command]),
+                "{key} {modifiers}"
+            );
+        }
+        for (key, modifiers) in [("a", 0), ("a", 2), ("a", 5), ("b", 4), ("a", 12)] {
+            assert!(
+                down(key, modifiers).command().1.get("commands").is_none(),
+                "{key} {modifiers}"
+            );
+        }
+        let up = OwnerInput::Key {
+            down: false,
+            key: "a".into(),
+            code: "KeyA".into(),
+            text: None,
+            modifiers: 4,
+        };
+        assert!(
+            up.command().1.get("commands").is_none(),
+            "a key up runs nothing"
+        );
     }
 
     #[test]

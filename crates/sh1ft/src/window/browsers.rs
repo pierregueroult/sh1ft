@@ -6,7 +6,7 @@
 //! followed at once by a new start never has its fresh profile deleted. An end is never
 //! dropped halfway: it runs on a detached task until done, and only a receiver waits on it.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque, hash_map};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -15,13 +15,17 @@ use std::time::{Duration, Instant};
 use futures::FutureExt;
 use futures::channel::oneshot;
 use futures::future::{self, Shared};
-use gpui::{AppContext, Context, Task};
+use gpui::{AppContext, Context, Entity, Focusable, Task, Window};
 use sh1ft_api::{ApiError, BROWSER_TIMEOUT_MS, BrowserCommand, BrowserResult, Call, ErrorCode};
 use sh1ft_browser::fleet::{self, Ending, Use};
-use sh1ft_browser::{Browser, BrowserError, PageInfo, Queue, Viewport, launch};
+use sh1ft_browser::{Browser, BrowserError, Navigation, PageInfo, Viewport, launch};
 
 use super::WorkspaceWindow;
+use crate::browser::view::{BrowserView, BrowserViewEvent};
+use crate::browser::{browser_leaf, browser_target};
 use crate::core::run_dir;
+use crate::diff::review::sanitize;
+use crate::sections::task_title;
 use crate::workspace::Workspace;
 
 type Reply = oneshot::Sender<Result<serde_json::Value, ApiError>>;
@@ -47,8 +51,6 @@ pub(super) const END_TIMEOUT: Duration = Duration::from_secs(12);
 /// deletes the profile.
 pub struct BrowserSlot {
     pub(super) browser: Arc<Browser>,
-    #[expect(dead_code, reason = "the owner's input goes through it (Task 11)")]
-    pub(super) queue: Queue,
     pub(super) last_used: Instant,
     pub(super) history: History,
     /// Started again on the kept profile after the previous one ended: the next answer says so.
@@ -284,7 +286,6 @@ impl WorkspaceWindow {
         self.browsers.insert(
             task.to_owned(),
             BrowserSlot {
-                queue: browser.queue().clone(),
                 browser: browser.clone(),
                 last_used: Instant::now(),
                 history: History::default(),
@@ -307,6 +308,7 @@ impl WorkspaceWindow {
             }
         }
         self.watch_idle(cx);
+        self.browsers_changed(cx);
         Ok(browser)
     }
 
@@ -322,11 +324,12 @@ impl WorkspaceWindow {
         slot.stopping = true;
         let browser = slot.browser.clone();
         self.end_browser(task, browser, Ending::Crash, cx);
+        self.browsers_changed(cx);
         true
     }
 
-    /// The browsers whose Chromium still runs, for the cap and the idle stop. None is on screen
-    /// before the browser pane exists.
+    /// The browsers whose Chromium still runs, for the cap and the idle stop; one whose pane
+    /// is shown is on screen.
     fn browser_uses(&self) -> Vec<Use> {
         self.browsers
             .iter()
@@ -334,7 +337,7 @@ impl WorkspaceWindow {
             .map(|(task, slot)| Use {
                 task: task.clone(),
                 last_used: slot.last_used,
-                on_screen: false,
+                on_screen: self.browsers_shown.contains(task),
             })
             .collect()
     }
@@ -373,6 +376,7 @@ impl WorkspaceWindow {
     fn end_task_browser(&mut self, task: &str, cx: &mut Context<Self>) -> Option<Done> {
         let slot = self.browsers.remove(task)?;
         self.end_browser(task, slot.browser, Ending::Normal, cx);
+        self.browsers_changed(cx);
         self.browser_work.ending.get(task).cloned()
     }
 
@@ -451,6 +455,7 @@ impl WorkspaceWindow {
         caller: String,
         call: Call,
         reply: Reply,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let Some(task) = self.caller_task(&caller) else {
@@ -460,6 +465,7 @@ impl WorkspaceWindow {
             }));
             return;
         };
+        let caller_leaf = caller.clone();
         let Call::Browser {
             command,
             intent,
@@ -488,6 +494,11 @@ impl WorkspaceWindow {
                 }));
             }
             command => {
+                // The first start of a task's browser shows its pane beside the caller; a
+                // later `open` never brings back a pane the owner minimized.
+                let first = matches!(command, BrowserCommand::Open { .. })
+                    && !self.browsers.contains_key(&task)
+                    && !self.browser_work.starting.contains_key(&task);
                 let timeout = Duration::from_millis(timeout_ms.unwrap_or(BROWSER_TIMEOUT_MS));
                 let gesture = Gesture {
                     agent: Some(caller),
@@ -496,7 +507,10 @@ impl WorkspaceWindow {
                     at: Instant::now(),
                     result: GestureResult::Running,
                 };
-                self.drive_browser(task, gesture, command, timeout, reply, cx);
+                self.drive_browser(task.clone(), gesture, command, timeout, reply, cx);
+                if first {
+                    self.show_browser_pane(&task, &caller_leaf, false, window, cx);
+                }
             }
         }
     }
@@ -522,6 +536,7 @@ impl WorkspaceWindow {
                 Ok(browser) => browser,
                 Err(error) => {
                     let _ = reply.send(Err(api_error_of(error)));
+                    let _ = this.update(cx, |w, cx| w.browsers_changed(cx));
                     return;
                 }
             };
@@ -615,6 +630,244 @@ impl WorkspaceWindow {
         })
         .detach();
         finished.shared()
+    }
+
+    /// The pane of `task`'s browser, if its leaf is in a tab.
+    pub fn browser_view(&self, task: &str) -> Option<&Entity<BrowserView>> {
+        self.browser_views.get(task).map(|(view, _)| view)
+    }
+
+    /// Shows the browser pane of `task` right of `beside` (else of the task's focused pane),
+    /// focused when `select`. One already there, in the tree or on the shelf, stays where it
+    /// is unless `select`.
+    pub fn show_browser_pane(
+        &mut self,
+        task: &str,
+        beside: &str,
+        select: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let before = self.before_change();
+        if self.workspace.open_browser(task, beside, select).is_some() {
+            self.after_change(before, window, cx);
+        }
+    }
+
+    /// `+ Add` > Browser: the selected task's browser pane right of the focused pane, focused,
+    /// its browser started if it has none.
+    pub(super) fn add_browser_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.workspace.selected_tab() else {
+            return;
+        };
+        let (task, beside) = (tab.key.clone(), tab.focused.clone());
+        let start = self.browser_for(&task, cx);
+        self.show_browser_pane(&task, &beside, true, window, cx);
+        cx.spawn(async move |this, cx| {
+            if start.await.is_err() {
+                let _ = this.update(cx, |w, cx| w.browsers_changed(cx));
+            }
+        })
+        .detach();
+    }
+
+    /// The address field of `task`'s browser pane opens, its pane focused.
+    pub fn edit_browser_address(
+        &mut self,
+        task: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(view) = self.browser_view(task).cloned() else {
+            return;
+        };
+        self.select_address(&browser_leaf(task), window, cx);
+        view.update(cx, |view, cx| view.edit_address(cx));
+        view.read(cx).focus_handle(cx).focus(window);
+    }
+
+    /// The owner's navigation from the pane's bar, ahead of waiting agents and whoever has
+    /// control, kept in the browser's history as the owner's.
+    pub fn navigate_browser(&mut self, task: &str, navigation: Navigation, cx: &mut Context<Self>) {
+        let Some(browser) = self
+            .browsers
+            .get(task)
+            .filter(|slot| !slot.stopping && !slot.browser.exited())
+            .map(|slot| slot.browser.clone())
+        else {
+            return;
+        };
+        let gesture = Gesture {
+            agent: None,
+            words: owner_words(&navigation),
+            intent: None,
+            at: Instant::now(),
+            result: GestureResult::Running,
+        };
+        let entry = self.begin_gesture(task, &browser, gesture);
+        let task = task.to_owned();
+        cx.spawn(async move |this, cx| {
+            let driven = browser.clone();
+            let outcome = cx
+                .background_spawn(async move {
+                    driven
+                        .page()
+                        .navigate_as_owner(&navigation, Duration::from_millis(BROWSER_TIMEOUT_MS))
+                        .await
+                })
+                .await
+                .map(|info| (info, None))
+                .map_err(api_error_of);
+            let _ = this.update(cx, |w, _| w.end_gesture(&task, &browser, entry, &outcome));
+        })
+        .detach();
+    }
+
+    /// The task browsers changed (one started, stopped or ended): their panes follow once the
+    /// current update is over, as after any change of layout.
+    pub(super) fn browsers_changed(&mut self, cx: &mut Context<Self>) {
+        let handle = self.handle;
+        let this = cx.entity().downgrade();
+        cx.defer(move |cx| {
+            let _ = handle.update(cx, |_, window, cx| {
+                let _ = this.update(cx, |w, cx| {
+                    let before = w.before_change();
+                    w.after_change(before, window, cx);
+                });
+            });
+        });
+    }
+
+    /// The browser panes follow their browsers: a pane whose browser is gone (no slot, no start
+    /// under way) leaves its task; each pane in a tab has its view, which streams from the
+    /// browser while its Chromium runs.
+    pub(super) fn sync_browser_panes(&mut self, cx: &mut Context<Self>) {
+        self.browser_work.prune();
+        let leaves: Vec<String> = self
+            .workspace
+            .tabs
+            .iter()
+            .flat_map(|t| t.leaves())
+            .filter(|leaf| browser_target(leaf).is_some())
+            .map(str::to_owned)
+            .collect();
+        let mut kept = HashSet::new();
+        for leaf in leaves {
+            let Some(task) = browser_target(&leaf) else {
+                continue;
+            };
+            if self.browsers.contains_key(task) || self.browser_work.starting.contains_key(task) {
+                kept.insert(task.to_owned());
+            } else {
+                self.workspace.close_leaf(&leaf);
+            }
+        }
+        self.browser_views.retain(|task, _| kept.contains(task));
+        for task in kept {
+            if let hash_map::Entry::Vacant(slot) = self.browser_views.entry(task) {
+                let view = cx.new(BrowserView::new);
+                let key = slot.key().clone();
+                let events = cx.subscribe(&view, move |w, _, event, cx| match event {
+                    BrowserViewEvent::Navigate(navigation) => {
+                        w.navigate_browser(&key, navigation.clone(), cx);
+                    }
+                    BrowserViewEvent::Changed => cx.notify(),
+                });
+                slot.insert((view, events));
+            }
+        }
+        for (task, (view, _)) in &self.browser_views {
+            let browser = self
+                .browsers
+                .get(task)
+                .filter(|slot| !slot.stopping && !slot.browser.exited())
+                .map(|slot| slot.browser.clone());
+            // The address field closes once another pane has the focus.
+            let focused = self.workspace.focused_leaf() == Some(browser_leaf(task).as_str());
+            view.update(cx, |view, cx| {
+                view.set_browser(browser, cx);
+                if !focused {
+                    view.close_address(cx);
+                }
+            });
+        }
+    }
+
+    /// Only the panes of the selected task's tree stream, and of it only the filled one while
+    /// one fills it. A window in the background still shows its panes.
+    pub(super) fn update_browser_visibility(&mut self, cx: &mut Context<Self>) {
+        let shown: HashSet<String> = self
+            .workspace
+            .selected_tab()
+            .map(|tab| {
+                let leaves = if tab.zoomed {
+                    vec![tab.focused.as_str()]
+                } else {
+                    tab.visible()
+                };
+                leaves
+                    .into_iter()
+                    .filter_map(browser_target)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        for (task, (view, _)) in &self.browser_views {
+            let visible = shown.contains(task);
+            if view.read(cx).visible() != visible {
+                view.update(cx, |view, cx| view.set_visible(visible, cx));
+            }
+        }
+        self.browsers_shown = shown;
+    }
+
+    /// `cmd-w` on a browser pane: its browser ends, its page and profile gone, after a
+    /// question.
+    pub(super) fn close_browser_asking(
+        &mut self,
+        task: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let named = self.workspace.tabs.iter().find(|t| t.key == task);
+        let title = named.map_or_else(String::new, |tab| task_title(&self.workspace, tab));
+        let question = Some(browser_question(&title));
+        self.close_asking(super::HeldClose::Browser(task), question, window, cx);
+    }
+
+    /// Ends `task`'s browser and takes its pane away, without asking.
+    pub(super) fn close_browser_pane(
+        &mut self,
+        task: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Runs to its end on its own: nothing waits for it here.
+        drop(self.close_browser(task, cx));
+        let leaf = browser_leaf(task);
+        self.select_with(window, cx, |ws| ws.close_leaf(&leaf));
+    }
+}
+
+/// The question before a task's browser ends: the task by its title, and what goes with it.
+fn browser_question(task: &str) -> String {
+    let task = sanitize(task);
+    if task.is_empty() {
+        "Close this task's browser? Its page, cookies and data are deleted.".into()
+    } else {
+        format!(
+            "Close the browser of \u{201c}{task}\u{201d}? Its page, cookies and data are deleted."
+        )
+    }
+}
+
+/// What the owner's navigation does, in a few words, for the history: `goto <url>`.
+fn owner_words(navigation: &Navigation) -> String {
+    match navigation {
+        Navigation::Goto(url) => format!("goto {url}"),
+        Navigation::Reload => "reload".into(),
+        Navigation::Back => "go-back".into(),
+        Navigation::Forward => "go-forward".into(),
     }
 }
 
@@ -847,6 +1100,14 @@ mod tests {
         std::fs::write(&plain, "old").unwrap();
         assert_eq!(write_file(&plain, b"png").unwrap(), plain);
         assert_eq!(std::fs::read(&plain).unwrap(), b"png");
+    }
+
+    #[test]
+    fn the_close_question_names_the_task_and_its_cookies() {
+        let asked = browser_question("Hôtel Vaulnaire");
+        assert!(asked.contains("\u{201c}Hôtel Vaulnaire\u{201d}"), "{asked}");
+        assert!(asked.contains("cookies"), "{asked}");
+        assert!(browser_question("").contains("this task's browser"));
     }
 
     fn gesture(words: &str) -> Gesture {
