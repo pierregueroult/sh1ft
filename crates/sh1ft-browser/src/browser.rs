@@ -3,6 +3,7 @@
 
 use crate::dialogs::Dismissed;
 use crate::page::{Page, Viewport};
+use crate::queue::Queue;
 use crate::{BrowserError, Cdp, Event, cert};
 use serde_json::{Value, json};
 use smol::channel::{Receiver, Sender};
@@ -17,6 +18,15 @@ use std::time::Duration;
 const START_TIMEOUT: Duration = Duration::from_secs(20);
 /// Between `Browser.close` and a kill.
 const CLOSE_GRACE: Duration = Duration::from_secs(5);
+
+/// Who acts on the page. While the owner has control, agent commands that act on it (`goto`,
+/// `reload`, `go_back`, `go_forward`, `resize`) fail with `OwnerHasControl`; screenshots and
+/// reads still work.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Control {
+    Shared,
+    Owner,
+}
 
 pub struct Browser {
     cdp: Arc<Cdp>,
@@ -87,9 +97,25 @@ impl Browser {
         &self.cdp
     }
 
-    /// Every call in flight or to come, through `page()` or `cdp()`, answers `Closed` at once;
-    /// Chromium is asked to close, then killed if it still runs after 5 s.
+    /// The one queue the page's agent commands and the owner's input go through.
+    pub fn queue(&self) -> &Queue {
+        self.page.queue()
+    }
+
+    pub fn control(&self) -> Control {
+        self.page.control()
+    }
+
+    pub fn set_control(&self, control: Control) {
+        self.page.set_control(control);
+    }
+
+    /// Every call in flight or to come, through `page()`, `cdp()` or `queue()`, answers `Closed`
+    /// at once and the screencast's frames end; Chromium is asked to close, then killed if it
+    /// still runs after 5 s.
     pub async fn close(&self) {
+        self.page.queue().close();
+        self.page.end_relay();
         // Queued before the shut, so the writer still sends it.
         self.cdp.fire(None, "Browser.close", json!({}));
         self.cdp.shut();

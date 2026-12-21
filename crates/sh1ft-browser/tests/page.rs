@@ -2,42 +2,12 @@
 
 mod support;
 
-use serde_json::{Value, json};
-use sh1ft_browser::{Browser, BrowserError, Viewport};
+use serde_json::json;
+use sh1ft_browser::BrowserError;
 use std::time::{Duration, Instant};
-use support::{Profile, Server, TlsServer, chromium, free_port, lan_ipv4, png_size};
+use support::{Profile, Server, TlsServer, evaluate, free_port, lan_ipv4, png_size, start};
 
 const TIMEOUT: Duration = Duration::from_secs(10);
-
-async fn within<T>(limit: Duration, future: impl Future<Output = T>) -> T {
-    smol::future::or(future, async {
-        smol::Timer::after(limit).await;
-        panic!("nothing within {limit:?}")
-    })
-    .await
-}
-
-async fn start(profile: &Profile) -> Browser {
-    within(
-        Duration::from_secs(30),
-        Browser::start(&chromium(), &profile.0, Viewport::DEFAULT),
-    )
-    .await
-    .expect("start")
-}
-
-async fn evaluate(browser: &Browser, expression: &str) -> Value {
-    let reply = browser
-        .cdp()
-        .call(
-            Some(browser.page().session()),
-            "Runtime.evaluate",
-            json!({"expression": expression, "returnByValue": true}),
-        )
-        .await
-        .expect("Runtime.evaluate");
-    reply["result"]["value"].clone()
-}
 
 #[test]
 fn an_alert_during_load_is_dismissed_and_reported() {

@@ -6,10 +6,16 @@ mod cdp;
 pub mod cert;
 mod dialogs;
 mod error;
+mod input;
 pub mod launch;
 mod page;
+mod queue;
+mod screencast;
 
-pub use browser::Browser;
+pub use browser::{Browser, Control};
 pub use cdp::{Cdp, Event};
 pub use error::BrowserError;
+pub use input::{MouseButton, OwnerInput};
 pub use page::{Page, PageInfo, Viewport};
+pub use queue::{Queue, QueueGuard};
+pub use screencast::Frame;

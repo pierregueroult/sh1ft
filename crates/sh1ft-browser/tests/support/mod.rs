@@ -1,6 +1,14 @@
 //! What the page tests share: the shipped Chromium, a throwaway profile, a local HTTP server on
 //! 127.0.0.1 and an HTTPS server on a certificate made at test time.
 
+#![allow(
+    dead_code,
+    reason = "each test binary uses its own part of the support"
+)]
+
+use serde_json::{Value, json};
+use sh1ft_browser::{Browser, Viewport};
+
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream, UdpSocket};
 use std::os::unix::fs::PermissionsExt;
@@ -10,6 +18,39 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
+
+/// `future`, or a panic after `limit`.
+pub async fn within<T>(limit: Duration, future: impl Future<Output = T>) -> T {
+    smol::future::or(future, async {
+        smol::Timer::after(limit).await;
+        panic!("nothing within {limit:?}")
+    })
+    .await
+}
+
+/// A browser on the shipped Chromium, at the default viewport.
+pub async fn start(profile: &Profile) -> Browser {
+    within(
+        Duration::from_secs(30),
+        Browser::start(&chromium(), &profile.0, Viewport::DEFAULT),
+    )
+    .await
+    .expect("start")
+}
+
+/// The value of `expression` in the page.
+pub async fn evaluate(browser: &Browser, expression: &str) -> Value {
+    let reply = browser
+        .cdp()
+        .call(
+            Some(browser.page().session()),
+            "Runtime.evaluate",
+            json!({"expression": expression, "returnByValue": true}),
+        )
+        .await
+        .expect("Runtime.evaluate");
+    reply["result"]["value"].clone()
+}
 
 /// `SH1FT_CHROMIUM`, else the release `cargo xtask chromium` unpacked for the pinned tag.
 pub fn chromium() -> PathBuf {
@@ -119,7 +160,8 @@ pub fn lan_ipv4() -> Ipv4Addr {
 }
 
 /// Serves `tests/fixtures` over HTTP on 127.0.0.1, plus `/never.png` (headers, then nothing,
-/// until the server stops), `/hang` (no answer at all) and `/redirect?to=<url>` (a 302).
+/// until the server stops), `/hang` (no answer at all), `/redirect?to=<url>` (a 302) and
+/// `/late/<fixture>` (the connection accepted, the fixture served 2 s later).
 pub struct Server {
     port: u16,
     stop: Arc<AtomicBool>,
@@ -208,6 +250,16 @@ fn serve(mut stream: TcpStream, stop: &AtomicBool) {
     let head = String::from_utf8_lossy(&request);
     let target = head.split(' ').nth(1).unwrap_or("/").to_owned();
     let (path, query) = target.split_once('?').unwrap_or((&target, ""));
+    let path = match path.strip_prefix("/late/") {
+        Some(fixture) => {
+            let until = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < until && !stop.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            fixture
+        }
+        None => path,
+    };
     match path {
         "/never.png" => {
             let _ = stream.write_all(
@@ -335,4 +387,22 @@ pub fn png_size(png: &[u8]) -> (u32, u32) {
     let width = u32::from_be_bytes(png[16..20].try_into().expect("width"));
     let height = u32::from_be_bytes(png[20..24].try_into().expect("height"));
     (width, height)
+}
+
+/// Width and height from a JPEG's start-of-frame marker, baseline (SOF0) or progressive (SOF2).
+pub fn jpeg_size(jpeg: &[u8]) -> (u32, u32) {
+    assert!(jpeg.starts_with(&[0xff, 0xd8]), "not a JPEG");
+    let mut at = 2;
+    while at + 9 <= jpeg.len() {
+        assert_eq!(jpeg[at], 0xff, "no marker at {at}");
+        let marker = jpeg[at + 1];
+        let length = usize::from(u16::from_be_bytes([jpeg[at + 2], jpeg[at + 3]]));
+        if marker == 0xc0 || marker == 0xc2 {
+            let height = u16::from_be_bytes([jpeg[at + 5], jpeg[at + 6]]);
+            let width = u16::from_be_bytes([jpeg[at + 7], jpeg[at + 8]]);
+            return (u32::from(width), u32::from(height));
+        }
+        at += 2 + length;
+    }
+    panic!("no SOF0 or SOF2 marker")
 }

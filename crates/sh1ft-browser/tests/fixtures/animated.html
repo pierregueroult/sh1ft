@@ -1,0 +1,17 @@
+<!doctype html>
+<html lang="fr">
+<head><meta charset="utf-8"><title>Brumelonde - animé</title>
+<style>
+  body { margin: 0; background: #f4efe6; }
+  #bateau { position: absolute; top: 200px; width: 120px; height: 80px; background: #1f6f8b; }
+</style></head>
+<body><h1>Hôtel Brumelonde &amp; Spa</h1><div id="bateau"></div>
+<script>
+  const bateau = document.getElementById("bateau");
+  function avance(t) {
+    bateau.style.left = (100 + 400 * Math.abs(Math.sin(t / 500))) + "px";
+    requestAnimationFrame(avance);
+  }
+  requestAnimationFrame(avance);
+</script></body>
+</html>

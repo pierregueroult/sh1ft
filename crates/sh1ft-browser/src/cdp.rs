@@ -10,11 +10,15 @@ use smol::{Async, Task};
 use std::collections::HashMap;
 use std::future::Future;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 /// Page noise waiting to be read; beyond it, noise is dropped and counted.
 const NOISE_CAPACITY: usize = 1024;
+
+/// Past this, an empty splitter buffer gives its memory back (a screenshot can grow it to
+/// hundreds of MiB).
+const KEPT_CAPACITY: usize = 1024 * 1024;
 
 /// The largest message the reader reassembles; past it the pipe counts as broken. A full-page
 /// screenshot comes back as base64 inside one message.
@@ -50,6 +54,9 @@ struct Shared {
     /// Calls waiting for their reply by `id`; `None` once fd 4 has closed.
     pending: Mutex<Option<HashMap<u64, Sender<Reply>>>>,
     dropped: AtomicU64,
+    /// Whether the reader acknowledges a frame it replaces in the slot: off once nobody reads
+    /// the frames, so Chromium stops sending.
+    ack_replaced: AtomicBool,
 }
 
 impl Shared {
@@ -102,6 +109,7 @@ impl Cdp {
             next_id: AtomicU64::new(1),
             pending: Mutex::new(Some(HashMap::new())),
             dropped: AtomicU64::new(0),
+            ack_replaced: AtomicBool::new(true),
         });
         let (commands, queue) = smol::channel::unbounded();
         let (events_tx, events) = smol::channel::unbounded();
@@ -200,6 +208,23 @@ impl Cdp {
     /// The newest `Page.screencastFrame` not yet taken (a slot of one).
     pub fn frames(&self) -> Receiver<Event> {
         self.frames.clone()
+    }
+
+    /// Whether the reader acknowledges a frame it replaces in the slot (on at first).
+    pub(crate) fn ack_replaced_frames(&self, on: bool) {
+        self.shared.ack_replaced.store(on, Ordering::Relaxed);
+    }
+
+    /// Empties the frame slot, acknowledging the frame it held, so a later screencast starts
+    /// from a fresh frame and Chromium counts no frame in flight.
+    pub(crate) fn clear_frames(&self) {
+        while let Ok(frame) = self.frames.try_recv() {
+            self.fire(
+                frame.session.as_deref(),
+                "Page.screencastFrameAck",
+                json!({ "sessionId": frame.params["sessionId"] }),
+            );
+        }
     }
 }
 
@@ -345,7 +370,9 @@ impl Router {
     /// Keeps only the newest frame; the one it replaces is acknowledged here, so Chromium
     /// keeps sending. The ack is queued for the writer, its reply is never awaited.
     fn offer_frame(&self, frame: Event) {
-        if let Ok(replaced) = self.frame_rx.try_recv() {
+        if let Ok(replaced) = self.frame_rx.try_recv()
+            && self.shared.ack_replaced.load(Ordering::Relaxed)
+        {
             self.ack(&replaced);
         }
         let _ = self.frame_tx.try_send(frame);
@@ -439,6 +466,9 @@ impl Splitter {
             scan = start;
         }
         self.buf.drain(..start);
+        if self.buf.is_empty() && self.buf.capacity() > KEPT_CAPACITY {
+            self.buf = Vec::new();
+        }
         if self.buf.len() > self.limit {
             return Err(Overflow);
         }
@@ -446,24 +476,31 @@ impl Splitter {
     }
 }
 
+/// A fake Chromium on the other end of a socket pair, for the crate's unit tests.
 #[cfg(test)]
-mod tests {
+pub(crate) mod fake {
     use super::*;
-    use serde_json::json;
     use smol::Async;
-    use smol::io::{AsyncReadExt, AsyncWriteExt};
     use std::os::unix::net::UnixStream;
     use std::time::Duration;
 
     /// The Chromium side of a fake pipe.
-    struct Peer {
+    pub(crate) struct Peer {
         stream: Async<UnixStream>,
         splitter: Splitter,
         inbox: std::collections::VecDeque<Value>,
     }
 
     impl Peer {
-        async fn command(&mut self) -> Value {
+        pub(crate) fn over(stream: UnixStream) -> Peer {
+            Peer {
+                stream: Async::new(stream).expect("async"),
+                splitter: Splitter::limited(MESSAGE_LIMIT),
+                inbox: Default::default(),
+            }
+        }
+
+        pub(crate) async fn command(&mut self) -> Value {
             let mut chunk = [0u8; 4096];
             while self.inbox.is_empty() {
                 let n = self.stream.read(&mut chunk).await.expect("read");
@@ -478,32 +515,36 @@ mod tests {
             self.inbox.pop_front().expect("a command")
         }
 
-        async fn send(&mut self, message: Value) {
+        pub(crate) async fn send(&mut self, message: Value) {
             let mut bytes = serde_json::to_vec(&message).expect("json");
             bytes.push(0);
             self.stream.write_all(&bytes).await.expect("write");
         }
     }
 
-    fn connected() -> (Cdp, Peer) {
+    pub(crate) fn connected() -> (Cdp, Peer) {
         let (ours, theirs) = UnixStream::pair().expect("pair");
         let reader = Async::new(ours.try_clone().expect("clone")).expect("async");
         let writer = Async::new(ours).expect("async");
-        let peer = Peer {
-            stream: Async::new(theirs).expect("async"),
-            splitter: Splitter::limited(MESSAGE_LIMIT),
-            inbox: Default::default(),
-        };
-        (Cdp::over(reader, writer), peer)
+        (Cdp::over(reader, writer), Peer::over(theirs))
     }
 
-    async fn within<T>(future: impl Future<Output = T>) -> T {
+    pub(crate) async fn within<T>(future: impl Future<Output = T>) -> T {
         smol::future::or(future, async {
             smol::Timer::after(Duration::from_secs(5)).await;
             panic!("no answer within 5 s")
         })
         .await
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fake::{Peer, connected, within};
+    use super::*;
+    use serde_json::json;
+    use smol::Async;
+    use std::os::unix::net::UnixStream;
 
     #[test]
     fn frames_split_on_nul() {
@@ -552,11 +593,7 @@ mod tests {
             let (ours, theirs) = UnixStream::pair().expect("pair");
             let reader = Async::new(ours.try_clone().expect("clone")).expect("async");
             let cdp = Cdp::over_limited(reader, Async::new(ours).expect("async"), 64);
-            let mut peer = Peer {
-                stream: Async::new(theirs).expect("async"),
-                splitter: Splitter::limited(MESSAGE_LIMIT),
-                inbox: Default::default(),
-            };
+            let mut peer = Peer::over(theirs);
             let events = cdp.events();
             let call = smol::spawn(cdp.call(None, "Page.captureScreenshot", json!({})));
             let command = peer.command().await;
@@ -804,6 +841,94 @@ mod tests {
             assert_eq!(newest.params["sessionId"], 2);
             assert!(cdp.frames().is_empty());
             assert!(cdp.events().is_empty(), "frames never reach events()");
+        }));
+    }
+
+    #[test]
+    fn a_stalled_consumer_never_blocks_replies() {
+        smol::block_on(within(async {
+            let (cdp, mut peer) = connected();
+            let _noise = cdp.noise();
+            for _ in 0..5000 {
+                peer.send(
+                    json!({"method": "Runtime.consoleAPICalled", "params": {}, "sessionId": "S1"}),
+                )
+                .await;
+            }
+            let call = smol::spawn(cdp.call(None, "Browser.getVersion", json!({})));
+            let command = peer.command().await;
+            peer.send(json!({"id": command["id"], "result": {"product": "Brumelonde"}}))
+                .await;
+            assert_eq!(call.await, Ok(json!({"product": "Brumelonde"})));
+            assert!(cdp.dropped() > 0, "the flood overflowed the noise channel");
+        }));
+    }
+
+    #[test]
+    fn lifecycle_events_survive_a_flood() {
+        smol::block_on(within(async {
+            let (cdp, mut peer) = connected();
+            for _ in 0..5000 {
+                peer.send(
+                    json!({"method": "Runtime.consoleAPICalled", "params": {}, "sessionId": "S1"}),
+                )
+                .await;
+            }
+            peer.send(json!({"method": "Page.loadEventFired", "params": {}, "sessionId": "S1"}))
+                .await;
+            let loaded = cdp.events().recv().await.expect("event");
+            assert_eq!(loaded.method, "Page.loadEventFired");
+            assert!(cdp.dropped() > 0, "the flood overflowed the noise channel");
+        }));
+    }
+
+    #[test]
+    fn the_splitter_gives_back_a_big_buffer() {
+        let mut splitter = Splitter::limited(MESSAGE_LIMIT);
+        let mut big = vec![b'A'; 4 * 1024 * 1024];
+        big.push(0);
+        let mut sizes = Vec::new();
+        splitter
+            .feed(&big, |m| sizes.push(m.len()))
+            .expect("under the limit");
+        assert_eq!(sizes, [4 * 1024 * 1024]);
+        assert!(
+            splitter.buf.capacity() <= 1024 * 1024,
+            "{} bytes kept",
+            splitter.buf.capacity()
+        );
+        // A tail still waiting keeps its buffer until it is delivered.
+        splitter
+            .feed(&big[..2 * 1024 * 1024], |_| panic!("delivered"))
+            .expect("under the limit");
+        assert!(splitter.buf.capacity() >= 2 * 1024 * 1024);
+        splitter
+            .feed(b"\0", |m| sizes.push(m.len()))
+            .expect("under the limit");
+        assert!(splitter.buf.capacity() <= 1024 * 1024);
+    }
+
+    #[test]
+    fn clearing_frames_empties_the_slot_and_acks_what_it_held() {
+        smol::block_on(within(async {
+            let (cdp, mut peer) = connected();
+            peer.send(json!({
+                "method": "Page.screencastFrame",
+                "params": {"data": "", "sessionId": 4, "metadata": {}},
+                "sessionId": "S1",
+            }))
+            .await;
+            let call = smol::spawn(cdp.call(None, "Browser.getVersion", json!({})));
+            let command = peer.command().await;
+            peer.send(json!({"id": command["id"], "result": {}})).await;
+            call.await.expect("the frame came before this reply");
+            assert_eq!(cdp.frames().len(), 1);
+            cdp.clear_frames();
+            assert!(cdp.frames().is_empty());
+            let ack = peer.command().await;
+            assert_eq!(ack["method"], "Page.screencastFrameAck");
+            assert_eq!(ack["params"], json!({"sessionId": 4}));
+            assert_eq!(ack["sessionId"], "S1");
         }));
     }
 }

@@ -1,13 +1,17 @@
-//! The task browser's page: navigation, history, viewport and screenshots.
+//! The task browser's page: navigation, history, viewport, screenshots, the screencast and the
+//! owner's input.
 
-use crate::browser::Subscribers;
+use crate::browser::{Control, Subscribers};
 use crate::dialogs::Dismissed;
+use crate::input::OwnerInput;
+use crate::queue::{Queue, QueueGuard};
+use crate::screencast::{self, Frame, Relay};
 use crate::{BrowserError, Cdp, Event, base64, cert};
 use serde_json::{Value, json};
 use smol::Timer;
-use smol::channel::Receiver;
+use smol::channel::{Receiver, Sender};
 use std::future::Future;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 /// A refused connection is retried this long at least (a dev server still starting).
@@ -51,6 +55,13 @@ pub struct Page {
     viewport: Mutex<Viewport>,
     /// Never receives: it closes when the browser does.
     closed: Receiver<()>,
+    queue: Queue,
+    control: Mutex<Control>,
+    /// The latest agent navigation sent; sending a later one closes its channel, which ends
+    /// the earlier one's wait at once.
+    latest: Mutex<Option<Latest>>,
+    /// The relay of the running screencast; dropping it ends the consumer's frames.
+    screencast: Mutex<Option<Relay>>,
 }
 
 impl Page {
@@ -71,7 +82,23 @@ impl Page {
             dismissed,
             viewport: Mutex::new(viewport),
             closed,
+            queue: Queue::default(),
+            control: Mutex::new(Control::Shared),
+            latest: Mutex::new(None),
+            screencast: Mutex::new(None),
         }
+    }
+
+    pub(crate) fn queue(&self) -> &Queue {
+        &self.queue
+    }
+
+    pub(crate) fn control(&self) -> Control {
+        *lock(&self.control)
+    }
+
+    pub(crate) fn set_control(&self, control: Control) {
+        *lock(&self.control) = control;
     }
 
     /// The flat CDP session of the page.
@@ -81,16 +108,16 @@ impl Page {
 
     /// Navigates, retrying a refused connection every 250 ms for 30 s (or `timeout` if longer),
     /// then waits for `load` within `timeout`.
+    /// A later agent navigation, sent meanwhile, ends this one at once with
+    /// `Refused("another navigation replaced this one: <its URL>")`.
     pub async fn goto(&self, url: &str, timeout: Duration) -> Result<PageInfo, BrowserError> {
         self.guarded(self.navigate(url, timeout)).await
     }
 
     pub async fn reload(&self, timeout: Duration) -> Result<PageInfo, BrowserError> {
-        self.guarded(self.move_in_history(
-            "the reload",
-            timeout,
-            self.call("Page.reload", json!({})),
-        ))
+        self.guarded(self.move_in_history("the reload", timeout, || {
+            self.call("Page.reload", json!({}))
+        }))
         .await
     }
 
@@ -112,7 +139,66 @@ impl Page {
             height,
             scale,
         };
-        self.guarded(self.within_call_timeout("the resize", self.apply_viewport(viewport)))
+        let resize = async {
+            let _slot = self.agent_slot().await?;
+            self.apply_viewport(viewport).await
+        };
+        self.guarded(self.within_call_timeout("the resize", resize))
+            .await
+    }
+
+    /// Streams frames of at most `max_width` x `max_height` device pixels (the pane's size), a
+    /// slot of one: read each frame, then `ack` it once painted. A running screencast is
+    /// replaced. The receiver closes when the screencast stops or the browser closes.
+    pub async fn start_screencast(
+        &self,
+        max_width: u32,
+        max_height: u32,
+    ) -> Result<Receiver<Frame>, BrowserError> {
+        self.end_relay();
+        self.cdp.clear_frames();
+        let (relay, frames) =
+            screencast::relay(self.cdp.clone(), self.session.clone(), self.cdp.frames());
+        *lock(&self.screencast) = Some(relay);
+        let start = self.call(
+            "Page.startScreencast",
+            screencast::start_params(max_width, max_height),
+        );
+        let started = self
+            .guarded(self.within_call_timeout("the screencast", start))
+            .await;
+        if let Err(error) = started {
+            self.end_relay();
+            return Err(error);
+        }
+        Ok(frames)
+    }
+
+    /// Lets Chromium send the next frame.
+    pub fn ack(&self, frame: i64) {
+        screencast::ack(&self.cdp, &self.session, frame);
+    }
+
+    /// Stops the screencast: its receiver closes, and no frame of it is left for the next one.
+    pub async fn stop_screencast(&self) {
+        self.end_relay();
+        let stop = self.call("Page.stopScreencast", json!({}));
+        // A browser that has closed or does not answer has stopped streaming to us anyway.
+        let _ = self
+            .guarded(self.within_call_timeout("the screencast to stop", stop))
+            .await;
+        // Frames sent before the reply are routed before it: the slot holds the last of them.
+        self.cdp.clear_frames();
+    }
+
+    /// The owner's input, ahead of waiting agents; it works whoever has control.
+    pub async fn input(&self, input: OwnerInput) -> Result<(), BrowserError> {
+        let send = async {
+            let _slot = self.queue.owner().await?;
+            let (method, params) = input.command();
+            self.call(method, params).await.map(drop)
+        };
+        self.guarded(self.within_call_timeout("the owner's input", send))
             .await
     }
 
@@ -135,7 +221,7 @@ impl Page {
     }
 
     pub async fn info(&self) -> Result<PageInfo, BrowserError> {
-        self.guarded(self.within_call_timeout("the page's address", self.current()))
+        self.guarded(self.within_call_timeout("the page's address", self.current(None)))
             .await
     }
 
@@ -154,8 +240,79 @@ impl Page {
         Ok(())
     }
 
-    fn lock_viewport(&self) -> std::sync::MutexGuard<'_, Viewport> {
-        self.viewport.lock().unwrap_or_else(PoisonError::into_inner)
+    fn lock_viewport(&self) -> MutexGuard<'_, Viewport> {
+        lock(&self.viewport)
+    }
+
+    /// Ends the screencast's relay, if any: its consumer's receiver closes.
+    pub(crate) fn end_relay(&self) {
+        lock(&self.screencast).take();
+    }
+
+    /// The queue's slot for an agent command that acts on the page, unless the owner has
+    /// control, before or while it waited.
+    async fn agent_slot(&self) -> Result<QueueGuard, BrowserError> {
+        self.agents_may_act()?;
+        let slot = self.queue.agent().await?;
+        self.agents_may_act()?;
+        Ok(slot)
+    }
+
+    fn agents_may_act(&self) -> Result<(), BrowserError> {
+        match self.control() {
+            Control::Shared => Ok(()),
+            Control::Owner => Err(BrowserError::OwnerHasControl),
+        }
+    }
+
+    /// Sends a navigation to `target` (its URL, or what it does) built by `send`. The agent
+    /// slot is held only while the command is queued for the writer, which keeps the order of
+    /// the commands: `send` must queue it when called, as `Page::call` does. The answer comes
+    /// only once the response commits (seconds for a slow dev server) and is awaited outside
+    /// the slot. Refused when `previous`, the attempt this one retries, was replaced: checked
+    /// in the slot, so a retry never re-navigates over a later navigation. Returns the answer
+    /// and a channel that closes when a later agent navigation is sent.
+    async fn send_navigation<F>(
+        &self,
+        target: &str,
+        previous: Option<&Receiver<()>>,
+        send: impl FnOnce() -> F,
+    ) -> Result<(Value, Receiver<()>), BrowserError>
+    where
+        F: Future<Output = Result<Value, BrowserError>>,
+    {
+        let (answer, replaced) = {
+            let _slot = self.agent_slot().await?;
+            if previous.is_some_and(Receiver::is_closed) {
+                return Err(self.replaced_error());
+            }
+            let (sent, replaced) = smol::channel::bounded(1);
+            let latest = Latest {
+                target: target.to_owned(),
+                sent,
+            };
+            if let Some(previous) = lock(&self.latest).replace(latest) {
+                previous.sent.close();
+            }
+            (send(), replaced)
+        };
+        let answer = smol::future::or(self.until_replaced(&replaced), answer).await?;
+        Ok((answer, replaced))
+    }
+
+    /// Ends, with the later navigation's target, once `replaced` closes.
+    async fn until_replaced<T>(&self, replaced: &Receiver<()>) -> Result<T, BrowserError> {
+        // Nothing is ever sent: this ends when the channel closes.
+        let _ = replaced.recv().await;
+        Err(self.replaced_error())
+    }
+
+    fn replaced_error(&self) -> BrowserError {
+        let target = lock(&self.latest)
+            .as_ref()
+            .map(|latest| latest.target.clone())
+            .unwrap_or_default();
+        BrowserError::Refused(format!("another navigation replaced this one: {target}"))
     }
 
     fn call(
@@ -190,19 +347,34 @@ impl Page {
     async fn navigate(&self, url: &str, timeout: Duration) -> Result<PageInfo, BrowserError> {
         let retry_for = timeout.max(RETRY_REFUSED);
         let retry_until = Instant::now() + retry_for;
-        let (events, loader) = loop {
+        let mut previous = None;
+        let (events, loader, replaced) = loop {
             // A fresh subscription per attempt: the error pages of refused attempts stay out.
             let events = self.subscribers.subscribe();
-            let reply = before(
+            let (reply, replaced) = before(
                 Instant::now() + timeout,
-                self.call("Page.navigate", json!({"url": url})),
+                self.send_navigation(url, previous.as_ref(), || {
+                    self.call("Page.navigate", json!({"url": url}))
+                }),
                 || format!("{url}: no answer within {timeout:?}"),
             )
             .await?;
             match reply["errorText"].as_str().unwrap_or_default() {
-                "" => break (events, reply["loaderId"].as_str().map(str::to_owned)),
+                "" => {
+                    break (
+                        events,
+                        reply["loaderId"].as_str().map(str::to_owned),
+                        replaced,
+                    );
+                }
                 "net::ERR_CONNECTION_REFUSED" if Instant::now() + RETRY_EVERY < retry_until => {
-                    Timer::after(RETRY_EVERY).await;
+                    // Retrying after a later navigation would undo it.
+                    let pause = async {
+                        Timer::after(RETRY_EVERY).await;
+                        Ok(())
+                    };
+                    smol::future::or(self.until_replaced(&replaced), pause).await?;
+                    previous = Some(replaced);
                 }
                 "net::ERR_CONNECTION_REFUSED" => {
                     return Err(BrowserError::Timeout(format!(
@@ -220,14 +392,18 @@ impl Page {
                 }
             }
         };
-        // No loader: a navigation inside the document, which fires no `load`.
-        if let Some(loader) = loader {
-            self.wait_load(&events, &loader, Instant::now() + timeout, || {
-                format!("{url}: load did not fire within {timeout:?}")
-            })
-            .await?;
-        }
-        self.current().await
+        let settle = async {
+            // No loader: a navigation inside the document, which fires no `load`.
+            if let Some(loader) = loader {
+                self.wait_load(&events, &loader, Instant::now() + timeout, || {
+                    format!("{url}: load did not fire within {timeout:?}")
+                })
+                .await?;
+            }
+            self.current(Some(&replaced)).await
+        };
+        // Polled first: once replaced, this navigation never answers with the later one's page.
+        smol::future::or(self.until_replaced(&replaced), settle).await
     }
 
     /// A refused certificate shows only as `net::ERR_ABORTED` in the navigation's answer: the
@@ -250,6 +426,8 @@ impl Page {
     }
 
     async fn step(&self, by: i64, timeout: Duration) -> Result<PageInfo, BrowserError> {
+        // Before the history is read, so the owner's control wins over an edge of the history.
+        self.agents_may_act()?;
         let history = self.call("Page.getNavigationHistory", json!({})).await?;
         let current = history["currentIndex"].as_i64().unwrap_or_default();
         let entry = usize::try_from(current + by)
@@ -263,10 +441,8 @@ impl Page {
             };
             return Err(BrowserError::Refused(edge.into()));
         };
-        let command = self.call(
-            "Page.navigateToHistoryEntry",
-            json!({"entryId": entry["id"]}),
-        );
+        let entry = entry["id"].clone();
+        let command = || self.call("Page.navigateToHistoryEntry", json!({"entryId": entry}));
         let what = if by < 0 {
             "going back"
         } else {
@@ -275,25 +451,32 @@ impl Page {
         self.move_in_history(what, timeout, command).await
     }
 
-    /// Sends a history command, then waits for the main frame to commit and load.
-    async fn move_in_history(
+    /// Sends a history command, then waits for the main frame to commit and load; a later
+    /// agent navigation ends the wait at once with `Refused`.
+    async fn move_in_history<F>(
         &self,
         what: &str,
         timeout: Duration,
-        command: impl Future<Output = Result<Value, BrowserError>>,
-    ) -> Result<PageInfo, BrowserError> {
+        command: impl FnOnce() -> F,
+    ) -> Result<PageInfo, BrowserError>
+    where
+        F: Future<Output = Result<Value, BrowserError>>,
+    {
         let events = self.subscribers.subscribe();
         let deadline = Instant::now() + timeout;
-        before(deadline, command, || {
+        let (_, replaced) = before(deadline, self.send_navigation(what, None, command), || {
             format!("{what}: no answer within {timeout:?}")
         })
         .await?;
-        let late = || format!("{what}: load did not fire within {timeout:?}");
-        let loader = before(deadline, self.committed(&events), late).await?;
-        if let Some(loader) = loader {
-            self.wait_load(&events, &loader, deadline, late).await?;
-        }
-        self.current().await
+        let settle = async {
+            let late = || format!("{what}: load did not fire within {timeout:?}");
+            let loader = before(deadline, self.committed(&events), late).await?;
+            if let Some(loader) = loader {
+                self.wait_load(&events, &loader, deadline, late).await?;
+            }
+            self.current(Some(&replaced)).await
+        };
+        smol::future::or(self.until_replaced(&replaced), settle).await
     }
 
     /// The loader of the next main-frame document, or `None` when nothing will load (a move
@@ -351,8 +534,14 @@ impl Page {
     }
 
     /// The current history entry, and the dialogs dismissed since the previous answer.
-    async fn current(&self) -> Result<PageInfo, BrowserError> {
+    /// For a navigation's answer, `replaced` is its channel: if a later navigation was sent
+    /// meanwhile, the history may already be the later one's, so the answer is refused and the
+    /// dialogs stay for the later one's answer.
+    async fn current(&self, replaced: Option<&Receiver<()>>) -> Result<PageInfo, BrowserError> {
         let history = self.call("Page.getNavigationHistory", json!({})).await?;
+        if replaced.is_some_and(Receiver::is_closed) {
+            return Err(self.replaced_error());
+        }
         let entry = history["currentIndex"]
             .as_u64()
             .and_then(|index| history["entries"].get(usize::try_from(index).ok()?));
@@ -362,11 +551,7 @@ impl Page {
                 .unwrap_or_default()
                 .to_owned()
         };
-        let (dismissed_dialogs, more_dialogs) = self
-            .dismissed
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
+        let (dismissed_dialogs, more_dialogs) = lock(&self.dismissed).take();
         Ok(PageInfo {
             url: field("url"),
             title: field("title"),
@@ -387,4 +572,14 @@ async fn before<T>(
         Err(BrowserError::Timeout(what()))
     })
     .await
+}
+
+/// The latest agent navigation: its target, and the channel its waits hold.
+struct Latest {
+    target: String,
+    sent: Sender<()>,
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
