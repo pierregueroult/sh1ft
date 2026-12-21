@@ -3,7 +3,8 @@
 
 use crate::{Browser, BrowserError};
 use std::collections::HashSet;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+use std::io::Write;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -30,6 +31,25 @@ fn task_dir(run: &Path, task: &str) -> Result<PathBuf, BrowserError> {
 /// Exactly 16 lowercase hex characters: one plain path component, never `..`, `/` or empty.
 pub fn is_task_key(task: &str) -> bool {
     task.len() == KEY_LEN && task.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Writes `bytes` to the file `path`, created or replaced, never through a symlink: a `path`
+/// that is one fails as `InvalidInput`, its target left as it was.
+pub fn write_no_follow(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+        .map_err(|error| match error.raw_os_error() {
+            Some(libc::ELOOP) => std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "is a symlink, never written through",
+            ),
+            _ => error,
+        })?
+        .write_all(bytes)
 }
 
 /// Creates `dir` and its missing parents with mode 0700, then refuses it unless it is a real

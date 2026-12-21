@@ -48,6 +48,35 @@ fn help_exits_0() {
     assert!(String::from_utf8_lossy(&out.stdout).starts_with("usage: sh1ft"));
 }
 
+/// `sh1ft browser help` prints the reference with no socket and no token: it never calls the app.
+#[test]
+fn browser_help_needs_no_app() {
+    for args in [&["browser", "help"][..], &["browser", "goto", "--help"]] {
+        let out = sh1ft(args, None);
+        assert_eq!(out.status.code(), Some(0), "{args:?}");
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(text.starts_with("usage: sh1ft browser"), "{text}");
+        for command in [
+            "open",
+            "goto",
+            "reload",
+            "go-back",
+            "go-forward",
+            "close",
+            "screenshot",
+            "resize",
+        ] {
+            assert!(
+                text.lines().any(|l| l.trim_start().starts_with(command)),
+                "{command}: {text}"
+            );
+        }
+        assert!(out.stderr.is_empty());
+    }
+    let out = sh1ft(&["browser"], None);
+    assert_eq!(out.status.code(), Some(2), "no command is a usage error");
+}
+
 /// A refusal: its rule on stderr, exit 1. The request carries the command's own folder.
 #[test]
 fn refusal_exits_1() {

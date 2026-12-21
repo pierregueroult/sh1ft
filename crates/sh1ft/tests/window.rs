@@ -2733,6 +2733,8 @@ fn browser_close_from_a_pane_ends_its_tasks_browser(cx: &mut TestAppContext) {
     let (reply, answer) = futures::channel::oneshot::channel();
     let call = Call::Browser {
         command: BrowserCommand::Close,
+        intent: None,
+        timeout_ms: None,
     };
     block_on(requests.send(UiRequest::Browser {
         caller: address,

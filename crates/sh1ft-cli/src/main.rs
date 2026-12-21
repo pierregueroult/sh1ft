@@ -12,13 +12,17 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 
-use sh1ft_api::{Call, ENV_SOCKET, ENV_TOKEN, PROTOCOL_VERSION, Request};
+use sh1ft_api::{
+    BROWSER_START, BrowserCommand, Call, ENV_SOCKET, ENV_TOKEN, PROTOCOL_VERSION, Request,
+};
 
 use args::Command;
 
 const REFUSED: u8 = 1;
 const USAGE: u8 = 2;
 const OUTSIDE_SH1FT: u8 = 3;
+/// How much longer than a browser command's budget the command waits for the app's answer.
+const BROWSER_MARGIN: Duration = Duration::from_secs(5);
 
 fn main() -> ExitCode {
     ExitCode::from(run())
@@ -34,6 +38,10 @@ fn run() -> u8 {
     };
     let command = match args::parse(&args) {
         Ok(Command::Help) => return print(args::USAGE),
+        Ok(Command::Browser {
+            command: BrowserCommand::Help,
+            ..
+        }) => return print(args::BROWSER_USAGE),
         Ok(Command::Context { .. }) => return context(),
         Ok(command) => command,
         Err(message) => return usage(&message),
@@ -135,6 +143,16 @@ fn call_of(command: &Command, cwd: PathBuf) -> Call {
         Command::Stop { child, .. } => Call::Stop {
             child: child.clone(),
         },
+        Command::Browser {
+            command,
+            intent,
+            timeout_ms,
+            ..
+        } => Call::Browser {
+            command: command.clone(),
+            intent: intent.clone(),
+            timeout_ms: *timeout_ms,
+        },
     }
 }
 
@@ -153,8 +171,13 @@ fn timeout(call: &Call) -> Duration {
         | Call::Send { .. }
         | Call::Interrupt { .. }
         | Call::Stop { .. } => 15,
-        // A close can wait 5 s for Chromium, then 5 s for its helpers.
-        Call::Browser { .. } => 15,
+        // The app answers within the browser's start and the command's budget, the margin
+        // past them is the link's.
+        Call::Browser {
+            command,
+            timeout_ms,
+            ..
+        } => return BROWSER_START + command.budget(*timeout_ms) + BROWSER_MARGIN,
     })
 }
 
@@ -208,6 +231,31 @@ mod tests {
         assert_eq!(
             timeout(&Call::Stop { child: "t4".into() }),
             Duration::from_secs(15)
+        );
+    }
+
+    #[test]
+    fn browser_timeouts_outlast_the_app() {
+        let browser = |command: BrowserCommand, timeout_ms: Option<u64>| Call::Browser {
+            command,
+            intent: None,
+            timeout_ms,
+        };
+        let goto = BrowserCommand::Goto { url: "x".into() };
+        assert_eq!(
+            timeout(&browser(goto.clone(), None)),
+            Duration::from_secs(77)
+        );
+        assert_eq!(timeout(&browser(goto, Some(2000))), Duration::from_secs(69));
+        let open = BrowserCommand::Open { url: None };
+        assert_eq!(timeout(&browser(open, None)), Duration::from_secs(77));
+        assert_eq!(
+            timeout(&browser(BrowserCommand::Reload, Some(1000))),
+            Duration::from_secs(38)
+        );
+        assert_eq!(
+            timeout(&browser(BrowserCommand::Close, None)),
+            Duration::from_secs(47)
         );
     }
 }

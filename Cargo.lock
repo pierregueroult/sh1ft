@@ -5112,6 +5112,7 @@ dependencies = [
  "serde_json",
  "sh1ft",
  "sh1ft-api",
+ "sh1ft-browser",
  "sh1ft-forge",
  "smol",
  "tempfile",

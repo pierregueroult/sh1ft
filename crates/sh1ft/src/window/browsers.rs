@@ -6,8 +6,9 @@
 //! followed at once by a new start never has its fresh profile deleted. An end is never
 //! dropped halfway: it runs on a detached task until done, and only a receiver waits on it.
 
-use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -15,9 +16,9 @@ use futures::FutureExt;
 use futures::channel::oneshot;
 use futures::future::{self, Shared};
 use gpui::{AppContext, Context, Task};
-use sh1ft_api::{ApiError, BrowserCommand, Call, ErrorCode};
+use sh1ft_api::{ApiError, BROWSER_TIMEOUT_MS, BrowserCommand, BrowserResult, Call, ErrorCode};
 use sh1ft_browser::fleet::{self, Ending, Use};
-use sh1ft_browser::{Browser, BrowserError, Queue, Viewport, launch};
+use sh1ft_browser::{Browser, BrowserError, PageInfo, Queue, Viewport, launch};
 
 use super::WorkspaceWindow;
 use crate::core::run_dir;
@@ -49,17 +50,42 @@ pub struct BrowserSlot {
     #[expect(dead_code, reason = "the owner's input goes through it (Task 11)")]
     pub(super) queue: Queue,
     pub(super) last_used: Instant,
-    #[expect(
-        dead_code,
-        reason = "the agent and owner commands append to it (Tasks 10-12)"
-    )]
-    pub(super) history: Vec<Gesture>,
+    pub(super) history: History,
     /// Started again on the kept profile after the previous one ended: the next answer says so.
-    #[expect(dead_code, reason = "the next browser answer reports it (Task 10)")]
     pub(super) restarted: bool,
     /// Its end has started (an idle stop, an eviction): it no longer counts as live, and the
     /// next call starts it again once that end is over.
     pub(super) stopping: bool,
+}
+
+/// How many gestures a browser's history keeps: the oldest go first.
+const HISTORY_CAP: usize = 200;
+
+/// A browser's latest gestures, oldest first, at most [`HISTORY_CAP`]. Each gesture has an
+/// id that stays its own while older ones go.
+#[derive(Default)]
+pub struct History {
+    pub(super) entries: VecDeque<Gesture>,
+    /// How many gestures went: the id of `entries[0]`.
+    dropped: u64,
+}
+
+impl History {
+    /// Appends `gesture`, dropping the oldest past the cap; its id.
+    fn push(&mut self, gesture: Gesture) -> u64 {
+        if self.entries.len() == HISTORY_CAP {
+            self.entries.pop_front();
+            self.dropped += 1;
+        }
+        self.entries.push_back(gesture);
+        self.dropped + self.entries.len() as u64 - 1
+    }
+
+    /// The gesture `id`, unless it went.
+    fn get_mut(&mut self, id: u64) -> Option<&mut Gesture> {
+        let index = usize::try_from(id.checked_sub(self.dropped)?).ok()?;
+        self.entries.get_mut(index)
+    }
 }
 
 /// One command on a task's browser, by an agent or the owner, as the pane draws it.
@@ -261,7 +287,7 @@ impl WorkspaceWindow {
                 queue: browser.queue().clone(),
                 browser: browser.clone(),
                 last_used: Instant::now(),
-                history: Vec::new(),
+                history: History::default(),
                 restarted,
                 stopping: false,
             },
@@ -434,10 +460,20 @@ impl WorkspaceWindow {
             }));
             return;
         };
-        match call {
-            Call::Browser {
-                command: BrowserCommand::Close,
-            } => {
+        let Call::Browser {
+            command,
+            intent,
+            timeout_ms,
+        } = call
+        else {
+            let _ = reply.send(Err(ApiError {
+                code: ErrorCode::BadRequest,
+                message: "not a browser call".into(),
+            }));
+            return;
+        };
+        match command {
+            BrowserCommand::Close => {
                 let closed = self.close_browser(&task, cx);
                 cx.background_spawn(async move {
                     let _ = closed.await;
@@ -445,13 +481,115 @@ impl WorkspaceWindow {
                 })
                 .detach();
             }
-            _ => {
+            BrowserCommand::Help => {
                 let _ = reply.send(Err(ApiError {
                     code: ErrorCode::BadRequest,
-                    message: "not a browser call".into(),
+                    message: "'sh1ft browser help' is printed by the command".into(),
                 }));
             }
+            command => {
+                let timeout = Duration::from_millis(timeout_ms.unwrap_or(BROWSER_TIMEOUT_MS));
+                let gesture = Gesture {
+                    agent: Some(caller),
+                    words: words_of(&command),
+                    intent,
+                    at: Instant::now(),
+                    result: GestureResult::Running,
+                };
+                self.drive_browser(task, gesture, command, timeout, reply, cx);
+            }
         }
+    }
+
+    /// Runs an agent's `command` on `task`'s browser, started if needed, off the UI thread,
+    /// and keeps it in the browser's history as `gesture`. Only Page methods act on the page,
+    /// so the command goes through the browser's one queue and honors the owner's control.
+    fn drive_browser(
+        &mut self,
+        task: String,
+        gesture: Gesture,
+        command: BrowserCommand,
+        timeout: Duration,
+        reply: Reply,
+        cx: &mut Context<Self>,
+    ) {
+        let start = self.browser_for(&task, cx);
+        let files = self
+            .browser_run()
+            .and_then(|run| fleet::files_dir(&run, &task).ok());
+        cx.spawn(async move |this, cx| {
+            let browser = match start.await {
+                Ok(browser) => browser,
+                Err(error) => {
+                    let _ = reply.send(Err(api_error_of(error)));
+                    return;
+                }
+            };
+            let entry = this
+                .update(cx, |w, _| w.begin_gesture(&task, &browser, gesture))
+                .ok()
+                .flatten();
+            let driven = browser.clone();
+            let outcome = cx
+                .background_spawn(
+                    async move { run_command(&driven, command, timeout, files).await },
+                )
+                .await;
+            let restarted = this
+                .update(cx, |w, _| w.end_gesture(&task, &browser, entry, &outcome))
+                .unwrap_or(false);
+            let answer = outcome.and_then(|(info, file)| {
+                serde_json::to_value(browser_result(info, file, restarted)).map_err(|error| {
+                    ApiError {
+                        code: ErrorCode::Internal,
+                        message: error.to_string(),
+                    }
+                })
+            });
+            let _ = reply.send(answer);
+        })
+        .detach();
+    }
+
+    /// Appends `gesture` to the history of `task`'s browser, if `browser` is still the one it
+    /// holds; its id in the history.
+    fn begin_gesture(
+        &mut self,
+        task: &str,
+        browser: &Arc<Browser>,
+        gesture: Gesture,
+    ) -> Option<u64> {
+        let slot = self.browser_slot(task, browser)?;
+        Some(slot.history.push(gesture))
+    }
+
+    /// Records how the gesture at `entry` ended, and whether the browser was restarted since
+    /// the previous answer: said once, on the first command that succeeds after the restart.
+    fn end_gesture(
+        &mut self,
+        task: &str,
+        browser: &Arc<Browser>,
+        entry: Option<u64>,
+        outcome: &Result<(PageInfo, Option<PathBuf>), ApiError>,
+    ) -> bool {
+        let Some(slot) = self.browser_slot(task, browser) else {
+            return false;
+        };
+        slot.last_used = Instant::now();
+        if let Some(gesture) = entry.and_then(|entry| slot.history.get_mut(entry)) {
+            gesture.result = match outcome {
+                Ok(_) => GestureResult::Done,
+                Err(error) => GestureResult::Failed(error.message.clone()),
+            };
+        }
+        outcome.is_ok() && std::mem::take(&mut slot.restarted)
+    }
+
+    /// The slot of `task` while it still holds `browser`.
+    fn browser_slot(&mut self, task: &str, browser: &Arc<Browser>) -> Option<&mut BrowserSlot> {
+        self.browsers
+            .get_mut(task)
+            .filter(|slot| Arc::ptr_eq(&slot.browser, browser))
     }
 
     /// Ends `task`'s browser normally (its profile deleted): at once, or once a start in
@@ -477,6 +615,174 @@ impl WorkspaceWindow {
         })
         .detach();
         finished.shared()
+    }
+}
+
+/// The answer to an agent's command, as the page gave it: the handler cleans its text.
+fn browser_result(info: PageInfo, file: Option<PathBuf>, restarted: bool) -> BrowserResult {
+    BrowserResult {
+        url: info.url,
+        title: info.title,
+        file,
+        restarted,
+        dismissed_dialogs: info.dismissed_dialogs,
+        more_dialogs: info.more_dialogs,
+    }
+}
+
+/// What an agent's command does, in a few words, for the history: `goto <url>`.
+fn words_of(command: &BrowserCommand) -> String {
+    match command {
+        BrowserCommand::Open { url: Some(url) } => format!("open {url}"),
+        BrowserCommand::Open { url: None } => "open".into(),
+        BrowserCommand::Goto { url } => format!("goto {url}"),
+        BrowserCommand::Reload => "reload".into(),
+        BrowserCommand::GoBack => "go-back".into(),
+        BrowserCommand::GoForward => "go-forward".into(),
+        BrowserCommand::Screenshot {
+            full_page: true, ..
+        } => "screenshot --full-page".into(),
+        BrowserCommand::Screenshot { .. } => "screenshot".into(),
+        BrowserCommand::Resize { width, height } => format!("resize {width} {height}"),
+        BrowserCommand::Close => "close".into(),
+        BrowserCommand::Help => "help".into(),
+    }
+}
+
+/// Runs `command` on the page, then reads where the page is; a screenshot is written to its
+/// `filename`, else to a new file in `files` (the task's files folder).
+async fn run_command(
+    browser: &Browser,
+    command: BrowserCommand,
+    timeout: Duration,
+    files: Option<PathBuf>,
+) -> Result<(PageInfo, Option<PathBuf>), ApiError> {
+    let page = browser.page();
+    let mut file = None;
+    let info = match command {
+        BrowserCommand::Open { url: Some(url) } | BrowserCommand::Goto { url } => {
+            page.goto(&url, timeout).await
+        }
+        BrowserCommand::Open { url: None } => page.info().await,
+        BrowserCommand::Reload => page.reload(timeout).await,
+        BrowserCommand::GoBack => page.go_back(timeout).await,
+        BrowserCommand::GoForward => page.go_forward(timeout).await,
+        BrowserCommand::Resize { width, height } => match page.resize(width, height).await {
+            Ok(()) => page.info().await,
+            Err(error) => Err(error),
+        },
+        BrowserCommand::Screenshot {
+            full_page,
+            filename,
+        } => {
+            // A file that cannot be written is refused before the capture.
+            if let Some(path) = &filename {
+                writable_parent(path)?;
+            }
+            let png = page.screenshot(full_page).await.map_err(api_error_of)?;
+            file = Some(match filename {
+                Some(path) => write_file(&path, &png)?,
+                None => write_new_screenshot(files.as_deref(), full_page, &png)?,
+            });
+            page.info().await
+        }
+        // Answered before any browser is asked for.
+        BrowserCommand::Close | BrowserCommand::Help => {
+            Err(BrowserError::Refused("not a page command".into()))
+        }
+    };
+    Ok((info.map_err(api_error_of)?, file))
+}
+
+/// Refuses `path` unless its parent folder exists: no folder is ever created for it.
+fn writable_parent(path: &Path) -> Result<(), ApiError> {
+    match path.parent() {
+        Some(parent) if parent.is_dir() => Ok(()),
+        _ => Err(ApiError {
+            code: ErrorCode::BadRequest,
+            message: format!(
+                "{}: its folder does not exist, and sh1ft creates none",
+                path.display()
+            ),
+        }),
+    }
+}
+
+/// Writes `bytes` to `path`, replacing a file there; a symlink is refused, never followed.
+fn write_file(path: &Path, bytes: &[u8]) -> Result<PathBuf, ApiError> {
+    fleet::write_no_follow(path, bytes).map_err(|error| match error.kind() {
+        std::io::ErrorKind::InvalidInput => ApiError {
+            code: ErrorCode::BadRequest,
+            message: format!("{}: {error}", path.display()),
+        },
+        _ => file_error(path, &error),
+    })?;
+    Ok(path.to_path_buf())
+}
+
+/// Writes `png` as `screenshot-<n>[-full].png` in `files`, `n` the first number no screenshot
+/// of the task has: an existing file is never replaced.
+fn write_new_screenshot(
+    files: Option<&Path>,
+    full_page: bool,
+    png: &[u8],
+) -> Result<PathBuf, ApiError> {
+    let Some(files) = files else {
+        return Err(ApiError {
+            code: ErrorCode::Internal,
+            message: "this window has no run folder".into(),
+        });
+    };
+    fleet::prepare(files).map_err(api_error_of)?;
+    let suffix = if full_page { "-full" } else { "" };
+    let name = |n: u64, suffix: &str| files.join(format!("screenshot-{n}{suffix}.png"));
+    let mut n = 1;
+    loop {
+        let taken = name(n, "").exists() || name(n, "-full").exists();
+        if !taken {
+            let path = name(n, suffix);
+            match std::fs::File::options()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+            {
+                Ok(mut out) => {
+                    out.write_all(png)
+                        .map_err(|error| file_error(&path, &error))?;
+                    return Ok(path);
+                }
+                // Taken meanwhile by another command of the task: the next number.
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(file_error(&path, &error)),
+            }
+        }
+        n += 1;
+    }
+}
+
+fn file_error(path: &Path, error: &std::io::Error) -> ApiError {
+    ApiError {
+        code: ErrorCode::Internal,
+        message: format!("could not write {}: {error}", path.display()),
+    }
+}
+
+/// A browser error as the API reports it, its message kept: the owner's control and a closed
+/// browser have codes of their own, a refusal (a navigation replaced by a later one, no
+/// previous page) is a bad request, anything else is internal.
+fn api_error_of(error: BrowserError) -> ApiError {
+    let code = match &error {
+        BrowserError::OwnerHasControl => ErrorCode::OwnerHasControl,
+        BrowserError::Closed => ErrorCode::BrowserClosed,
+        BrowserError::Refused(_) => ErrorCode::BadRequest,
+        BrowserError::Protocol { .. }
+        | BrowserError::Timeout(_)
+        | BrowserError::Launch(_)
+        | BrowserError::Navigation { .. } => ErrorCode::Internal,
+    };
+    ApiError {
+        code,
+        message: error.to_string(),
     }
 }
 
@@ -523,6 +829,54 @@ mod tests {
         assert_eq!(to_evict(&three, 1, CAP).as_deref(), Some("a"));
         assert_eq!(to_evict(&three[..2], 2, CAP).as_deref(), Some("a"));
         assert_eq!(to_evict(&[], CAP, CAP), None, "nothing live to stop");
+    }
+
+    /// A `--filename` that is a symlink is refused, its target left as it was: an agent
+    /// cannot have a screenshot land on a file it points at.
+    #[test]
+    fn a_screenshot_never_follows_a_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("zshrc");
+        std::fs::write(&target, "export PATH").unwrap();
+        let shot = dir.path().join("shot.png");
+        std::os::unix::fs::symlink(&target, &shot).unwrap();
+        let error = write_file(&shot, b"png").unwrap_err();
+        assert_eq!(error.code, ErrorCode::BadRequest, "{}", error.message);
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "export PATH");
+        let plain = dir.path().join("plain.png");
+        std::fs::write(&plain, "old").unwrap();
+        assert_eq!(write_file(&plain, b"png").unwrap(), plain);
+        assert_eq!(std::fs::read(&plain).unwrap(), b"png");
+    }
+
+    fn gesture(words: &str) -> Gesture {
+        Gesture {
+            agent: Some("t1".into()),
+            words: words.into(),
+            intent: None,
+            at: Instant::now(),
+            result: GestureResult::Running,
+        }
+    }
+
+    /// The history keeps the latest [`HISTORY_CAP`] gestures; a gesture still running when
+    /// older ones go is still found by its id, and one dropped is not.
+    #[test]
+    fn history_keeps_the_latest_gestures() {
+        let mut history = History::default();
+        let first = history.push(gesture("goto /0"));
+        let ids: Vec<u64> = (1..=HISTORY_CAP)
+            .map(|n| history.push(gesture(&format!("goto /{n}"))))
+            .collect();
+        assert_eq!(history.entries.len(), HISTORY_CAP);
+        assert!(history.get_mut(first).is_none(), "the oldest went");
+        assert_eq!(history.entries[0].words, "goto /1");
+        let last = *ids.last().unwrap();
+        assert_eq!(
+            history.get_mut(last).unwrap().words,
+            format!("goto /{HISTORY_CAP}")
+        );
+        assert_eq!(history.get_mut(ids[0]).unwrap().words, "goto /1");
     }
 
     #[test]

@@ -18,6 +18,7 @@ sh1ft-api = { path = "../sh1ft-api" }
 futures = "0.3"
 gpui = { version = "=0.2.2", features = ["test-support"] }
 sh1ft = { path = "../sh1ft" }
+sh1ft-browser = { path = "../sh1ft-browser" }
 sh1ft-forge = { path = "../sh1ft-forge" }
 smol = "2"
 tempfile = "3"
