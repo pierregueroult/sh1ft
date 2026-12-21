@@ -2,6 +2,8 @@
 //! terminals. This module names its layout leaf and maps the pane onto the page; `view` draws
 //! the frames and sends the owner's input.
 
+pub(crate) mod overlay;
+pub(crate) mod paint;
 pub mod view;
 
 use gpui::{Bounds, Pixels, Point, Size, point, px, size};

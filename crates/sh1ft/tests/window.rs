@@ -13,7 +13,7 @@ use sh1ft::api::handlers::UiRequest;
 use sh1ft::core::ensure_core;
 use sh1ft::window::{
     ClosePane, CloseTab, CoreLaunch, MinimizePane, NewTab, Quit, ResizeDown, ResizeUp, RestorePane,
-    SplitDown, SplitRight, ToggleSidebar, WindowSettings, WorkspaceWindow, Zoom,
+    SplitDown, SplitRight, ToggleControl, ToggleSidebar, WindowSettings, WorkspaceWindow, Zoom,
 };
 use sh1ft::workspace::{ViewState, Workspace};
 use sh1ft_api::{BrowserCommand, Call};
@@ -3048,7 +3048,8 @@ fn the_owner_clicks_and_types_in_the_page(cx: &mut TestAppContext) {
     let (task, _, _requests) = task_with_an_open_browser(cx, &window);
     let browser = start_browser(cx, &window, &task);
     wait_for_frames(cx, &window, &task, 3);
-    let body = cx.debug_bounds("browser-body").expect("the pane's body");
+    // The page's area: the history strip under it is not the page.
+    let body = cx.debug_bounds("browser-page").expect("the page's area");
     let at = |fraction: f32| {
         gpui::point(
             body.origin.x + body.size.width / 2.,
@@ -3102,6 +3103,100 @@ fn the_bar_navigates_as_the_owner(cx: &mut TestAppContext) {
     });
     cx.dispatch_action(CloseTab);
     wait_until_ended(cx, &profile_of(&iso, &task));
+}
+
+/// An agent's gesture shows over the pane (its chip, the take control pill) and as a
+/// thumbnail on its task's row; the key and the pill take the page and give it back, and an
+/// agent is refused meanwhile.
+#[gpui::test]
+fn the_overlay_follows_the_agent_and_the_owner(cx: &mut TestAppContext) {
+    let (iso, window, cx) = open_with_browsers(cx);
+    let (task, address, requests) = task_with_an_open_browser(cx, &window);
+    let browser = start_browser(cx, &window, &task);
+    wait_for_frames(cx, &window, &task, 3);
+    let id = window.read_with(cx, |w, _| w.workspace().selected_tab().unwrap().id);
+    // Leaked: GPUI looks a debug selector up by a static name.
+    let thumb: &'static str = Box::leak(format!("browser-thumb-{id}").into_boxed_str());
+    wait_for_thumbnail(cx, thumb);
+    assert!(cx.debug_bounds("browser-history").is_some(), "the strip");
+    let pill = cx
+        .debug_bounds("browser-control")
+        .expect("the take control pill");
+
+    cx.simulate_keystrokes("cmd-alt-enter");
+    assert_eq!(browser.control(), sh1ft_browser::Control::Owner);
+    let refused = browser_command(cx, &requests, &address, BrowserCommand::Reload);
+    assert_eq!(
+        refused.map_err(|e| e.code),
+        Err(sh1ft_api::ErrorCode::OwnerHasControl)
+    );
+    cx.simulate_keystrokes("cmd-alt-enter");
+    assert_eq!(browser.control(), sh1ft_browser::Control::Shared);
+
+    cx.simulate_click(pill.center(), gpui::Modifiers::default());
+    assert_eq!(browser.control(), sh1ft_browser::Control::Owner);
+    cx.dispatch_action(ToggleControl);
+    assert_eq!(browser.control(), sh1ft_browser::Control::Shared);
+    browser_command(cx, &requests, &address, BrowserCommand::Reload).expect("reload");
+    cx.dispatch_action(CloseTab);
+    wait_until_ended(cx, &profile_of(&iso, &task));
+}
+
+/// A task's one thumbnail: replaced by the next one, hidden once its Chromium crashed, gone
+/// from the atlas on the restart and with the browser.
+#[gpui::test]
+fn a_thumbnail_goes_with_its_browser(cx: &mut TestAppContext) {
+    let (iso, window, cx) = open_with_browsers(cx);
+    let (task, address, requests) = task_with_an_open_browser(cx, &window);
+    let browser = start_browser(cx, &window, &task);
+    let id = window.read_with(cx, |w, _| w.workspace().selected_tab().unwrap().id);
+    // Leaked: GPUI looks a debug selector up by a static name.
+    let thumb: &'static str = Box::leak(format!("browser-thumb-{id}").into_boxed_str());
+    wait_for_thumbnail(cx, thumb);
+    let held = |cx: &mut VisualTestContext| {
+        cx.run_until_parked();
+        window.read_with(cx, |w, _| w.thumbnails_held())
+    };
+    assert_eq!(held(cx), 1);
+    browser_command(cx, &requests, &address, BrowserCommand::Reload).expect("reload");
+    wait_until(cx, &window, "a second thumbnail", |w, _| {
+        w.thumbnails_taken() == 2
+    });
+    assert_eq!(held(cx), 1, "the replaced thumbnail left the atlas");
+
+    let killed = std::process::Command::new("kill")
+        .args(["-KILL", &browser.pid().to_string()])
+        .status()
+        .unwrap();
+    assert!(killed.success());
+    wait_for(cx, "the crash seen", || browser.exited());
+    let shown = window.read_with(cx, |w, _| w.thumbnail_shown(&task));
+    assert!(!shown, "a crashed browser's row shows no thumbnail");
+
+    let reload = browser_command(cx, &requests, &address, BrowserCommand::Reload);
+    assert_eq!(reload.expect("reload")["restarted"], true);
+    wait_until(cx, &window, "the new thumbnail", |w, _| {
+        w.thumbnail_shown(&task)
+    });
+    assert_eq!(
+        held(cx),
+        1,
+        "the crashed browser's thumbnail left the atlas"
+    );
+
+    cx.dispatch_action(CloseTab);
+    wait_until_ended(cx, &profile_of(&iso, &task));
+    assert_eq!(held(cx), 0, "the thumbnail left with its browser");
+}
+
+/// Waits until the sidebar row draws the thumbnail `thumb`.
+fn wait_for_thumbnail(cx: &mut VisualTestContext, thumb: &'static str) {
+    let start = Instant::now();
+    while cx.debug_bounds(thumb).is_none() {
+        assert!(start.elapsed() < Duration::from_secs(20), "no thumbnail");
+        cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 /// A close while the browser still starts, its wait dropped: the browser ends once up.
@@ -3223,9 +3318,9 @@ fn add_browser_shows_the_tasks_browser_focused(cx: &mut TestAppContext) {
     wait_until_ended(cx, &profile_of(&iso, &task));
 }
 
-/// The point at `fraction` of the pane's body height, in its middle.
+/// The point at `fraction` of the height of the pane's page area, in its middle.
 fn body_point(cx: &mut VisualTestContext, fraction: f32) -> gpui::Point<gpui::Pixels> {
-    let body = cx.debug_bounds("browser-body").expect("the pane's body");
+    let body = cx.debug_bounds("browser-page").expect("the page's area");
     gpui::point(
         body.origin.x + body.size.width / 2.,
         body.origin.y + body.size.height * fraction,

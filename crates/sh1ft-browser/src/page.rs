@@ -289,6 +289,56 @@ impl Page {
             })
     }
 
+    /// A small JPEG of what the viewport shows, `width` pixels wide, for the sidebar. An agent's
+    /// slot is held only while the capture is queued, behind the owner's input; never while
+    /// Chromium draws it.
+    pub async fn thumbnail(&self, width: u32) -> Result<Vec<u8>, BrowserError> {
+        let capture = async {
+            let metrics = self.call("Page.getLayoutMetrics", json!({})).await?;
+            let shown = &metrics["cssVisualViewport"];
+            let number = |key: &str| shown[key].as_f64().unwrap_or_default();
+            let (shown_width, shown_height) = (number("clientWidth"), number("clientHeight"));
+            if shown_width <= 0. || shown_height <= 0. {
+                return Err(BrowserError::Protocol {
+                    code: 0,
+                    message: "the page shows nothing to capture".into(),
+                });
+            }
+            let scale = f64::from(width) / (shown_width * self.viewport().scale);
+            // The clip is in the document's coordinates: the viewport starts where it scrolled.
+            let clip = json!({
+                "x": number("pageX"),
+                "y": number("pageY"),
+                "width": shown_width,
+                "height": shown_height,
+                "scale": scale,
+            });
+            let shot = {
+                let _slot = self.queue.agent().await?;
+                self.call(
+                    "Page.captureScreenshot",
+                    json!({"format": "jpeg", "quality": 75, "clip": clip}),
+                )
+            };
+            shot.await
+        };
+        let reply = self
+            .guarded(self.within_call_timeout("the thumbnail", capture))
+            .await?;
+        reply["data"]
+            .as_str()
+            .and_then(base64::decode)
+            .ok_or_else(|| BrowserError::Protocol {
+                code: 0,
+                message: "the thumbnail is not base64".into(),
+            })
+    }
+
+    /// The page's size and device scale, as last applied.
+    pub fn viewport(&self) -> Viewport {
+        *self.lock_viewport()
+    }
+
     pub async fn info(&self) -> Result<PageInfo, BrowserError> {
         let current = self.current(None, Actor::Agent);
         self.guarded(self.within_call_timeout("the page's address", current))

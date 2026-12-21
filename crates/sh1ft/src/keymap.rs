@@ -14,7 +14,7 @@ use crate::window::{
     KeepAwake, MinimizePane, MovePaneDown, MovePaneLeft, MovePaneRight, MovePaneUp, NewTab,
     NextTab, NextWaiting, OpenConfig, OpenKeymap, OpenSettings, Palette, PrevTab, Quit,
     ReloadConfig, ResizeDown, ResizeLeft, ResizeRight, ResizeUp, RestorePane, Search, SendText,
-    ShowDiff, SplitDown, SplitRight, ToggleSidebar, Zoom,
+    ShowDiff, SplitDown, SplitRight, ToggleControl, ToggleSidebar, Zoom,
 };
 
 /// What a key does.
@@ -102,6 +102,7 @@ fn action(name: &str, arg: Option<u32>) -> Option<Box<dyn Action>> {
         "minimize_pane" => Box::new(MinimizePane),
         "restore_pane" => Box::new(RestorePane(nth(arg?)?)),
         "toggle_sidebar" => Box::new(ToggleSidebar),
+        "toggle_control" => Box::new(ToggleControl),
         _ => return None,
     })
 }
@@ -130,7 +131,7 @@ fn numbered(name: &str, n: u32) -> Command {
 
 /// The default mode's bindings, as GPUI keystrokes (Ghostty's macOS defaults).
 pub fn default_bindings() -> Vec<(&'static str, Command)> {
-    const NAMED: [(&str, &str); 34] = [
+    const NAMED: [(&str, &str); 35] = [
         ("cmd-t", "new_tab"),
         ("cmd-w", "close_pane"),
         ("cmd-shift-w", "close_tab"),
@@ -166,6 +167,8 @@ pub fn default_bindings() -> Vec<(&'static str, Command)> {
         ("cmd-alt-s", "add_pane"),
         ("cmd-shift-m", "minimize_pane"),
         ("cmd-b", "toggle_sidebar"),
+        // The spec's `cmd-shift-return` is `zoom` already; never a bare Escape, which pages use.
+        ("cmd-alt-enter", "toggle_control"),
     ];
     const TABS: [&str; 9] = [
         "cmd-1", "cmd-2", "cmd-3", "cmd-4", "cmd-5", "cmd-6", "cmd-7", "cmd-8", "cmd-9",
@@ -825,6 +828,15 @@ mod tests {
         assert_eq!(p.on_key(&typed("0", "0"), now), PrefixOutcome::Consumed);
     }
 
+    /// Taking the task browser's page has its own key: `zoom` keeps `cmd-shift-enter`.
+    #[test]
+    fn the_browser_control_key_leaves_zoom_alone() {
+        let us = key_bindings(&Config::default(), &|_| None);
+        assert!(fires(&us, "cmd-alt-enter", &ToggleControl));
+        assert!(fires(&us, "cmd-shift-enter", &Zoom));
+        assert!(!fires(&us, "escape", &ToggleControl));
+    }
+
     #[test]
     fn default_keys_minimize_add_and_restore() {
         let us = key_bindings(&Config::default(), &|_| None);
@@ -989,6 +1001,7 @@ mod tests {
             "cmd-alt-8",
             "cmd-alt-9",
             "cmd-b",
+            "cmd-alt-enter",
             "cmd-alt-shift-left",
             "cmd-alt-shift-down",
             "cmd-alt-shift-up",
@@ -1016,6 +1029,7 @@ mod tests {
             "move_pane_down",
             "move_pane_up",
             "move_pane_right",
+            "toggle_control",
         ] {
             assert!(
                 sh1ft_config::ACTIONS.contains(&name),

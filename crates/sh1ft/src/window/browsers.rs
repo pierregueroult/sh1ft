@@ -15,17 +15,19 @@ use std::time::{Duration, Instant};
 use futures::FutureExt;
 use futures::channel::oneshot;
 use futures::future::{self, Shared};
-use gpui::{AppContext, Context, Entity, Focusable, Task, Window};
+use gpui::{AppContext, Context, Entity, Focusable, RenderImage, Task, Window};
 use sh1ft_api::{ApiError, BROWSER_TIMEOUT_MS, BrowserCommand, BrowserResult, Call, ErrorCode};
 use sh1ft_browser::fleet::{self, Ending, Use};
-use sh1ft_browser::{Browser, BrowserError, Navigation, PageInfo, Viewport, launch};
+use sh1ft_browser::{Browser, BrowserError, Control, Navigation, PageInfo, Viewport, launch};
 
 use super::WorkspaceWindow;
+use crate::browser::overlay::Overlay;
 use crate::browser::view::{BrowserView, BrowserViewEvent};
 use crate::browser::{browser_leaf, browser_target};
 use crate::core::run_dir;
 use crate::diff::review::sanitize;
-use crate::sections::task_title;
+use crate::sections::{self, task_title};
+use crate::sidebar::{BrowserMark, browser_mark};
 use crate::workspace::Workspace;
 
 type Reply = oneshot::Sender<Result<serde_json::Value, ApiError>>;
@@ -58,6 +60,43 @@ pub struct BrowserSlot {
     /// Its end has started (an idle stop, an eviction): it no longer counts as live, and the
     /// next call starts it again once that end is over.
     pub(super) stopping: bool,
+    /// The page as it looked after the latest agent gesture, for the sidebar's row.
+    thumbnail: Thumbnail<Arc<RenderImage>>,
+}
+
+/// A browser's one thumbnail. It leaves the atlas when a newer one replaces it or when its
+/// slot goes (a restart, an end): a stopped or crashed browser keeps it unseen until then.
+struct Thumbnail<T> {
+    image: Option<T>,
+    /// The latest capture asked for: an older one that answers late is refused.
+    asked: u64,
+}
+
+impl<T> Default for Thumbnail<T> {
+    fn default() -> Self {
+        Thumbnail {
+            image: None,
+            asked: 0,
+        }
+    }
+}
+
+impl<T> Thumbnail<T> {
+    /// A new capture's number.
+    fn ask(&mut self) -> u64 {
+        self.asked += 1;
+        self.asked
+    }
+
+    /// Keeps `image` if it is the latest asked for, with the one it replaces; else gives it
+    /// back.
+    fn adopt(&mut self, asked: u64, image: T) -> Result<Option<T>, T> {
+        if asked == self.asked {
+            Ok(self.image.replace(image))
+        } else {
+            Err(image)
+        }
+    }
 }
 
 /// How many gestures a browser's history keeps: the oldest go first.
@@ -91,18 +130,20 @@ impl History {
 }
 
 /// One command on a task's browser, by an agent or the owner, as the pane draws it.
-#[expect(dead_code, reason = "the browser pane draws the history (Task 12)")]
 pub struct Gesture {
     /// The terminal of the agent that sent it; `None` for the owner.
     pub agent: Option<String>,
     /// What it did, in a few words: `goto /login`.
     pub words: String,
     pub intent: Option<String>,
+    #[expect(
+        dead_code,
+        reason = "the unfolded history list shows each gesture's time"
+    )]
     pub at: Instant,
     pub result: GestureResult,
 }
 
-#[expect(dead_code, reason = "the browser pane draws the history (Task 12)")]
 pub enum GestureResult {
     Running,
     Done,
@@ -121,6 +162,9 @@ pub struct BrowserWork {
     idle: Option<Task<()>>,
     /// The Chromium to run; `None` is the one inside the app bundle.
     chromium: Option<PathBuf>,
+    /// Thumbnails kept, and dropped from the atlas: for the checks.
+    thumbnails_taken: u64,
+    thumbnails_dropped: u64,
 }
 
 impl BrowserWork {
@@ -226,7 +270,8 @@ impl WorkspaceWindow {
         };
         // An ended or stopping Chromium is reaped first; its profile stays for the new one.
         let restarted = match self.browsers.remove(task) {
-            Some(ended) => {
+            Some(mut ended) => {
+                self.forget_thumbnail(&mut ended, cx);
                 // A stopping one's end is already under way, and the start waits for it.
                 if !ended.stopping {
                     self.end_browser(task, ended.browser, Ending::Crash, cx);
@@ -291,6 +336,7 @@ impl WorkspaceWindow {
                 history: History::default(),
                 restarted,
                 stopping: false,
+                thumbnail: Thumbnail::default(),
             },
         );
         // Starts that ran side by side may have passed the cap together: the others make room.
@@ -374,7 +420,8 @@ impl WorkspaceWindow {
 
     /// Ends the browser of `task`, if it has one, as a normal end: its profile is deleted.
     fn end_task_browser(&mut self, task: &str, cx: &mut Context<Self>) -> Option<Done> {
-        let slot = self.browsers.remove(task)?;
+        let mut slot = self.browsers.remove(task)?;
+        self.forget_thumbnail(&mut slot, cx);
         self.end_browser(task, slot.browser, Ending::Normal, cx);
         self.browsers_changed(cx);
         self.browser_work.ending.get(task).cloned()
@@ -541,7 +588,7 @@ impl WorkspaceWindow {
                 }
             };
             let entry = this
-                .update(cx, |w, _| w.begin_gesture(&task, &browser, gesture))
+                .update(cx, |w, cx| w.begin_gesture(&task, &browser, gesture, cx))
                 .ok()
                 .flatten();
             let driven = browser.clone();
@@ -551,7 +598,9 @@ impl WorkspaceWindow {
                 )
                 .await;
             let restarted = this
-                .update(cx, |w, _| w.end_gesture(&task, &browser, entry, &outcome))
+                .update(cx, |w, cx| {
+                    w.end_gesture(&task, &browser, entry, &outcome, cx)
+                })
                 .unwrap_or(false);
             let answer = outcome.and_then(|(info, file)| {
                 serde_json::to_value(browser_result(info, file, restarted)).map_err(|error| {
@@ -562,6 +611,8 @@ impl WorkspaceWindow {
                 })
             });
             let _ = reply.send(answer);
+            // Once answered: the agent never waits on its thumbnail.
+            let _ = this.update(cx, |w, cx| w.take_thumbnail(&task, &browser, cx));
         })
         .detach();
     }
@@ -573,9 +624,12 @@ impl WorkspaceWindow {
         task: &str,
         browser: &Arc<Browser>,
         gesture: Gesture,
+        cx: &mut Context<Self>,
     ) -> Option<u64> {
         let slot = self.browser_slot(task, browser)?;
-        Some(slot.history.push(gesture))
+        let entry = slot.history.push(gesture);
+        self.refresh_browser_overlay(task, cx);
+        Some(entry)
     }
 
     /// Records how the gesture at `entry` ended, and whether the browser was restarted since
@@ -586,6 +640,7 @@ impl WorkspaceWindow {
         browser: &Arc<Browser>,
         entry: Option<u64>,
         outcome: &Result<(PageInfo, Option<PathBuf>), ApiError>,
+        cx: &mut Context<Self>,
     ) -> bool {
         let Some(slot) = self.browser_slot(task, browser) else {
             return false;
@@ -597,7 +652,154 @@ impl WorkspaceWindow {
                 Err(error) => GestureResult::Failed(error.message.clone()),
             };
         }
-        outcome.is_ok() && std::mem::take(&mut slot.restarted)
+        let restarted = outcome.is_ok() && std::mem::take(&mut slot.restarted);
+        self.refresh_browser_overlay(task, cx);
+        restarted
+    }
+
+    /// Captures the page of `task`'s browser off the UI thread, after an agent's gesture, for
+    /// its sidebar row; a capture that fails leaves the previous thumbnail.
+    fn take_thumbnail(&mut self, task: &str, browser: &Arc<Browser>, cx: &mut Context<Self>) {
+        let Some(slot) = self.browser_slot(task, browser) else {
+            return;
+        };
+        let asked = slot.thumbnail.ask();
+        let (task, browser) = (task.to_owned(), browser.clone());
+        let renderer = cx.svg_renderer();
+        cx.spawn(async move |this, cx| {
+            let captured = browser.clone();
+            let image = cx
+                .background_spawn(async move {
+                    let jpeg = captured.page().thumbnail(THUMBNAIL_WIDTH).await.ok()?;
+                    gpui::Image::from_bytes(gpui::ImageFormat::Jpeg, jpeg)
+                        .to_image_data(renderer)
+                        .ok()
+                })
+                .await;
+            let Some(image) = image else {
+                return;
+            };
+            let _ = this.update(cx, |w, cx| {
+                w.adopt_thumbnail(&task, &browser, asked, image, cx)
+            });
+        })
+        .detach();
+    }
+
+    /// Keeps `image` as the thumbnail of `task`'s browser if it is the latest asked for; the
+    /// one it replaces leaves the atlas. A refused one was never drawn.
+    fn adopt_thumbnail(
+        &mut self,
+        task: &str,
+        browser: &Arc<Browser>,
+        asked: u64,
+        image: Arc<RenderImage>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(slot) = self.browser_slot(task, browser) else {
+            return;
+        };
+        let Ok(replaced) = slot.thumbnail.adopt(asked, image) else {
+            return;
+        };
+        self.browser_work.thumbnails_taken += 1;
+        if let Some(old) = replaced {
+            self.drop_thumbnail(old, cx);
+        }
+        cx.notify();
+    }
+
+    /// Drops `slot`'s thumbnail from the atlas, as its slot goes.
+    fn forget_thumbnail(&mut self, slot: &mut BrowserSlot, cx: &mut Context<Self>) {
+        if let Some(image) = slot.thumbnail.image.take() {
+            self.drop_thumbnail(image, cx);
+        }
+    }
+
+    /// Drops `image` from every window's atlas once the current update is over: inside a
+    /// window's update, that window is out of the app's list and would keep it.
+    fn drop_thumbnail(&mut self, image: Arc<RenderImage>, cx: &mut Context<Self>) {
+        self.browser_work.thumbnails_dropped += 1;
+        cx.defer(move |cx| cx.drop_image(image, None));
+    }
+
+    /// Thumbnails kept and not dropped from the atlas yet: for the checks.
+    pub fn thumbnails_held(&self) -> u64 {
+        self.browser_work.thumbnails_taken - self.browser_work.thumbnails_dropped
+    }
+
+    /// Thumbnails kept so far, replaced or not: for the checks.
+    pub fn thumbnails_taken(&self) -> u64 {
+        self.browser_work.thumbnails_taken
+    }
+
+    /// The overlay of `task`'s pane, read again from its browser's history and control.
+    fn refresh_browser_overlay(&mut self, task: &str, cx: &mut Context<Self>) {
+        let Some((view, _)) = self.browser_views.get(task) else {
+            return;
+        };
+        let overlay = match self.browsers.get_mut(task) {
+            Some(slot) => {
+                let workspace = &self.workspace;
+                let seed = |agent: &str| {
+                    workspace
+                        .pane(agent)
+                        .map_or(agent, sections::face_seed)
+                        .to_owned()
+                };
+                Overlay::from(
+                    slot.history.entries.make_contiguous(),
+                    slot.browser.control(),
+                    slot.browser.page().viewport(),
+                    SCHEME,
+                    &seed,
+                )
+            }
+            None => Overlay::default(),
+        };
+        let caps = self.keymap.action_caps("toggle_control");
+        view.update(cx, |view, cx| view.set_overlay(overlay, caps, cx));
+    }
+
+    /// The owner takes `task`'s page, or gives it back: while taken, agents' commands that act
+    /// on it are refused with `owner_has_control`.
+    pub(super) fn toggle_browser_control(&mut self, task: &str, cx: &mut Context<Self>) -> bool {
+        let Some(slot) = self
+            .browsers
+            .get(task)
+            .filter(|slot| !slot.stopping && !slot.browser.exited())
+        else {
+            return false;
+        };
+        let control = match slot.browser.control() {
+            Control::Shared => Control::Owner,
+            Control::Owner => Control::Shared,
+        };
+        slot.browser.set_control(control);
+        self.refresh_browser_overlay(task, cx);
+        true
+    }
+
+    /// What each task's sidebar row shows of its browser, by task key: only a browser an
+    /// agent drives, once its thumbnail is taken.
+    pub(super) fn browser_marks(&self) -> HashMap<String, BrowserMark<Arc<RenderImage>>> {
+        self.browsers
+            .iter()
+            .filter_map(|(task, slot)| {
+                let mark = browser_mark(
+                    !slot.stopping && !slot.browser.exited(),
+                    slot.thumbnail.image.clone(),
+                    slot.history.entries.iter(),
+                )?;
+                Some((task.clone(), mark))
+            })
+            .collect()
+    }
+
+    /// Whether `task`'s sidebar row shows its browser's thumbnail: for the checks, as GPUI
+    /// keeps a debug selector's bounds once drawn.
+    pub fn thumbnail_shown(&self, task: &str) -> bool {
+        self.browser_marks().contains_key(task)
     }
 
     /// The slot of `task` while it still holds `browser`.
@@ -704,7 +906,7 @@ impl WorkspaceWindow {
             at: Instant::now(),
             result: GestureResult::Running,
         };
-        let entry = self.begin_gesture(task, &browser, gesture);
+        let entry = self.begin_gesture(task, &browser, gesture, cx);
         let task = task.to_owned();
         cx.spawn(async move |this, cx| {
             let driven = browser.clone();
@@ -718,7 +920,9 @@ impl WorkspaceWindow {
                 .await
                 .map(|info| (info, None))
                 .map_err(api_error_of);
-            let _ = this.update(cx, |w, _| w.end_gesture(&task, &browser, entry, &outcome));
+            let _ = this.update(cx, |w, cx| {
+                w.end_gesture(&task, &browser, entry, &outcome, cx)
+            });
         })
         .detach();
     }
@@ -772,9 +976,17 @@ impl WorkspaceWindow {
                         w.navigate_browser(&key, navigation.clone(), cx);
                     }
                     BrowserViewEvent::Changed => cx.notify(),
+                    BrowserViewEvent::ToggleControl => {
+                        w.toggle_browser_control(&key, cx);
+                    }
                 });
                 slot.insert((view, events));
             }
+        }
+        // A new pane gets its overlay, and the others their key caps again: drawn only if changed.
+        let tasks: Vec<String> = self.browser_views.keys().cloned().collect();
+        for task in tasks {
+            self.refresh_browser_overlay(&task, cx);
         }
         for (task, (view, _)) in &self.browser_views {
             let browser = self
@@ -848,6 +1060,12 @@ impl WorkspaceWindow {
         self.select_with(window, cx, |ws| ws.close_leaf(&leaf));
     }
 }
+
+/// The thumbnail's width in pixels: drawn 34 points wide on a Retina sidebar.
+const THUMBNAIL_WIDTH: u32 = 100;
+
+/// The color scheme the viewport chip names: step 1 emulates none, so pages render light.
+const SCHEME: &str = "clair";
 
 /// The question before a task's browser ends: the task by its title, and what goes with it.
 fn browser_question(task: &str) -> String {
@@ -1048,6 +1266,27 @@ fn done_now() -> Done {
 
 #[cfg(test)]
 mod tests {
+    /// A capture that answers after a newer one is refused: the newer one stays.
+    #[test]
+    fn a_late_capture_never_replaces_a_newer_one() {
+        let mut thumbnail = super::Thumbnail::default();
+        let (older, newer) = (thumbnail.ask(), thumbnail.ask());
+        assert_eq!(thumbnail.adopt(newer, "newer"), Ok(None));
+        assert_eq!(thumbnail.adopt(older, "older"), Err("older"));
+        assert_eq!(thumbnail.image, Some("newer"));
+    }
+
+    /// A newer capture gives back the one it replaces, for the atlas to drop.
+    #[test]
+    fn a_new_thumbnail_hands_back_the_old_one() {
+        let mut thumbnail = super::Thumbnail::default();
+        let first = thumbnail.ask();
+        assert_eq!(thumbnail.adopt(first, "first"), Ok(None));
+        let second = thumbnail.ask();
+        assert_eq!(thumbnail.adopt(second, "second"), Ok(Some("first")));
+        assert_eq!(thumbnail.image, Some("second"));
+    }
+
     use super::*;
     use sh1ft_hc::{CoreEvent, TerminalInfo};
 

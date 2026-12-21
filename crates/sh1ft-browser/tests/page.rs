@@ -5,7 +5,9 @@ mod support;
 use serde_json::json;
 use sh1ft_browser::BrowserError;
 use std::time::{Duration, Instant};
-use support::{Profile, Server, TlsServer, evaluate, free_port, lan_ipv4, png_size, start};
+use support::{
+    Profile, Server, TlsServer, evaluate, free_port, jpeg_size, lan_ipv4, png_size, start,
+};
 
 const TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -222,6 +224,33 @@ fn a_screenshot_is_a_png_at_device_scale() {
         assert_eq!(png_size(&png), (2560, 1600));
         browser.close().await;
     });
+}
+
+/// The sidebar's thumbnail: a JPEG of what the viewport shows, about 100 px wide whatever the
+/// viewport, scrolled or not; the page keeps its size.
+#[test]
+fn a_thumbnail_is_about_100_px_wide() {
+    let profile = Profile::new("thumbnail");
+    let server = Server::start();
+    let sizes = smol::block_on(async {
+        let browser = start(&profile).await;
+        let page = browser.page();
+        let mut sizes = Vec::new();
+        if page.goto(&server.url("/tall.html"), TIMEOUT).await.is_ok() {
+            sizes.push(page.thumbnail(100).await.map(|jpeg| jpeg_size(&jpeg)));
+            evaluate(&browser, "window.scrollTo(0, 1200)").await;
+            sizes.push(page.thumbnail(100).await.map(|jpeg| jpeg_size(&jpeg)));
+            if page.resize(390, 844).await.is_ok() {
+                sizes.push(page.thumbnail(100).await.map(|jpeg| jpeg_size(&jpeg)));
+            }
+            sizes.push(Ok((page.viewport().width, page.viewport().height)));
+        }
+        // Closed before any check, so a failed one leaves no Chromium behind.
+        browser.close().await;
+        sizes
+    });
+    let sizes: Vec<(u32, u32)> = sizes.into_iter().map(|s| s.expect("thumbnail")).collect();
+    assert_eq!(sizes, [(100, 63), (100, 63), (100, 216), (390, 844)]);
 }
 
 #[test]

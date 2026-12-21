@@ -1,12 +1,14 @@
 //! The task list: what needs you and the shells on top, what works and what has settled at the
 //! bottom, one row per task.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{
-    AnyElement, BoxShadow, Context, FontWeight, IntoElement, ParentElement, SharedString, Styled,
-    canvas, div, point, prelude::*, px,
+    AnyElement, BoxShadow, Context, FontWeight, ImageSource, IntoElement, ObjectFit, ParentElement,
+    RenderImage, SharedString, Styled, canvas, div, img, point, prelude::*, px,
 };
 
 use super::avatar;
@@ -14,6 +16,7 @@ use super::{
     ATTENTION, HEADER_PAD_X, RowBounds, SETTLED, SHELLS, SidebarMotion, WORKING, folding, header,
     header_row, icon, is_open, opens_by_default,
 };
+use crate::browser::overlay::plain;
 use crate::face::face_of;
 use crate::keymap::KeymapView;
 use crate::layout::Rect;
@@ -25,6 +28,7 @@ use crate::sections::{
 use crate::theme::{self, Chrome, KbdSize};
 use crate::topbar::Tooltip;
 use crate::window::WorkspaceWindow;
+use crate::window::browsers::Gesture;
 use crate::workspace::{Pane, SidebarPrefs, Workspace};
 
 /// A row's padding above and below; its sides take `theme::ROW_INSET`.
@@ -59,6 +63,41 @@ const CREW_GAP: f32 = 8.;
 const WORD_GAP: f32 = 4.;
 /// GPUI's default font, which the sidebar's text is set in: what the crew line measures with.
 const UI_FONT: &str = ".SystemUIFont";
+
+/// The browser's thumbnail at the end of a row's crew line, or of its title line.
+const THUMB_W: f32 = 34.;
+const THUMB_H: f32 = 21.;
+/// The words the thumbnail's hover keeps.
+const THUMB_HOVER_MAX: usize = 120;
+
+/// What a task's row shows of its browser while an agent drives it: the page after the latest
+/// agent gesture (`T`, an image in the app), and that gesture's intent (else its words), on
+/// hover.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct BrowserMark<T> {
+    pub thumbnail: T,
+    pub hover: String,
+}
+
+/// The mark of a browser that `lives`, with its latest `thumbnail` and its history (oldest
+/// first); `None` while idle: stopped, never driven by an agent, or not captured yet.
+pub(crate) fn browser_mark<'g, T>(
+    lives: bool,
+    thumbnail: Option<T>,
+    history: impl DoubleEndedIterator<Item = &'g Gesture>,
+) -> Option<BrowserMark<T>> {
+    let mut agents = history.rev().filter(|g| g.agent.is_some());
+    let latest = agents.next().filter(|_| lives)?;
+    let said = latest
+        .intent
+        .as_deref()
+        .map(|intent| plain(intent, THUMB_HOVER_MAX))
+        .filter(|intent| !intent.is_empty());
+    Some(BrowserMark {
+        thumbnail: thumbnail?,
+        hover: said.unwrap_or_else(|| plain(&latest.words, THUMB_HOVER_MAX)),
+    })
+}
 
 /// The sections in drawn order: key, label, their tasks.
 fn sections(s: &TaskSections) -> [(&'static str, &'static str, &[u64]); 4] {
@@ -123,6 +162,7 @@ pub(super) fn tasks(
     caps: bool,
     width: f32,
     motion: &SidebarMotion,
+    browsers: &HashMap<String, BrowserMark<Arc<RenderImage>>>,
     c: &Chrome,
     cx: &mut Context<WorkspaceWindow>,
 ) -> (Vec<AnyElement>, Vec<AnyElement>) {
@@ -182,10 +222,22 @@ pub(super) fn tasks(
             let bounds = rows_measured.clone();
             let selected = ws.selected == Some(id);
             let family = sections::task_children_in(kids, &ws.open_children(tab));
-            let under = children_block(&family, width, wait_caps.as_deref(), &measure, c, cx);
+            // At the end of the crew line, else of the title line.
+            let mut thumb = browsers
+                .get(&tab.key)
+                .map(|mark| browser_thumb(id, mark, c));
+            let under = children_block(
+                &family,
+                width,
+                wait_caps.as_deref(),
+                &mut thumb,
+                &measure,
+                c,
+                cx,
+            );
             full += row_h(id);
             rows.push(
-                task_row(id, row, selected, done, under, mono.clone(), c, cx)
+                task_row(id, row, selected, done, under, thumb, mono.clone(), c, cx)
                     .child(measured(id, bounds))
                     .into_any_element(),
             );
@@ -249,6 +301,7 @@ fn task_row(
     selected: bool,
     done: Option<String>,
     children: Option<AnyElement>,
+    thumb: Option<AnyElement>,
     mono: Option<SharedString>,
     c: &Chrome,
     cx: &mut Context<WorkspaceWindow>,
@@ -294,13 +347,23 @@ fn task_row(
                 )
                 .child(
                     div()
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .text_ellipsis()
-                        .text_size(px(theme::TEXT_BODY))
-                        .text_color(c.text)
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(row.title),
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .text_size(px(theme::TEXT_BODY))
+                                .text_color(c.text)
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(row.title),
+                        )
+                        .children(thumb),
                 )
                 .child(
                     line()
@@ -506,6 +569,7 @@ fn children_block(
     kids: &TaskChildren,
     width: f32,
     wait_caps: Option<&[String]>,
+    thumb: &mut Option<AnyElement>,
     measure: Measure,
     c: &Chrome,
     cx: &mut Context<WorkspaceWindow>,
@@ -532,7 +596,11 @@ fn children_block(
             .text_size(px(theme::TEXT_XS))
             .text_color(c.muted)
             .children(waiting_line(kids).map(|w| waiting_row(w, wait_caps, c, cx)))
-            .child(crew_line(&crew, drawn, agents_word, c, cx))
+            .child(
+                crew_line(&crew, drawn, agents_word, c, cx).when_some(thumb.take(), |l, thumb| {
+                    l.child(div().flex_1()).child(thumb)
+                }),
+            )
             .into_any_element(),
     )
 }
@@ -697,7 +765,7 @@ fn crew_line(
     agents_word: bool,
     c: &Chrome,
     cx: &mut Context<WorkspaceWindow>,
-) -> impl IntoElement {
+) -> gpui::Div {
     let agents = crew.agents();
     let more = agents - drawn;
     let faces: Vec<AnyElement> = crew
@@ -839,6 +907,28 @@ fn agent_tile(row: &TaskRow, c: &Chrome) -> AnyElement {
         .into_any_element()
 }
 
+/// The browser's thumbnail, at the end of its line; its intent on hover.
+fn browser_thumb(id: u64, mark: &BrowserMark<Arc<RenderImage>>, c: &Chrome) -> AnyElement {
+    let hover = SharedString::from(mark.hover.clone());
+    div()
+        .id(("browser-thumb", id))
+        .debug_selector(move || format!("browser-thumb-{id}"))
+        .flex_none()
+        .w(px(THUMB_W))
+        .h(px(THUMB_H))
+        .overflow_hidden()
+        .rounded(px(3.))
+        .border_1()
+        .border_color(c.hairline)
+        .tooltip(move |_, cx| cx.new(|_| Tooltip::new(hover.clone(), None)).into())
+        .child(
+            img(ImageSource::Render(mark.thumbnail.clone()))
+                .size_full()
+                .object_fit(ObjectFit::Cover),
+        )
+        .into_any_element()
+}
+
 /// The branch or folder, in the terminal's font, cut short to leave room for the rest.
 fn place(content: String, mono: Option<SharedString>) -> impl IntoElement {
     let place = text(content);
@@ -896,14 +986,15 @@ mod tests {
     use sh1ft_hc::{CoreEvent, Status, TerminalInfo};
 
     use super::{
-        FACE, FACE_OVERLAP, RING, agents_word_fits, child_name, crew, drawn, empty_shown, folds,
-        listed, sections, short_label, shown, stack_width, waiting_line,
+        BrowserMark, FACE, FACE_OVERLAP, RING, agents_word_fits, browser_mark, child_name, crew,
+        drawn, empty_shown, folds, listed, sections, short_label, shown, stack_width, waiting_line,
     };
     use crate::keymap::KeymapView;
     use crate::sections::{
         AgentIcon, RowState, task_children, task_row, task_sections, task_title,
     };
     use crate::sidebar::{ATTENTION, SETTLED, SHELLS, WORKING, opens_by_default};
+    use crate::window::browsers::{Gesture, GestureResult};
     use crate::workspace::{SidebarPrefs, Workspace};
 
     #[test]
@@ -1320,6 +1411,59 @@ mod tests {
                 (WORKING, None),
                 (SETTLED, None),
             ]
+        );
+    }
+
+    fn gesture(agent: Option<&str>, words: &str, intent: Option<&str>) -> Gesture {
+        Gesture {
+            agent: agent.map(str::to_owned),
+            words: words.into(),
+            intent: intent.map(str::to_owned),
+            at: std::time::Instant::now(),
+            result: GestureResult::Done,
+        }
+    }
+
+    #[test]
+    fn a_driven_browser_adds_a_thumbnail_to_the_row() {
+        let history = [
+            gesture(
+                Some("t1"),
+                "goto /login",
+                Some("Ouvre la page\nde connexion"),
+            ),
+            gesture(None, "reload", None),
+        ];
+        assert_eq!(
+            browser_mark(true, Some("thumb"), history.iter()),
+            Some(BrowserMark {
+                thumbnail: "thumb",
+                hover: "Ouvre la page de connexion".into(),
+            }),
+            "the latest agent gesture's intent, on one line"
+        );
+        let plain = [gesture(Some("t1"), "goto /\u{202e}login", None)];
+        assert_eq!(
+            browser_mark(true, Some(1), plain.iter()).map(|m| m.hover),
+            Some("goto /login".into()),
+            "without an intent, its words"
+        );
+    }
+
+    #[test]
+    fn an_idle_browser_adds_nothing() {
+        let driven = [gesture(Some("t1"), "goto /", None)];
+        assert_eq!(browser_mark(false, Some(1), driven.iter()), None, "stopped");
+        let owner = [gesture(None, "goto /", None)];
+        assert_eq!(
+            browser_mark(true, Some(1), owner.iter()),
+            None,
+            "no agent drove it"
+        );
+        assert_eq!(
+            browser_mark::<u8>(true, None, driven.iter()),
+            None,
+            "not captured yet"
         );
     }
 }

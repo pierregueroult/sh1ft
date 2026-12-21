@@ -1,6 +1,6 @@
 //! The main window: the native tab list on the left, the selected terminal in the center.
 
-mod browsers;
+pub(crate) mod browsers;
 mod children;
 mod forge;
 mod launcher;
@@ -99,6 +99,7 @@ actions!(
         AddPane,
         MinimizePane,
         ToggleSidebar,
+        ToggleControl,
     ]
 );
 
@@ -2672,6 +2673,13 @@ impl Render for WorkspaceWindow {
             .on_action(cx.listener(|w, _: &MovePaneRight, window, cx| {
                 w.move_pane(Direction::Right, window, cx)
             }))
+            .on_action(cx.listener(|w, _: &ToggleControl, _, cx| {
+                let task = w.workspace.selected_tab().map(|tab| tab.key.clone());
+                // Without a live browser in the selected task, the key is free for others.
+                if !task.is_some_and(|task| w.toggle_browser_control(&task, cx)) {
+                    cx.propagate();
+                }
+            }))
             .on_action(cx.listener(|w, _: &Zoom, window, cx| {
                 w.select_with(window, cx, Workspace::toggle_zoom)
             }))
@@ -2740,6 +2748,7 @@ impl Render for WorkspaceWindow {
             .text_color(c.text)
             // Collapsed, the sidebar is not drawn and the main area takes its left padding.
             .when(drawn_width > 0., |root| {
+                let browsers = self.browser_marks();
                 root.child(sidebar::sidebar(
                     sidebar::SidebarInput {
                         workspace: &self.workspace,
@@ -2757,6 +2766,7 @@ impl Render for WorkspaceWindow {
                             now,
                             rows: self.row_bounds.clone(),
                         },
+                        browsers: &browsers,
                     },
                     cx,
                 ))

@@ -72,6 +72,13 @@ impl Isolated {
 
 impl Drop for Isolated {
     fn drop(&mut self) {
+        // A test that failed halfway may leave a browser on a profile in this folder: only
+        // processes this test started name it.
+        let _ = std::process::Command::new("pkill")
+            .arg("-KILL")
+            .arg("-f")
+            .arg(self.dir.path())
+            .output();
         let _ = std::process::Command::new(hc_bin())
             .args(["server", "stop"])
             .env_clear()

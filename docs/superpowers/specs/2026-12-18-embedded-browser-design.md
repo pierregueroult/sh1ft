@@ -564,7 +564,10 @@ the spike or from the decisions above.
 
 ### Take control
 
-The key is `cmd-shift-return` (builder's proposal), never a bare Escape.
+The key is `cmd-alt-enter` (`⌥⌘↩`), never a bare Escape. The first proposal, `cmd-shift-return`,
+is sh1ft's `zoom` (`cmd-shift-enter`, "Fill pane"). The keymap action is `toggle_control`: it takes
+the selected task's page, or gives it back, and leaves the key to other bindings when that task
+has no live browser. The pill takes a click too.
 
 ### Limits and memory
 

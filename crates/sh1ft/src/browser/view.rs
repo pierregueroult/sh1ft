@@ -21,7 +21,8 @@ use gpui::{
 };
 use sh1ft_browser::{Browser, Frame, MouseButton as PageButton, Navigation, OwnerInput};
 
-use super::{Fit, fit};
+use super::overlay::Overlay;
+use super::{Fit, fit, paint};
 use crate::theme;
 
 /// A pane resized waits this long before the stream starts again at its new size: a divider
@@ -43,6 +44,8 @@ pub enum BrowserViewEvent {
     Navigate(Navigation),
     /// The title, the address or the address field changed: the bar draws them.
     Changed,
+    /// The owner clicked the take control pill: take the page, or give it back.
+    ToggleControl,
 }
 
 /// A decoded frame not painted yet, and the browser to acknowledge it to.
@@ -120,6 +123,8 @@ struct Screen {
     fit: Option<Fit>,
     /// The canvas size in device pixels at the last paint.
     canvas: Option<(u32, u32)>,
+    /// Where the frame was drawn, in the canvas's coordinates: the overlay sits on it.
+    frame: Option<gpui::Bounds<Pixels>>,
     /// Images put in the atlas, and dropped from it.
     added: u64,
     dropped: u64,
@@ -148,6 +153,9 @@ pub struct BrowserView {
     /// The address field's text, while the owner types in it.
     editing: Option<String>,
     frames: u64,
+    /// What is drawn over the frame, and the keys of the take control action.
+    overlay: Overlay,
+    control_caps: Option<Vec<String>>,
 }
 
 impl EventEmitter<BrowserViewEvent> for BrowserView {}
@@ -185,7 +193,28 @@ impl BrowserView {
             info: None,
             editing: None,
             frames: 0,
+            overlay: Overlay::default(),
+            control_caps: None,
         }
+    }
+
+    /// What the overlay shows, read by the window from the browser's history.
+    pub(crate) fn set_overlay(
+        &mut self,
+        overlay: Overlay,
+        caps: Option<Vec<String>>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.overlay != overlay || self.control_caps != caps {
+            self.overlay = overlay;
+            self.control_caps = caps;
+            cx.notify();
+        }
+    }
+
+    /// The take control pill was clicked: the window takes the page, or gives it back.
+    pub(crate) fn toggle_control(&mut self, cx: &mut Context<Self>) {
+        cx.emit(BrowserViewEvent::ToggleControl);
     }
 
     /// The page's title, empty before it is known.
@@ -630,6 +659,30 @@ impl BrowserView {
                 let _ = view.update(cx, |view, cx| view.resized(canvas, cx));
             });
         }
+        let drawn = screen
+            .waiting
+            .next
+            .as_ref()
+            .map(|next| next.page)
+            .or(screen.shown.as_ref().map(|(_, page)| *page));
+        let frame = drawn.map(|page| {
+            let placed = fit(page, bounds);
+            gpui::Bounds::new(
+                gpui::point(
+                    placed.origin.x - bounds.origin.x,
+                    placed.origin.y - bounds.origin.y,
+                ),
+                placed.size,
+            )
+        });
+        if screen.frame != frame {
+            // The overlay follows the frame on the next render.
+            screen.frame = frame;
+            let view = view.clone();
+            cx.defer(move |cx| {
+                let _ = view.update(cx, |_, cx| cx.notify());
+            });
+        }
         if let Some((next, skipped)) = screen.waiting.take() {
             let placed = fit(next.page, bounds);
             let _ = window.paint_image(
@@ -663,6 +716,22 @@ impl BrowserView {
 impl Render for BrowserView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let c = theme::current(cx);
+        let mono = cx
+            .try_global::<sh1ft_term::Appearance>()
+            .map(|a| a.font_family.clone());
+        let frame = self.screen.borrow().frame;
+        let over = frame.map(|frame| {
+            paint::frame_overlay(
+                &self.overlay,
+                frame,
+                self.control_caps.as_deref(),
+                mono.clone(),
+                &c,
+                cx,
+            )
+        });
+        let chips = &self.overlay.history_chips;
+        let strip = (!chips.is_empty()).then(|| paint::history_strip(chips, mono, &c));
         let screen = self.screen.clone();
         let view = cx.entity().downgrade();
         let empty = screen.borrow().shown.is_none() && screen.borrow().waiting.next.is_none();
@@ -693,26 +762,37 @@ impl Render for BrowserView {
             .on_mouse_up(MouseButton::Middle, cx.listener(Self::mouse_up))
             .on_mouse_move(cx.listener(Self::mouse_move))
             .on_scroll_wheel(cx.listener(Self::wheel))
+            .flex()
+            .flex_col()
             .child(
-                canvas(
-                    |_, _, _| (),
-                    move |bounds, (), window, cx| {
-                        BrowserView::paint(&screen, &view, bounds, window, cx);
-                    },
-                )
-                .size_full(),
-            )
-            .children(note.map(|note| {
                 div()
-                    .absolute()
-                    .inset_0()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_size(px(theme::TEXT_BODY))
-                    .text_color(c.muted)
-                    .child(note)
-            }))
+                    .debug_selector(|| "browser-page".into())
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .child(
+                        canvas(
+                            |_, _, _| (),
+                            move |bounds, (), window, cx| {
+                                BrowserView::paint(&screen, &view, bounds, window, cx);
+                            },
+                        )
+                        .size_full(),
+                    )
+                    .children(over)
+                    .children(note.map(|note| {
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(theme::TEXT_BODY))
+                            .text_color(c.muted)
+                            .child(note)
+                    })),
+            )
+            .children(strip)
     }
 }
 
