@@ -2,6 +2,7 @@
 //! cannot wait (certificate errors, page dialogs) and hands page events to whoever waits.
 
 use crate::dialogs::Dismissed;
+use crate::group;
 use crate::page::{Page, Viewport};
 use crate::queue::Queue;
 use crate::{BrowserError, Cdp, Event, cert};
@@ -9,8 +10,8 @@ use serde_json::{Value, json};
 use smol::channel::{Receiver, Sender};
 use smol::process::Child;
 use smol::{Task, Timer};
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -32,21 +33,28 @@ pub struct Browser {
     cdp: Arc<Cdp>,
     page: Page,
     child: Mutex<Option<Child>>,
+    /// Chromium's pid, also the id of the process group its helpers share.
+    pid: u32,
+    /// Set once `close` has reaped the child.
+    reaped: AtomicBool,
+    /// Set once `close` has reaped the child and seen its process group empty.
+    settled: AtomicBool,
     /// Closed by `close`: every wait of the page races it.
     closing: Sender<()>,
     _pump: Task<()>,
 }
 
 impl Browser {
-    /// Launches Chromium on `profile` (created, or narrowed, to mode 0700), opens one page with
+    /// Launches Chromium on `profile` (made private by `fleet::prepare`), opens one page with
     /// the certificate rule installed and applies `viewport`.
     pub async fn start(
         exe: &Path,
         profile: &Path,
         viewport: Viewport,
     ) -> Result<Browser, BrowserError> {
-        prepare_profile(profile)?;
+        crate::fleet::prepare(profile)?;
         let (cdp, child) = Cdp::launch(exe, profile)?;
+        let pid = child.id();
         let cdp = Arc::new(cdp);
         let (ready_tx, ready) = smol::channel::unbounded();
         let pump = Pump {
@@ -84,6 +92,9 @@ impl Browser {
             cdp,
             page,
             child: Mutex::new(Some(child)),
+            pid,
+            reaped: AtomicBool::new(false),
+            settled: AtomicBool::new(false),
             closing,
             _pump: pump,
         })
@@ -110,9 +121,30 @@ impl Browser {
         self.page.set_control(control);
     }
 
+    /// Chromium's pid, which is also its process group: its helpers share it. An aid for tests
+    /// and for the fleet's diagnostics only: once `exited()` and `close` ran, the pid may belong
+    /// to another process, so nothing should signal it.
+    pub fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    /// Whether the Chromium process has ended, killed or closed. A caller that finds it ended
+    /// starts the task's browser again on the kept profile and says "restarted". It never reaps
+    /// the process: only `close` does, so the pid stays ours until then.
+    pub fn exited(&self) -> bool {
+        self.reaped.load(Ordering::Acquire) || group::has_exited(self.pid)
+    }
+
+    /// Whether `close` reaped Chromium and saw no helper of its left: nothing of it can still
+    /// write in its profile.
+    pub(crate) fn nothing_left(&self) -> bool {
+        self.settled.load(Ordering::Acquire)
+    }
+
     /// Every call in flight or to come, through `page()`, `cdp()` or `queue()`, answers `Closed`
     /// at once and the screencast's frames end; Chromium is asked to close, then killed if it
-    /// still runs after 5 s.
+    /// still runs after 5 s. Right after it is reaped, its helpers get 5 s to go before they
+    /// are killed too (see `group`).
     pub async fn close(&self) {
         self.page.queue().close();
         self.page.end_relay();
@@ -129,26 +161,18 @@ impl Browser {
             false
         })
         .await;
-        if !exited {
+        let reaped = exited || {
             let _ = child.kill();
-            let _ = child.status().await;
-        }
+            child.status().await.is_ok()
+        };
+        self.reaped.store(reaped, Ordering::Release);
+        let settled = reaped && group::settle(self.pid).await;
+        self.settled.store(settled, Ordering::Release);
     }
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-/// The profile holds cookies and history: only its owner may read it.
-fn prepare_profile(profile: &Path) -> Result<(), BrowserError> {
-    let fail = |e: std::io::Error| BrowserError::Launch(format!("{}: {e}", profile.display()));
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(profile)
-        .map_err(fail)?;
-    std::fs::set_permissions(profile, std::fs::Permissions::from_mode(0o700)).map_err(fail)
 }
 
 /// Attaches to every page as it appears, opens ours and closes the blank one Chromium starts
@@ -346,6 +370,7 @@ impl Subscribers {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
 
     fn mode(path: &Path) -> u32 {
         std::fs::metadata(path)

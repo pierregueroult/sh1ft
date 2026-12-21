@@ -19,6 +19,10 @@ const RETRY_REFUSED: Duration = Duration::from_secs(30);
 const RETRY_EVERY: Duration = Duration::from_millis(250);
 /// For the calls that take no timeout of their own.
 const CALL_TIMEOUT: Duration = Duration::from_secs(10);
+/// While another navigation commits, Chromium may answer a history read with "Not attached to
+/// an active page": the read is tried this many times, this far apart.
+const DETACHED_TRIES: usize = 5;
+const DETACHED_PAUSE: Duration = Duration::from_millis(50);
 
 /// The page's size in CSS pixels and its device scale.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -315,6 +319,10 @@ impl Page {
         BrowserError::Refused(format!("another navigation replaced this one: {target}"))
     }
 
+    async fn history(&self) -> Result<Value, BrowserError> {
+        retry_detached(|| self.call("Page.getNavigationHistory", json!({}))).await
+    }
+
     fn call(
         &self,
         method: &str,
@@ -428,7 +436,7 @@ impl Page {
     async fn step(&self, by: i64, timeout: Duration) -> Result<PageInfo, BrowserError> {
         // Before the history is read, so the owner's control wins over an edge of the history.
         self.agents_may_act()?;
-        let history = self.call("Page.getNavigationHistory", json!({})).await?;
+        let history = self.history().await?;
         let current = history["currentIndex"].as_i64().unwrap_or_default();
         let entry = usize::try_from(current + by)
             .ok()
@@ -538,7 +546,7 @@ impl Page {
     /// meanwhile, the history may already be the later one's, so the answer is refused and the
     /// dialogs stay for the later one's answer.
     async fn current(&self, replaced: Option<&Receiver<()>>) -> Result<PageInfo, BrowserError> {
-        let history = self.call("Page.getNavigationHistory", json!({})).await?;
+        let history = self.history().await?;
         if replaced.is_some_and(Receiver::is_closed) {
             return Err(self.replaced_error());
         }
@@ -559,6 +567,28 @@ impl Page {
             more_dialogs,
         })
     }
+}
+
+/// `read`, tried again while it fails with "Not attached to an active page", at most
+/// `DETACHED_TRIES` times in all.
+async fn retry_detached<T, F>(mut read: impl FnMut() -> F) -> Result<T, BrowserError>
+where
+    F: Future<Output = Result<T, BrowserError>>,
+{
+    let mut tries = 1;
+    loop {
+        match read().await {
+            Err(e) if tries < DETACHED_TRIES && is_detached(&e) => {
+                tries += 1;
+                Timer::after(DETACHED_PAUSE).await;
+            }
+            answer => return answer,
+        }
+    }
+}
+
+fn is_detached(error: &BrowserError) -> bool {
+    matches!(error, BrowserError::Protocol { message, .. } if message.contains("Not attached to an active page"))
 }
 
 /// `work`, or `Timeout(what())` at `deadline`.
@@ -582,4 +612,52 @@ struct Latest {
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    fn detached() -> BrowserError {
+        BrowserError::Protocol {
+            code: -32000,
+            message: "Not attached to an active page".into(),
+        }
+    }
+
+    /// `read` fails with `errors`, one per try, then answers `Ok(tries)`.
+    fn run(errors: Vec<BrowserError>) -> (Result<usize, BrowserError>, usize) {
+        let tries = Cell::new(0);
+        let result = smol::block_on(retry_detached(|| {
+            let n = tries.get();
+            tries.set(n + 1);
+            let answer = errors.get(n).cloned().map_or(Ok(n + 1), Err);
+            async move { answer }
+        }));
+        (result, tries.get())
+    }
+
+    #[test]
+    fn a_detached_read_is_tried_again() {
+        let (result, tries) = run(vec![detached(), detached()]);
+        assert_eq!(result, Ok(3));
+        assert_eq!(tries, 3);
+    }
+
+    #[test]
+    fn a_detached_read_gives_up_after_five_tries() {
+        let started = Instant::now();
+        let (result, tries) = run(vec![detached(); 9]);
+        assert_eq!(result, Err(detached()));
+        assert_eq!(tries, 5);
+        assert!(started.elapsed() >= Duration::from_millis(200), "it paused");
+    }
+
+    #[test]
+    fn other_errors_are_not_tried_again() {
+        let (result, tries) = run(vec![BrowserError::Closed, detached()]);
+        assert_eq!(result, Err(BrowserError::Closed));
+        assert_eq!(tries, 1);
+    }
 }
