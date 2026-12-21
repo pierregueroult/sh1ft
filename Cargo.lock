@@ -5064,6 +5064,7 @@ dependencies = [
  "serde_json",
  "sh1ft-agents",
  "sh1ft-api",
+ "sh1ft-browser",
  "sh1ft-config",
  "sh1ft-forge",
  "sh1ft-git",

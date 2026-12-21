@@ -1,5 +1,6 @@
 //! The main window: the native tab list on the left, the selected terminal in the center.
 
+mod browsers;
 mod children;
 mod forge;
 mod launcher;
@@ -230,6 +231,10 @@ pub struct WorkspaceWindow {
     mr_offer: Option<diff::mr::Offer>,
     /// The notice over the panes: a merge request's URL, or something said once.
     banner: Option<diff::mr::Banner>,
+    /// Each task's browser, by task key.
+    browsers: HashMap<String, browsers::BrowserSlot>,
+    /// The browsers' starts and ends under way, and the launch's sweep of their folders.
+    browser_work: browsers::BrowserWork,
 }
 
 /// What a close held for the user's answer closes once confirmed.
@@ -402,6 +407,8 @@ impl WorkspaceWindow {
         let viewport = viewport_width(window);
         let width = shown_width(&workspace.sidebar, viewport);
         let center = center_of(window, width);
+        let run = settings.core.as_ref().map(|core| run_dir(&core.paths));
+        let browser_work = browsers::BrowserWork::at_launch(&workspace, run, cx);
         WorkspaceWindow {
             client,
             workspace,
@@ -445,6 +452,8 @@ impl WorkspaceWindow {
             close_confirm: None,
             mr_offer: None,
             banner: None,
+            browsers: HashMap::new(),
+            browser_work,
             prefix: cx
                 .try_global::<ConfigState>()
                 .and_then(|state| Prefix::for_config(&state.config)),
@@ -1083,6 +1092,11 @@ impl WorkspaceWindow {
                 family,
                 reply,
             } => self.child_call(caller, call, family, reply, window, cx),
+            UiRequest::Browser {
+                caller,
+                call,
+                reply,
+            } => self.browser_call(caller, call, reply, cx),
         }
     }
 
@@ -1131,9 +1145,12 @@ impl WorkspaceWindow {
         }
     }
 
-    /// Stops every terminal and the core, leaves the clean-quit marker, then quits the app. A
-    /// core that fails or takes longer than [`STOP_TIMEOUT`] gets no marker: the next launch
-    /// reattaches what still runs, as after a crash.
+    /// Stops every terminal and the core, leaves the clean-quit marker, ends every task browser
+    /// side by side, then quits the app. A core that fails or takes longer than
+    /// [`STOP_TIMEOUT`] gets no marker: the next launch reattaches what still runs. The marker
+    /// never waits for a browser: the browsers get their own bound, and a Chromium still
+    /// closing when it passes exits with the app, which closes its pipe; the next launch sweeps
+    /// its profile.
     fn quit(&mut self, cx: &mut Context<Self>) {
         self.quitting = true;
         // A reconnect under way would start a core after this one stopped.
@@ -1153,14 +1170,36 @@ impl WorkspaceWindow {
             })
             .await;
             let stop = cx.background_spawn(async move { stop_everything(&client).await });
-            let timer = cx.background_executor().timer(STOP_TIMEOUT);
-            let stopped = matches!(future::select(stop, timer).await, Either::Left((Ok(()), _)));
-            if stopped && let Some(run) = run {
-                // Every terminal is gone: no token stands for one any more.
-                if let Some(tokens) = tokens {
-                    tokens.lock().clear();
+            let terminals_timer = cx.background_executor().timer(STOP_TIMEOUT);
+            let browsers_timer = cx.background_executor().timer(browsers::END_TIMEOUT);
+            let terminals = async move {
+                let stopped = matches!(
+                    future::select(stop, terminals_timer).await,
+                    Either::Left((Ok(()), _))
+                );
+                if stopped && let Some(run) = run {
+                    // Every terminal is gone: no token stands for one any more.
+                    if let Some(tokens) = tokens {
+                        tokens.lock().clear();
+                    }
+                    let _ = mark_clean_quit(&run);
                 }
-                let _ = mark_clean_quit(&run);
+            };
+            // The browsers end side by side, and side by side with the terminals.
+            let browsers = async {
+                loop {
+                    let ends = this
+                        .update(cx, |w, cx| w.end_every_browser(cx))
+                        .unwrap_or_default();
+                    if ends.is_empty() {
+                        break;
+                    }
+                    future::join_all(ends).await;
+                }
+            };
+            {
+                let browsers = std::pin::pin!(browsers);
+                future::join(terminals, future::select(browsers, browsers_timer)).await;
             }
             let _ = cx.update(|cx| cx.quit());
         })
@@ -1683,6 +1722,7 @@ impl WorkspaceWindow {
         self.update_dims(cx);
         self.workspace.mark_seen();
         self.sync_diffs(cx);
+        self.end_closed_tasks_browsers(cx);
         // Only a change of pane moves the keyboard focus: a core event leaves it where it is. A
         // removed view held the focus: the window takes it so its keys still work.
         let focused = self.workspace.focused_leaf().map(str::to_owned);

@@ -153,6 +153,8 @@ fn timeout(call: &Call) -> Duration {
         | Call::Send { .. }
         | Call::Interrupt { .. }
         | Call::Stop { .. } => 15,
+        // A close can wait 5 s for Chromium, then 5 s for its helpers.
+        Call::Browser { .. } => 15,
     })
 }
 

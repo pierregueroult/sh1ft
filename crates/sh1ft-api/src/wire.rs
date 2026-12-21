@@ -78,6 +78,20 @@ pub enum Call {
     /// Ends the child.
     #[serde(rename = "child.stop")]
     Stop { child: String },
+    /// A command on the browser of the caller's task.
+    #[serde(rename = "browser")]
+    Browser {
+        #[serde(flatten)]
+        command: BrowserCommand,
+    },
+}
+
+/// What a `browser` call does, on the caller's task's browser.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "command", rename_all = "snake_case")]
+pub enum BrowserCommand {
+    /// Ends the browser and deletes its profile.
+    Close,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -352,6 +366,16 @@ mod tests {
         round_trip(
             Call::Stop { child: "t4".into() },
             r#"{"version":1,"token":"t","method":"child.stop","params":{"child":"t4"}}"#,
+        );
+    }
+
+    #[test]
+    fn browser_close_round_trips() {
+        round_trip(
+            Call::Browser {
+                command: BrowserCommand::Close,
+            },
+            r#"{"version":1,"token":"t","method":"browser","params":{"command":"close"}}"#,
         );
     }
 

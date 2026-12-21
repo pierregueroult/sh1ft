@@ -625,7 +625,7 @@ mod app {
                             .unwrap();
                         let _ = reply.send(Ok(serde_json::json!({ "token": token })));
                     }
-                    UiRequest::Child { reply, .. } => {
+                    UiRequest::Child { reply, .. } | UiRequest::Browser { reply, .. } => {
                         let _ = reply.send(Err(not_available()));
                     }
                 }

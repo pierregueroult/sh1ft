@@ -2,17 +2,24 @@
 
 mod support;
 
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use futures::FutureExt;
 use futures::executor::block_on;
 use gpui::{Entity, TestAppContext, VisualTestContext};
+use sh1ft::api::handlers::UiRequest;
 use sh1ft::core::ensure_core;
 use sh1ft::window::{
     ClosePane, CloseTab, CoreLaunch, MinimizePane, NewTab, Quit, ResizeDown, ResizeUp, RestorePane,
     SplitDown, SplitRight, ToggleSidebar, WindowSettings, WorkspaceWindow, Zoom,
 };
 use sh1ft::workspace::{ViewState, Workspace};
-use support::{Isolated, hc_bin};
+use sh1ft_api::{BrowserCommand, Call};
+use sh1ft_browser::fleet::profile_dir;
+use sh1ft_browser::{Browser, BrowserError};
+use support::{Isolated, chromium, hc_bin, processes_on};
 
 /// Runs the app's tasks until `done` holds, letting the core's threads deliver meanwhile.
 fn wait_until(
@@ -1304,6 +1311,101 @@ fn quit_stops_every_terminal(cx: &mut TestAppContext) {
     assert!(left.is_empty(), "{left:?}");
 }
 
+/// Quitting ends every task's browser, profile deleted, before the clean-quit marker says the
+/// quit is done. One Chromium is stopped, so its end takes the 5 s grace and the kill, far
+/// longer than the terminals take.
+#[gpui::test]
+fn quit_ends_every_browser(cx: &mut TestAppContext) {
+    let (iso, window, cx) = open_with_browsers(cx);
+    cx.dispatch_action(NewTab);
+    cx.dispatch_action(NewTab);
+    wait_until(cx, &window, "two tasks with a view", |w, _| {
+        let ws = w.workspace();
+        ws.tabs.len() == 2 && ws.panes.iter().all(|p| w.has_view(&p.address))
+    });
+    let tasks: Vec<String> = window.read_with(cx, |w, _| {
+        w.workspace().tabs.iter().map(|t| t.key.clone()).collect()
+    });
+    let profiles: Vec<_> = tasks.iter().map(|t| profile_of(&iso, t)).collect();
+    let browsers: Vec<_> = tasks
+        .iter()
+        .map(|task| start_browser(cx, &window, task))
+        .collect();
+    stop_process(browsers[0].pid());
+    for profile in &profiles {
+        assert!(!processes_on(profile).is_empty(), "{}", profile.display());
+    }
+    let run = sh1ft::core::run_dir(&iso.paths);
+    cx.dispatch_action(Quit);
+    // The marker follows the terminals alone, not the stopped Chromium.
+    wait_for(cx, "the clean-quit marker", || {
+        run.join("clean-quit").exists()
+    });
+    wait_for(cx, "every profile deleted", || {
+        profiles
+            .iter()
+            .all(|profile| std::fs::symlink_metadata(profile).is_err())
+    });
+    for profile in &profiles {
+        assert_eq!(processes_on(profile), "", "{}", profile.display());
+    }
+}
+
+/// The cap holds when starts run side by side: with four browsers live, two more started back
+/// to back stop the two idle the longest, and no more than four Chromium run once they settle.
+#[gpui::test]
+fn two_starts_at_the_cap_leave_four_browsers(cx: &mut TestAppContext) {
+    let (iso, window, cx) = open_with_browsers(cx);
+    for _ in 0..6 {
+        cx.dispatch_action(NewTab);
+    }
+    wait_until(cx, &window, "six tasks", |w, _| {
+        w.workspace().tabs.len() == 6
+    });
+    let tasks: Vec<String> = window.read_with(cx, |w, _| {
+        w.workspace().tabs.iter().map(|t| t.key.clone()).collect()
+    });
+    let profiles: Vec<_> = tasks.iter().map(|t| profile_of(&iso, t)).collect();
+    for task in &tasks[..4] {
+        start_browser(cx, &window, task);
+    }
+
+    let out = Arc::new(Mutex::new(Vec::new()));
+    window.update(cx, |w, cx| {
+        for task in &tasks[4..] {
+            let start = w.browser_for(task, cx);
+            let out = out.clone();
+            cx.spawn(async move |_, _| {
+                let started = start.await.is_ok();
+                out.lock().unwrap().push(started);
+            })
+            .detach();
+        }
+    });
+    wait_for(cx, "both starts", || out.lock().unwrap().len() == 2);
+    assert_eq!(*out.lock().unwrap(), [true, true]);
+    let running = || {
+        profiles
+            .iter()
+            .filter(|p| !processes_on(p).is_empty())
+            .count()
+    };
+    wait_for(cx, "back to four Chromium", || running() <= 4);
+    assert_eq!(running(), 4);
+    for (profile, expected) in profiles.iter().zip([false, false, true, true, true, true]) {
+        assert_eq!(
+            !processes_on(profile).is_empty(),
+            expected,
+            "{}",
+            profile.display()
+        );
+    }
+    assert!(profiles[0].is_dir(), "a stopped browser keeps its profile");
+
+    cx.dispatch_action(Quit);
+    wait_for(cx, "every Chromium gone", || running() == 0);
+}
+
 /// An agent at work: quitting asks first. Escape keeps everything, enter quits.
 #[gpui::test]
 fn quit_with_a_working_agent_asks_first(cx: &mut TestAppContext) {
@@ -2386,5 +2488,280 @@ fn a_title_change_moves_no_pane(cx: &mut TestAppContext) {
         window.read_with(cx, |w, _| w.pane_fades()),
         fades,
         "an event that leaves the layout as it was neither moves nor fades the panes"
+    );
+}
+
+/// A window whose core stops at the quit, its task browsers on the test Chromium.
+fn open_with_browsers(
+    cx: &mut TestAppContext,
+) -> (Isolated, Entity<WorkspaceWindow>, &mut VisualTestContext) {
+    let (iso, window, cx) = open_with_core(cx);
+    window.update(cx, |w, _| w.set_chromium(chromium()));
+    (iso, window, cx)
+}
+
+/// `open_on` with the core's paths: the window has a run folder, so it sweeps the browser
+/// folders at launch.
+fn open_on_with_core<'a>(
+    cx: &'a mut TestAppContext,
+    iso: &Isolated,
+) -> (Entity<WorkspaceWindow>, &'a mut VisualTestContext) {
+    sh1ft::motion::hold_still();
+    let client = block_on(ensure_core(&hc_bin(), &iso.paths, &iso.env)).unwrap();
+    let ui_path = iso.dir.path().join("ui.json");
+    let settings = WindowSettings {
+        shell: "/bin/sh".into(),
+        home: iso.dir.path().to_path_buf(),
+        ui_path: Some(ui_path.clone()),
+        first_shell: false,
+        core: Some(CoreLaunch {
+            bin: hc_bin(),
+            paths: iso.paths.clone(),
+            env: iso.env.clone(),
+        }),
+    };
+    let workspace = Workspace::load(&ui_path);
+    cx.add_window_view(|window, cx| WorkspaceWindow::new(client, workspace, settings, window, cx))
+}
+
+fn selected_task(cx: &mut VisualTestContext, window: &Entity<WorkspaceWindow>) -> String {
+    window.read_with(cx, |w, _| w.workspace().selected_tab().unwrap().key.clone())
+}
+
+fn profile_of(iso: &Isolated, task: &str) -> PathBuf {
+    profile_dir(&sh1ft::core::run_dir(&iso.paths), task).unwrap()
+}
+
+/// Asks the window for `task`'s browser and waits until it runs.
+fn start_browser(
+    cx: &mut VisualTestContext,
+    window: &Entity<WorkspaceWindow>,
+    task: &str,
+) -> Arc<Browser> {
+    let out = Arc::new(Mutex::new(None));
+    window.update(cx, |w, cx| {
+        let start = w.browser_for(task, cx);
+        let out = out.clone();
+        cx.spawn(async move |_, _| {
+            *out.lock().unwrap() = Some(start.await);
+        })
+        .detach();
+    });
+    wait_for(cx, "the browser started", || out.lock().unwrap().is_some());
+    let started = out.lock().unwrap().take().unwrap();
+    started.expect("the task's browser")
+}
+
+/// Stops a process of the test's own (`SIGSTOP`): it answers nothing until killed.
+fn stop_process(pid: u32) {
+    let stopped = std::process::Command::new("kill")
+        .args(["-STOP", &pid.to_string()])
+        .status()
+        .unwrap();
+    assert!(stopped.success());
+}
+
+/// Waits until no Chromium runs on `profile` and the folder is gone.
+fn wait_until_ended(cx: &mut VisualTestContext, profile: &Path) {
+    wait_for(cx, "the browser gone with its profile", || {
+        processes_on(profile).is_empty() && std::fs::symlink_metadata(profile).is_err()
+    });
+}
+
+/// Closing a task ends its browser as a normal end: Chromium gone, profile deleted.
+#[gpui::test]
+fn closing_a_task_ends_its_browser(cx: &mut TestAppContext) {
+    let (iso, window, cx) = open_with_browsers(cx);
+    cx.dispatch_action(NewTab);
+    wait_until(cx, &window, "a first pane", |w, _| {
+        w.selected_view().is_some()
+    });
+    let task = selected_task(cx, &window);
+    let profile = profile_of(&iso, &task);
+    let browser = start_browser(cx, &window, &task);
+    assert!(!browser.exited());
+    assert!(!processes_on(&profile).is_empty(), "Chromium runs");
+    assert!(profile.is_dir());
+
+    cx.dispatch_action(CloseTab);
+    wait_until_ended(cx, &profile);
+    assert!(browser.exited());
+}
+
+/// Review Focus 4: a `goto` that waits on its retry against a port nobody listens on answers
+/// "closed" at once when its task closes, and Chromium goes with the profile.
+#[gpui::test]
+fn a_close_during_a_waiting_goto_answers_at_once(cx: &mut TestAppContext) {
+    let (iso, window, cx) = open_with_browsers(cx);
+    cx.dispatch_action(NewTab);
+    wait_until(cx, &window, "a first pane", |w, _| {
+        w.selected_view().is_some()
+    });
+    let task = selected_task(cx, &window);
+    let profile = profile_of(&iso, &task);
+    let browser = start_browser(cx, &window, &task);
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .and_then(|l| l.local_addr())
+        .unwrap()
+        .port();
+    let url = format!("http://127.0.0.1:{port}/");
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let answer = smol::block_on(browser.page().goto(&url, Duration::from_secs(10)));
+        let _ = tx.send((answer, Instant::now()));
+    });
+    std::thread::sleep(Duration::from_secs(1));
+    assert!(rx.try_recv().is_err(), "the goto still retries");
+
+    let closed_at = Instant::now();
+    cx.dispatch_action(CloseTab);
+    let answer = Mutex::new(None);
+    wait_for(cx, "the goto answers", || {
+        let mut answer = answer.lock().unwrap();
+        if answer.is_none() {
+            *answer = rx.try_recv().ok();
+        }
+        answer.is_some()
+    });
+    let (answer, at) = answer.into_inner().unwrap().unwrap();
+    assert_eq!(answer, Err(BrowserError::Closed));
+    let waited = at.duration_since(closed_at);
+    assert!(waited < Duration::from_secs(2), "answered after {waited:?}");
+    wait_until_ended(cx, &profile);
+}
+
+/// At launch, the browser folders of tasks `ui.json` no longer holds are deleted; a live
+/// task's and a name that is no task key stay.
+#[gpui::test]
+fn launch_sweeps_profiles_of_gone_tasks(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    cx.update(sh1ft::window::bind_keys);
+    let iso = Isolated::new();
+    let (window, vcx) = open_on_with_core(cx, &iso);
+    vcx.dispatch_action(NewTab);
+    wait_until(vcx, &window, "a first pane", |w, _| {
+        w.selected_view().is_some()
+    });
+    let live = selected_task(vcx, &window);
+    let live_profile = profile_of(&iso, &live);
+    let gone = sh1ft::core::run_dir(&iso.paths).join("browser/00000000deadbeef");
+    let not_a_key = sh1ft::core::run_dir(&iso.paths).join("browser/Hôtel Brumelonde");
+    for dir in [&live_profile, &gone.join("profile"), &not_a_key] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+
+    // sh1ft opened again on the same core.
+    let (_again, vcx) = open_on_with_core(cx, &iso);
+    wait_for(vcx, "the gone task's folder swept", || {
+        std::fs::symlink_metadata(&gone).is_err()
+    });
+    assert!(live_profile.is_dir(), "the live task's profile stays");
+    assert!(not_a_key.is_dir(), "a name that is no key stays");
+}
+
+/// A close followed at once by a new start on the same task: the start waits for the end, so
+/// the end never deletes the new browser's fresh profile. The first Chromium is stopped, so its
+/// end takes the 5 s grace and the kill, far longer than a start.
+#[gpui::test]
+fn a_start_right_after_a_close_keeps_its_fresh_profile(cx: &mut TestAppContext) {
+    let (iso, window, cx) = open_with_browsers(cx);
+    cx.dispatch_action(NewTab);
+    wait_until(cx, &window, "a first pane", |w, _| {
+        w.selected_view().is_some()
+    });
+    let task = selected_task(cx, &window);
+    let profile = profile_of(&iso, &task);
+    let first = start_browser(cx, &window, &task);
+    stop_process(first.pid());
+
+    let out = Arc::new(Mutex::new(None));
+    let closed = window.update(cx, |w, cx| {
+        let closed = w.close_browser(&task, cx);
+        let start = w.browser_for(&task, cx);
+        let out = out.clone();
+        cx.spawn(async move |_, _| {
+            *out.lock().unwrap() = Some(start.await);
+        })
+        .detach();
+        closed
+    });
+    wait_for(cx, "the second browser started", || {
+        out.lock().unwrap().is_some()
+    });
+    let second = out.lock().unwrap().take().unwrap().expect("a new browser");
+    assert!(
+        first.exited(),
+        "the first one ended before the second started"
+    );
+    assert!(!Arc::ptr_eq(&first, &second));
+    let marker = profile.join("Brumelonde");
+    std::fs::write(&marker, "fresh").unwrap();
+    // An end still under way when the second started would delete the marker once over.
+    wait_for(cx, "the close over", || {
+        closed.clone().now_or_never().is_some()
+    });
+    assert!(!second.exited());
+    assert!(marker.is_file(), "the new profile stays");
+    for held in ["SingletonSocket", "SingletonLock", "Local State"] {
+        let path = profile.join(held);
+        assert!(std::fs::symlink_metadata(&path).is_ok(), "{held} stays");
+    }
+    assert!(!processes_on(&profile).is_empty(), "the new Chromium runs");
+
+    cx.dispatch_action(CloseTab);
+    wait_until_ended(cx, &profile);
+}
+
+/// `browser.close` from a pane, through the window's API requests: the caller's task's
+/// browser ends and the call answers once it has.
+#[gpui::test]
+fn browser_close_from_a_pane_ends_its_tasks_browser(cx: &mut TestAppContext) {
+    let (iso, window, cx) = open_with_browsers(cx);
+    cx.dispatch_action(NewTab);
+    wait_until(cx, &window, "a first pane", |w, _| {
+        w.selected_view().is_some()
+    });
+    let task = selected_task(cx, &window);
+    let address = window.read_with(cx, |w, _| {
+        w.workspace().focused_address().unwrap().to_owned()
+    });
+    let profile = profile_of(&iso, &task);
+    start_browser(cx, &window, &task);
+    let (requests, received) = smol::channel::bounded(1);
+    window.update_in(cx, |w, window, cx| w.listen_api(received, window, cx));
+
+    let (reply, answer) = futures::channel::oneshot::channel();
+    let call = Call::Browser {
+        command: BrowserCommand::Close,
+    };
+    block_on(requests.send(UiRequest::Browser {
+        caller: address,
+        call,
+        reply,
+    }))
+    .unwrap();
+    let answer = Mutex::new(answer);
+    let got = Mutex::new(None);
+    wait_for(cx, "the close answers", || {
+        let mut got = got.lock().unwrap();
+        if got.is_none() {
+            *got = answer.lock().unwrap().try_recv().unwrap();
+        }
+        got.is_some()
+    });
+    assert_eq!(got.into_inner().unwrap(), Some(Ok(serde_json::json!({}))));
+    assert_eq!(
+        processes_on(&profile),
+        "",
+        "Chromium gone before the answer"
+    );
+    assert!(
+        std::fs::symlink_metadata(&profile).is_err(),
+        "profile deleted"
+    );
+    assert_eq!(
+        window.read_with(cx, |w, _| w.workspace().tabs.len()),
+        1,
+        "the task stays"
     );
 }

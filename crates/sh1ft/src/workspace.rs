@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use sh1ft_api::ErrorCode;
+use sh1ft_browser::fleet::is_task_key;
 use sh1ft_hc::{CoreEvent, Status, TerminalInfo};
 
 use crate::appearance::AppearanceMode;
@@ -217,11 +218,6 @@ pub fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as u64)
-}
-
-/// 16 lower-case hex characters: the rule of the browser's task keys, which name a folder.
-fn is_task_key(key: &str) -> bool {
-    key.len() == 16 && key.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 /// 8 bytes from the system's random source, in lower-case hex; `None` if it fails.

@@ -41,6 +41,9 @@ pub const CHILD_WAIT_SECONDS: u32 = 170;
 /// The longest a `child.*` call that waits may take: the core's check-in, then the run and the
 /// read around it.
 const CHILD_WAIT_DEADLINE: Duration = Duration::from_secs(CHILD_WAIT_SECONDS as u64 + 10);
+/// The longest the window may take on a `browser` call: a close waits up to 5 s for Chromium,
+/// then up to 5 s for its helpers.
+const BROWSER_DEADLINE: Duration = Duration::from_secs(12);
 
 /// The running server, for the quit to wait on its work.
 pub struct ApiServer(pub Arc<ServerHandle>);
@@ -79,6 +82,13 @@ pub enum UiRequest {
         /// For a run: the caller's token, whose family the child's token joins (`None` for any
         /// other call).
         family: Option<String>,
+        reply: oneshot::Sender<Result<serde_json::Value, ApiError>>,
+    },
+    /// A `browser` call from the terminal `caller`, run by the window on the browser of the
+    /// caller's task, which it resolves from the terminal alone.
+    Browser {
+        caller: String,
+        call: Call,
         reply: oneshot::Sender<Result<serde_json::Value, ApiError>>,
     },
 }
@@ -357,6 +367,44 @@ impl AppHandler {
         .await
     }
 
+    /// Hands a `browser` call to the window: a pane's terminal only. The window acts on that
+    /// terminal's task's browser, never on one the call names.
+    async fn browser(self, caller: Caller, call: Call) -> Response {
+        let Caller::Terminal(pane) = caller else {
+            return Response::failure(
+                ErrorCode::BadRequest,
+                "browser calls name a pane's terminal",
+            );
+        };
+        let (reply, answer) = oneshot::channel();
+        let asked = async {
+            let request = UiRequest::Browser {
+                caller: pane.terminal,
+                call,
+                reply,
+            };
+            if self.ui.send(request).await.is_err() {
+                return refusal(no_window());
+            }
+            match answer.await {
+                Ok(Ok(result)) => Response::success(result),
+                Ok(Err(error)) => refusal(error),
+                Err(_) => refusal(no_window()),
+            }
+        };
+        smol::future::or(asked, async {
+            smol::Timer::after(BROWSER_DEADLINE).await;
+            Response::failure(
+                ErrorCode::Internal,
+                format!(
+                    "the browser did not answer in {} seconds",
+                    BROWSER_DEADLINE.as_secs()
+                ),
+            )
+        })
+        .await
+    }
+
     async fn diff_get(self, caller: Caller, cwd: PathBuf) -> Response {
         let task = match self.task_for(&caller, cwd).await {
             Ok(task) => task,
@@ -462,6 +510,7 @@ impl Handler for AppHandler {
                 | Call::Interrupt { .. }
                 | Call::Stop { .. }),
             ) => this.child(caller, call).boxed(),
+            (caller, call @ Call::Browser { .. }) => this.browser(caller, call).boxed(),
         }
     }
 
@@ -642,6 +691,44 @@ mod tests {
             connect: Arc::new(|_, _| Err(sh1ft_forge::ForgeError::Network)),
         };
         (AppHandler::new(ui, tokens, forge), requests)
+    }
+
+    fn browser_close() -> Call {
+        Call::Browser {
+            command: sh1ft_api::BrowserCommand::Close,
+        }
+    }
+
+    #[test]
+    fn browser_calls_from_the_owner_are_refused() {
+        let (handler, requests) = handler();
+        let response = block_on(handler.handle(Caller::Owner, browser_close()));
+        assert_eq!(response.error.unwrap().code, ErrorCode::BadRequest);
+        assert!(requests.try_recv().is_err(), "the window is not asked");
+    }
+
+    #[test]
+    fn a_browser_call_goes_to_the_window_with_the_caller() {
+        let (handler, requests) = handler();
+        let window = std::thread::spawn(move || match requests.recv_blocking() {
+            Ok(UiRequest::Browser {
+                caller,
+                call,
+                reply,
+            }) => {
+                assert_eq!(caller, "t1");
+                assert_eq!(call, browser_close());
+                let _ = reply.send(Ok(serde_json::json!({})));
+            }
+            _ => panic!("not a browser request"),
+        });
+        let response = block_on(handler.handle(
+            Caller::Terminal(Pane::new("t1", "unbound")),
+            browser_close(),
+        ));
+        window.join().unwrap();
+        assert_eq!(response.result, Some(serde_json::json!({})));
+        assert!(response.error.is_none());
     }
 
     #[test]
