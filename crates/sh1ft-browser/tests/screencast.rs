@@ -101,6 +101,39 @@ fn no_frame_without_an_ack() {
     });
 }
 
+/// A screencast started over a running one (the pane's new size) replaces it: Chromium refuses
+/// a second start, and the frames the old one left unacknowledged are forgotten.
+#[test]
+fn a_start_over_a_running_screencast_replaces_it() {
+    let profile = Profile::new("screencast-restart");
+    let server = Server::start();
+    smol::block_on(async {
+        let browser = start(&profile).await;
+        let page = browser.page();
+        page.goto(&server.url("/animated.html"), TIMEOUT)
+            .await
+            .expect("goto");
+        let frames = page
+            .start_screencast(PANE.0, PANE.1)
+            .await
+            .expect("screencast");
+        let seen = collect(&frames, Duration::from_secs(1), |_| {}).await;
+        assert!(!seen.is_empty());
+        let frames = page
+            .start_screencast(PANE.0 / 2, PANE.1 / 2)
+            .await
+            .expect("screencast at a new size");
+        let seen = collect(&frames, Duration::from_secs(1), |frame| page.ack(frame.id)).await;
+        assert!(
+            seen.len() >= 20,
+            "{} frames in 1 s after a restart",
+            seen.len()
+        );
+        page.stop_screencast().await;
+        browser.close().await;
+    });
+}
+
 #[test]
 fn frames_respect_the_max_size() {
     let profile = Profile::new("screencast-size");

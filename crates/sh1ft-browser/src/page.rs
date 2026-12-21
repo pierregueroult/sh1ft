@@ -224,8 +224,9 @@ impl Page {
         max_width: u32,
         max_height: u32,
     ) -> Result<Receiver<Frame>, BrowserError> {
-        self.end_relay();
-        self.cdp.clear_frames();
+        // Chromium refuses a start while a screencast runs ("Screencast is already active"),
+        // and only a stop forgets the frames the old one left in flight.
+        self.stop_screencast().await;
         let (relay, frames) =
             screencast::relay(self.cdp.clone(), self.session.clone(), self.cdp.frames());
         *lock(&self.screencast) = Some(relay);

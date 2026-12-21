@@ -3432,3 +3432,57 @@ fn cmd_x_in_the_page_fills_the_clipboard(cx: &mut TestAppContext) {
     cx.dispatch_action(CloseTab);
     wait_until_ended(cx, &profile_of(&iso, &task));
 }
+
+/// A static page: it repaints once, when it loads.
+fn static_page() -> String {
+    let html = "<!doctype html><html><head><meta charset='utf-8'><title>Brumelonde</title>\
+        </head><body><h1>Hôtel Brumelonde &amp; Spa</h1></body></html>";
+    let encoded = percent_encoding::utf8_percent_encode(html, percent_encoding::NON_ALPHANUMERIC);
+    format!("data:text/html;charset=utf-8,{encoded}")
+}
+
+/// The pane opens on a blank page, its size changes (the stream restarts), then the agent
+/// loads a static page: its frame and its title still reach the pane.
+#[gpui::test]
+fn a_static_page_after_a_restart_reaches_the_pane(cx: &mut TestAppContext) {
+    let (iso, window, cx) = open_with_browsers(cx);
+    cx.dispatch_action(NewTab);
+    wait_until(cx, &window, "a first pane", |w, _| {
+        w.selected_view().is_some()
+    });
+    let task = selected_task(cx, &window);
+    let address = window.read_with(cx, |w, _| {
+        w.workspace().focused_address().unwrap().to_owned()
+    });
+    let (requests, received) = smol::channel::bounded(1);
+    window.update_in(cx, |w, window, cx| w.listen_api(received, window, cx));
+    let open = BrowserCommand::Open { url: None };
+    browser_command(cx, &requests, &address, open).expect("open");
+    // The blank page's first frames, if any, and the stream's start.
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_millis(800) {
+        cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let small = cx.debug_bounds("browser-body").expect("the pane's body");
+    cx.simulate_resize(gpui::size(gpui::px(900.), gpui::px(600.)));
+    cx.run_until_parked();
+    // The test clock: the restart waits for the size to settle.
+    cx.executor().advance_clock(Duration::from_secs(1));
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_millis(800) {
+        cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let resized = cx.debug_bounds("browser-body").expect("the pane's body");
+    assert_ne!(small.size, resized.size, "the pane's size changed");
+    let before = frames(cx, &window, &task);
+    let goto = BrowserCommand::Goto { url: static_page() };
+    browser_command(cx, &requests, &address, goto).expect("goto");
+    wait_until(cx, &window, "the static page in the pane", |w, cx| {
+        let view = w.browser_view(&task).unwrap().read(cx);
+        view.frames() > before && view.title() == "Brumelonde"
+    });
+    cx.dispatch_action(CloseTab);
+    wait_until_ended(cx, &profile_of(&iso, &task));
+}
