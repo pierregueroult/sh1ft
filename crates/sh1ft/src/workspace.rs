@@ -219,6 +219,18 @@ pub fn now_ms() -> u64 {
         .map_or(0, |d| d.as_millis() as u64)
 }
 
+/// 16 lower-case hex characters: the rule of the browser's task keys, which name a folder.
+fn is_task_key(key: &str) -> bool {
+    key.len() == 16 && key.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// 8 bytes from the system's random source, in lower-case hex; `None` if it fails.
+fn random_key() -> Option<String> {
+    let mut bytes = [0u8; 8];
+    getrandom::fill(&mut bytes).ok()?;
+    Some(bytes.iter().map(|b| format!("{b:02x}")).collect())
+}
+
 /// What the sidebar remembers between launches.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -358,6 +370,9 @@ struct SavedTab {
     number: u8,
     #[serde(default)]
     shelf: Vec<Shelved>,
+    /// [`Tab::key`]; absent in a file from before keys, or unusable: the load gives a new one.
+    #[serde(default)]
+    key: String,
 }
 
 /// `ui.json` version 1: one terminal per tab.
@@ -380,6 +395,7 @@ impl SavedV1 {
                 focused: a,
                 number: 0,
                 shelf: Vec::new(),
+                key: String::new(),
             })
             .collect();
         Saved {
@@ -475,10 +491,12 @@ impl Workspace {
                 focused,
                 number,
                 shelf,
+                key,
             } = saved_tab;
             layout.sanitize();
             let mut tab = Tab {
                 id: 0,
+                key: String::new(),
                 number,
                 layout,
                 focused,
@@ -511,6 +529,11 @@ impl Workspace {
                     ..Pane::new(address)
                 }));
             tab.id = ws.new_id();
+            tab.key = if is_task_key(&key) && ws.tab_by_key(&key).is_none() {
+                key
+            } else {
+                ws.fresh_key()
+            };
             if selected == Some(i) {
                 ws.selected = Some(tab.id);
             }
@@ -946,9 +969,11 @@ impl Workspace {
             return;
         }
         let id = self.new_id();
+        let key = self.fresh_key();
         let number = self.free_number();
         self.tabs.push(Tab {
             id,
+            key,
             number,
             layout: Layout::Leaf(address.to_owned()),
             focused: address.to_owned(),
@@ -1077,6 +1102,25 @@ impl Workspace {
     fn new_id(&mut self) -> u64 {
         self.next_id += 1;
         self.next_id
+    }
+
+    /// The task holding this key, if any.
+    pub fn tab_by_key(&self, key: &str) -> Option<&Tab> {
+        self.tabs.iter().find(|t| t.key == key)
+    }
+
+    /// A key no task holds. Should the system's random source fail, the clock and the id
+    /// counter stand in: a key only has to be unique here, it is not a secret.
+    fn fresh_key(&mut self) -> String {
+        loop {
+            let key = random_key().unwrap_or_else(|| {
+                let id = self.new_id();
+                format!("{:016x}", now_ms().rotate_left(20) ^ id)
+            });
+            if self.tab_by_key(&key).is_none() {
+                return key;
+            }
+        }
     }
 
     /// Replaces the set: saved layouts for known terminals, new ones placed, unknown ones
@@ -1498,6 +1542,7 @@ impl Workspace {
             focused,
             number: tab.number,
             shelf: kept.shelf,
+            key: tab.key.clone(),
         })
     }
 
@@ -2269,6 +2314,85 @@ mod tests {
         assert!(!back.panes[0].live, "unconfirmed until the core says so");
     }
 
+    fn is_key(key: &str) -> bool {
+        key.len() == 16 && key.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    }
+
+    #[test]
+    fn a_task_keeps_its_key_across_save_and_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ui.json");
+        let mut ws = Workspace::default();
+        ws.apply(&live(&["t1", "t2"]));
+        let keys: Vec<String> = ws.tabs.iter().map(|t| t.key.clone()).collect();
+        assert!(keys.iter().all(|k| is_key(k)), "{keys:?}");
+        ws.save(&path).unwrap();
+        let back = Workspace::load(&path);
+        let after: Vec<String> = back.tabs.iter().map(|t| t.key.clone()).collect();
+        assert_eq!(after, keys);
+        let found = back.tab_by_key(&keys[1]).unwrap();
+        assert_eq!(found.leaves(), ["t2"]);
+        assert!(back.tab_by_key("0000000000000000").is_none());
+    }
+
+    #[test]
+    fn an_old_file_gets_keys() {
+        let (_dir, path) = write(serde_json::json!({
+            "version": 3,
+            "tabs": [
+                {"layout": Layout::Leaf("t1".into()), "focused": "t1"},
+                {"layout": Layout::Leaf("t2".into()), "focused": "t2"},
+                {"layout": Layout::Leaf("t3".into()), "focused": "t3"},
+            ],
+            "selected": 0,
+        }));
+        let ws = Workspace::load(&path);
+        let keys: HashSet<&str> = ws.tabs.iter().map(|t| t.key.as_str()).collect();
+        assert_eq!(ws.tabs.len(), 3);
+        assert_eq!(keys.len(), 3, "all distinct");
+        assert!(keys.iter().all(|k| is_key(k)));
+    }
+
+    #[test]
+    fn a_bad_or_repeated_key_is_replaced() {
+        let tab = |address: &str, key: &str| {
+            serde_json::json!({
+                "layout": Layout::Leaf(address.into()), "focused": address, "key": key,
+            })
+        };
+        let good = "0123456789abcdef";
+        let (_dir, path) = write(serde_json::json!({
+            "version": 3,
+            "tabs": [
+                tab("t1", good),
+                tab("t2", good),
+                tab("t3", "0123456789ABCDEF"),
+                tab("t4", "0123"),
+                tab("t5", "../../etc/passwd"),
+                tab("t6", "..00000000000000"),
+                tab("t7", "0123456789abcde/"),
+            ],
+            "selected": 0,
+        }));
+        let ws = Workspace::load(&path);
+        assert_eq!(ws.tabs.len(), 7);
+        assert_eq!(ws.tabs[0].key, good, "the first holder keeps it");
+        let keys: HashSet<&str> = ws.tabs.iter().map(|t| t.key.as_str()).collect();
+        assert_eq!(keys.len(), 7, "all distinct");
+        assert!(keys.iter().all(|k| is_key(k)));
+    }
+
+    #[test]
+    fn keys_never_repeat_in_one_workspace() {
+        let mut ws = Workspace::default();
+        let addresses: Vec<String> = (0..100).map(|i| format!("t{i}")).collect();
+        let refs: Vec<&str> = addresses.iter().map(String::as_str).collect();
+        ws.apply(&live(&refs));
+        assert_eq!(ws.tabs.len(), 100);
+        let keys: HashSet<&str> = ws.tabs.iter().map(|t| t.key.as_str()).collect();
+        assert_eq!(keys.len(), 100);
+    }
+
     /// An agent that has run a turn comes back settled after a relaunch; one that never did
     /// still waits for its first prompt.
     #[test]
@@ -2955,6 +3079,9 @@ mod tests {
         let mut plain = Workspace::default();
         plain.apply(&live(&["t1", "t2"]));
         plain.focus("t1");
+        for (tab, other) in plain.tabs.iter_mut().zip(&ws.tabs) {
+            tab.key.clone_from(&other.key);
+        }
         assert_eq!(ws.saved(), plain.saved(), "the diff pane leaves no trace");
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("ui.json");
