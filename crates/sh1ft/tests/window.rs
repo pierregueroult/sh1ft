@@ -2588,6 +2588,32 @@ fn closing_a_task_ends_its_browser(cx: &mut TestAppContext) {
     assert!(browser.exited());
 }
 
+/// A task whose last terminal ends closes even with its browser pane open: its browser ends
+/// as a normal end, profile deleted.
+#[gpui::test]
+fn a_task_closes_with_its_last_terminal_and_ends_its_browser(cx: &mut TestAppContext) {
+    let (iso, window, cx) = open_with_browsers(cx);
+    cx.dispatch_action(NewTab);
+    wait_until(cx, &window, "a first pane", |w, _| {
+        w.selected_view().is_some()
+    });
+    let task = selected_task(cx, &window);
+    let profile = profile_of(&iso, &task);
+    let browser = start_browser(cx, &window, &task);
+    let terminal = window.read_with(cx, |w, _| w.workspace().panes[0].address.clone());
+    window.update_in(cx, |w, window, cx| {
+        w.show_browser_pane(&task, &terminal, false, window, cx);
+    });
+    assert_eq!(window.read_with(cx, |w, _| leaves(w).len()), 2);
+
+    assert!(iso.hc(&["kill", &terminal]).status.success());
+    wait_until(cx, &window, "the task gone", |w, _| {
+        w.workspace().tabs.is_empty()
+    });
+    wait_until_ended(cx, &profile);
+    assert!(browser.exited());
+}
+
 /// Review Focus 4: a `goto` that waits on its retry against a port nobody listens on answers
 /// "closed" at once when its task closes, and Chromium goes with the profile.
 #[gpui::test]
@@ -3251,7 +3277,9 @@ fn cmd_w_over_a_browser_chip_ends_its_browser(cx: &mut TestAppContext) {
     });
 }
 
-/// A chip restored under the mouse no longer takes `cmd-w`: the focused pane does.
+/// A chip restored under the mouse no longer takes `cmd-w`: the focused pane does. That pane is
+/// the task's last terminal, so the task closes and its browser ends with it; had the chip taken
+/// `cmd-w`, the browser pane would have gone and the terminal stayed.
 #[gpui::test]
 fn cmd_w_after_restoring_a_chip_closes_the_focused_pane(cx: &mut TestAppContext) {
     let (iso, window, cx) = open_with_browsers(cx);
@@ -3268,14 +3296,9 @@ fn cmd_w_after_restoring_a_chip_closes_the_focused_pane(cx: &mut TestAppContext)
     cx.simulate_keystrokes("cmd-w");
     // Whatever the question, a yes to it.
     cx.simulate_keystrokes("enter");
-    let start = Instant::now();
-    while start.elapsed() < Duration::from_secs(1) {
-        cx.run_until_parked();
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    assert!(!processes_on(&profile).is_empty(), "the browser lives");
-    assert!(window.read_with(cx, |w, _| w.browser_view(&task).is_some()));
-    cx.dispatch_action(CloseTab);
+    wait_until(cx, &window, "the terminal gone with its task", |w, _| {
+        w.workspace().tab_of(&address).is_none() && w.workspace().tab_by_key(&task).is_none()
+    });
     wait_until_ended(cx, &profile);
 }
 

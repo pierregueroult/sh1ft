@@ -21,6 +21,23 @@ pub fn browser_target(leaf: &str) -> Option<&str> {
     leaf.strip_prefix(LEAF_PREFIX)
 }
 
+/// At most `max` chars of `text`, cut on a char boundary.
+pub fn capped(text: &str, max: usize) -> String {
+    match text.char_indices().nth(max) {
+        Some((end, _)) => text[..end].to_owned(),
+        None => text.to_owned(),
+    }
+}
+
+/// At most `max` chars of `text` (`max` above 0), cut on a char boundary; a cut text ends with
+/// `…`, which counts in `max`.
+pub fn ellipsized(text: &str, max: usize) -> String {
+    match text.char_indices().nth(max) {
+        Some(_) => format!("{}…", capped(text, max.saturating_sub(1))),
+        None => text.to_owned(),
+    }
+}
+
 /// Where a page frame is drawn in its pane: scaled to fit whole, centered, bars around it.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Fit {
@@ -61,6 +78,17 @@ impl Fit {
         let inside = (0. ..f32::from(self.size.width)).contains(&x)
             && (0. ..f32::from(self.size.height)).contains(&y);
         inside.then(|| (f64::from(x / self.scale), f64::from(y / self.scale)))
+    }
+
+    /// The page point nearest a window point, on the frame's edge for one outside it; `None`
+    /// before a frame has a size.
+    pub fn clamp_to_page(&self, p: Point<Pixels>) -> Option<(f64, f64)> {
+        if self.scale <= 0. {
+            return None;
+        }
+        let x = f32::from(p.x - self.origin.x).clamp(0., f32::from(self.size.width));
+        let y = f32::from(p.y - self.origin.y).clamp(0., f32::from(self.size.height));
+        Some((f64::from(x / self.scale), f64::from(y / self.scale)))
     }
 
     /// Where the frame is drawn.

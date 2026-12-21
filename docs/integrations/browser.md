@@ -63,9 +63,11 @@ deleted.
   stopped, checked every minute. Its profile stays.
 - **Restart**: after a crash or a stop, the next command starts Chromium again on the kept
   profile. The answer says so once (`Browser restarted (cookies kept, tabs lost)`).
-- **Closing the task ends its browser and deletes its profile.** The `files` folder stays until
-  the next app start, which deletes the folders of tasks that no longer exist. Closing the browser
-  pane (`cmd-w`) asks first, then does the same.
+- **Closing the task ends its browser and deletes its profile.** A task closes with its last
+  terminal, even with its browser pane open. A `files` folder holding files stays until the next
+  app start, which deletes the folders of tasks that no longer exist; with no files, the task's
+  folder goes at once. Closing the browser pane (`cmd-w`) asks first, then ends the browser the
+  same way.
 - **Quitting sh1ft ends every browser** (a quit waits up to 12 s).
 - **Cookies reach the disk about every 30 s** (measured once, 2026-12-21). A browser that crashes sooner can lose the newest
   ones. A stop or a close writes them out first.

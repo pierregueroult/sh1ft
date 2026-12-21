@@ -161,13 +161,29 @@ pub enum Ending {
 }
 
 /// Closes `browser` (`Browser::close`, which also waits for its helpers), then for `Normal`
-/// deletes `profile`, only once nothing of that Chromium runs anymore. `end` itself signals
+/// deletes `profile` and an emptied task folder ([`remove_ended`]), only once nothing of that
+/// Chromium runs anymore. `end` itself signals
 /// nothing: a browser closed earlier is not looked at again.
 pub async fn end(browser: &Browser, ending: Ending, profile: &Path) {
     browser.close().await;
     if ending == Ending::Normal && browser.nothing_left() {
-        remove(profile);
+        remove_ended(profile);
     }
+}
+
+/// After a normal end: deletes `profile`, then its task folder `<task>` when its `files/` is
+/// missing or empty. Files an agent saved there outlive the browser, so a folder holding some
+/// stays, for the launch sweep once its task is gone. Only empty folders are removed past the
+/// profile, never through a symlink.
+fn remove_ended(profile: &Path) {
+    if !remove(profile) {
+        return;
+    }
+    let Some(task) = profile.parent() else {
+        return;
+    };
+    let _ = std::fs::remove_dir(task.join("files"));
+    let _ = std::fs::remove_dir(task);
 }
 
 #[cfg(test)]
@@ -357,6 +373,38 @@ mod tests {
         assert!(sweep(&run_inner, &HashSet::new()).is_empty());
 
         assert!(outside.join(GONE).is_dir());
+        let _ = std::fs::remove_dir_all(&run);
+    }
+
+    #[test]
+    fn a_normal_end_removes_the_task_folder_unless_it_holds_files() {
+        let run = scratch("end-folder");
+        for (task, files) in [(LIVE, None), (GONE, Some(false)), (ALSO_GONE, Some(true))] {
+            prepare(&profile_dir(&run, task).expect("key")).expect("profile");
+            std::fs::write(profile_dir(&run, task).expect("key").join("Cookies"), "x")
+                .expect("cookie");
+            let dir = files_dir(&run, task).expect("key");
+            match files {
+                Some(true) => {
+                    prepare(&dir).expect("files");
+                    std::fs::write(dir.join("Hôtel Brumelonde.png"), "png").expect("png");
+                }
+                Some(false) => prepare(&dir).expect("files"),
+                None => {}
+            }
+            remove_ended(&profile_dir(&run, task).expect("key"));
+        }
+        let task_dir = |task: &str| run.join("browser").join(task);
+        assert!(!task_dir(LIVE).exists(), "no files folder: all gone");
+        assert!(!task_dir(GONE).exists(), "an empty files folder: all gone");
+        assert!(
+            files_dir(&run, ALSO_GONE)
+                .expect("key")
+                .join("Hôtel Brumelonde.png")
+                .is_file(),
+            "saved files outlive the browser"
+        );
+        assert!(!profile_dir(&run, ALSO_GONE).expect("key").exists());
         let _ = std::fs::remove_dir_all(&run);
     }
 

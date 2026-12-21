@@ -1682,26 +1682,40 @@ impl Workspace {
         self.swap_leaves(&focused, &next)
     }
 
-    /// Takes a leaf out of its tab's layout, as [`Workspace::remove_pane`] says.
+    /// Takes a leaf out of its tab's layout, as [`Workspace::remove_pane`] says. A tab left
+    /// with no terminal but its browser pane goes too ([`only_browser_left`]).
     fn remove_leaf(&mut self, address: &str) {
         let Some(i) = self.tabs.iter().position(|t| t.holds(address)) else {
             return;
         };
         let back = self.comes_back(&self.tabs[i]);
-        match self.tabs[i].forget_back(address, back) {
-            RemoveResult::Removed { .. } | RemoveResult::Absent => {}
-            RemoveResult::Empty => {
-                let tab = self.tabs.remove(i);
-                if self.selected == Some(tab.id) {
-                    let neighbor = self
-                        .tabs
-                        .get(i)
-                        .or_else(|| i.checked_sub(1).and_then(|p| self.tabs.get(p)));
-                    self.selected = neighbor.map(|t| t.id);
-                }
-            }
+        let closes = match self.tabs[i].forget_back(address, back) {
+            RemoveResult::Empty => true,
+            RemoveResult::Removed { .. } => only_browser_left(&self.tabs[i]),
+            RemoveResult::Absent => false,
+        };
+        if !closes {
+            return;
+        }
+        let tab = self.tabs.remove(i);
+        if self.selected == Some(tab.id) {
+            let neighbor = self
+                .tabs
+                .get(i)
+                .or_else(|| i.checked_sub(1).and_then(|p| self.tabs.get(p)));
+            self.selected = neighbor.map(|t| t.id);
         }
     }
+}
+
+/// Whether no terminal is left in `tab`, only its browser pane and maybe diff panes: a task
+/// closes with its last terminal, its browser ending with it.
+fn only_browser_left(tab: &Tab) -> bool {
+    let leaves = tab.leaves();
+    leaves.iter().any(|l| browser_target(l).is_some())
+        && leaves
+            .iter()
+            .all(|l| browser_target(l).is_some() || diff_target(l).is_some())
 }
 
 /// The panes of the tree a zoom hides: all but the focused one, while zoomed.
@@ -3230,14 +3244,34 @@ mod tests {
         assert!(ws.minimize_focused());
         assert_eq!(shelf(&ws, 0), [leaf.as_str()]);
         assert_eq!(ws.saved(), plain.saved());
-        // Its terminal gone, a browser pane alone in its tab: the tab is not saved.
+    }
+
+    #[test]
+    fn a_task_whose_last_terminal_ends_closes_with_its_browser_pane() {
         let (mut ws, leaf) = with_browser();
         ws.apply(&CoreEvent::Removed {
             terminal: "t1".into(),
         });
-        assert_eq!(order(&ws), [leaf.as_str(), "t2"]);
-        let saved = serde_json::to_value(ws.saved()).unwrap();
-        assert_eq!(saved["tabs"].as_array().unwrap().len(), 1, "{saved}");
+        assert_eq!(order(&ws), ["t2"], "no task left with only its browser");
+        assert_eq!(sel(&ws), Some("t2"));
+        // On the shelf, with a diff pane beside it: the task closes too.
+        assert!(ws.tabs.iter().all(|t| !t.holds(&leaf)));
+        let (mut ws, leaf) = with_browser();
+        assert_eq!(ws.open_diff("t1"), Some(true));
+        ws.focus(&leaf);
+        assert!(ws.minimize_focused());
+        assert_eq!(shelf(&ws, 0), [leaf.as_str()]);
+        ws.apply(&CoreEvent::Removed {
+            terminal: "t1".into(),
+        });
+        assert_eq!(order(&ws), ["t2"]);
+        assert!(ws.tabs.iter().all(|t| !t.holds(&leaf)));
+        // A diff pane alone still stays: it shows what its terminal left.
+        let mut ws = with_diff();
+        ws.apply(&CoreEvent::Removed {
+            terminal: "t1".into(),
+        });
+        assert_eq!(order(&ws), ["diff:t1", "t2"]);
     }
 
     #[test]

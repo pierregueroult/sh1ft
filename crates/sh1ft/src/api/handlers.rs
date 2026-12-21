@@ -25,6 +25,7 @@ use sh1ft_git::{GitError, Limits, Task};
 use super::mr::{self, ForgeAccess, MrRefused, MrRequest, git_error};
 use super::server::{Caller, Handler, InFlight, Pane, ServerHandle};
 use super::tokens::Tokens;
+use crate::browser::ellipsized;
 
 /// Requests queued for the window before their senders wait.
 pub const UI_QUEUE: usize = 32;
@@ -47,6 +48,8 @@ const CHILD_WAIT_DEADLINE: Duration = Duration::from_secs(CHILD_WAIT_SECONDS as 
 const BROWSER_MARGIN: Duration = Duration::from_secs(3);
 /// The longest an intent is kept, in characters.
 const INTENT_CHARS: usize = 200;
+/// The longest page URL or title an answer carries, in characters, `…` included.
+const PAGE_TEXT_MAX: usize = 2048;
 /// The largest viewport side `resize` accepts, in CSS pixels.
 const VIEWPORT_MAX: u32 = 10_000;
 
@@ -629,14 +632,14 @@ fn browser_deadline(command: &BrowserCommand, timeout_ms: Option<u64>) -> Durati
 }
 
 /// The window's answer to a page command, its page-written text ([`one_line`]) made safe for
-/// the agent's terminal: the URL, the title and the dialogs' messages. Done here, so `--json`
-/// gets it too.
+/// the agent's terminal: the URL, the title and the dialogs' messages, the URL and the title
+/// cut to [`PAGE_TEXT_MAX`] characters. Done here, so `--json` gets it too.
 fn clean_page_answer(result: serde_json::Value) -> Result<BrowserResult, ApiError> {
     let answer: BrowserResult = serde_json::from_value(result)
         .map_err(|error| api_error(ErrorCode::Internal, error.to_string()))?;
     Ok(BrowserResult {
-        url: one_line(&answer.url),
-        title: one_line(&answer.title),
+        url: ellipsized(&one_line(&answer.url), PAGE_TEXT_MAX),
+        title: ellipsized(&one_line(&answer.title), PAGE_TEXT_MAX),
         dismissed_dialogs: answer
             .dismissed_dialogs
             .iter()
@@ -695,16 +698,26 @@ fn printable_intent(intent: &str) -> Option<String> {
 }
 
 /// `text` safe to print on one line of a terminal: line breaks and tabs become spaces, every
-/// other control character (ESC and the C1 controls included) goes. Text a page or an agent
-/// wrote can then neither send escape sequences nor start a line of its own.
+/// other control character (ESC and the C1 controls included) and every bidi control goes.
+/// Text a page or an agent wrote can then neither send escape sequences, start a line of its
+/// own, nor reorder what it shows.
 pub fn one_line(text: &str) -> String {
     text.chars()
         .filter_map(|c| match c {
             '\n' | '\r' | '\t' | '\u{2028}' | '\u{2029}' => Some(' '),
-            c if c.is_control() => None,
+            c if c.is_control() || is_bidi_control(c) => None,
             c => Some(c),
         })
         .collect()
+}
+
+/// The bidi format characters (marks, embeddings, overrides, isolates): they reorder what
+/// follows them, so a URL could read as another host.
+fn is_bidi_control(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+    )
 }
 
 /// The repository a pane acts on cannot be told (where it started, or what git says of that
@@ -977,6 +990,49 @@ mod tests {
             one_line("Spa\u{1b}]0;evil\u{7}\u{1b}[2J\nPage: x\u{9b}31m\u{2028}fin"),
             "Spa]0;evil[2J Page: x31m fin"
         );
+    }
+
+    #[test]
+    fn one_line_drops_bidi_controls() {
+        let marks = "\u{61c}\u{200e}\u{200f}\u{202a}\u{202b}\u{202c}\u{202d}\u{202e}\
+                     \u{2066}\u{2067}\u{2068}\u{2069}";
+        assert_eq!(
+            one_line(&format!(
+                "https://brumelonde{marks}.example/\u{202e}fdp.exe"
+            )),
+            "https://brumelonde.example/fdp.exe"
+        );
+        assert_eq!(
+            one_line("Hôtel Brumelonde \u{200d}"),
+            "Hôtel Brumelonde \u{200d}"
+        );
+    }
+
+    #[test]
+    fn a_page_answer_bounds_its_url_and_title() {
+        let url = format!("data:text/plain,{}", "é".repeat(5000));
+        let title = "Brumelonde ".repeat(1000);
+        let answer = clean_page_answer(serde_json::json!({
+            "url": url,
+            "title": title,
+            "file": null,
+            "restarted": false,
+        }))
+        .unwrap();
+        assert_eq!(answer.url.chars().count(), PAGE_TEXT_MAX);
+        assert!(answer.url.starts_with("data:text/plain,éé"));
+        assert!(answer.url.ends_with("é…"));
+        assert_eq!(answer.title.chars().count(), PAGE_TEXT_MAX);
+        assert!(answer.title.ends_with('…'));
+        let short = clean_page_answer(serde_json::json!({
+            "url": "https://brumelonde.example/",
+            "title": "Hôtel Brumelonde",
+            "file": null,
+            "restarted": false,
+        }))
+        .unwrap();
+        assert_eq!(short.url, "https://brumelonde.example/");
+        assert_eq!(short.title, "Hôtel Brumelonde");
     }
 
     #[test]

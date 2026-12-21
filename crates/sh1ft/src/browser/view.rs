@@ -22,7 +22,7 @@ use gpui::{
 use sh1ft_browser::{Browser, Frame, MouseButton as PageButton, Navigation, OwnerInput};
 
 use super::overlay::Overlay;
-use super::{Fit, fit, paint};
+use super::{Fit, capped, fit, paint};
 use crate::theme;
 
 /// A pane resized waits this long before the stream starts again at its new size: a divider
@@ -145,6 +145,8 @@ pub struct BrowserView {
     screen: Rc<RefCell<Screen>>,
     /// The owner's input, in order; one at a time goes to the page.
     inputs: VecDeque<Step>,
+    /// The buttons the page was sent down and not up yet.
+    held: Vec<PageButton>,
     sending: Option<Task<()>>,
     title: String,
     url: String,
@@ -186,6 +188,7 @@ impl BrowserView {
             restart: None,
             screen: Rc::default(),
             inputs: VecDeque::new(),
+            held: Vec::new(),
             sending: None,
             title: String::new(),
             url: String::new(),
@@ -257,6 +260,7 @@ impl BrowserView {
         }
         self.browser = browser;
         self.inputs.clear();
+        self.held.clear();
         self.stop_stream(cx);
         self.update_stream(cx);
         self.refresh_info(cx);
@@ -423,12 +427,7 @@ impl BrowserView {
         if self.browser.is_none() {
             return;
         }
-        let moves = |s: &Step| matches!(s, Step::Input(OwnerInput::MouseMove { .. }));
-        let input = Step::Input(input);
-        match self.inputs.back_mut() {
-            Some(last) if moves(last) && moves(&input) => *last = input,
-            _ => self.inputs.push_back(input),
-        }
+        enqueue(&mut self.inputs, Step::Input(input));
         self.pump(cx);
     }
 
@@ -504,6 +503,9 @@ impl BrowserView {
             return;
         };
         let clicks = u32::try_from(e.click_count).unwrap_or(1);
+        if !self.held.contains(&button) {
+            self.held.push(button);
+        }
         self.send(OwnerInput::MouseMove { x, y }, cx);
         self.send(
             OwnerInput::MouseDown {
@@ -517,8 +519,13 @@ impl BrowserView {
     }
 
     fn mouse_up(&mut self, e: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
-        let (Some((x, y)), Some(button)) = (self.page_point(e.position), page_button(e.button))
-        else {
+        let Some(button) = page_button(e.button) else {
+            return;
+        };
+        let held = self.held.contains(&button);
+        self.held.retain(|b| *b != button);
+        let fit = self.screen.borrow().fit;
+        let Some((x, y)) = release_point(fit, e.position, held) else {
             return;
         };
         let clicks = u32::try_from(e.click_count).unwrap_or(1);
@@ -760,6 +767,9 @@ impl Render for BrowserView {
             .on_mouse_up(MouseButton::Left, cx.listener(Self::mouse_up))
             .on_mouse_up(MouseButton::Right, cx.listener(Self::mouse_up))
             .on_mouse_up(MouseButton::Middle, cx.listener(Self::mouse_up))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::mouse_up))
+            .on_mouse_up_out(MouseButton::Right, cx.listener(Self::mouse_up))
+            .on_mouse_up_out(MouseButton::Middle, cx.listener(Self::mouse_up))
             .on_mouse_move(cx.listener(Self::mouse_move))
             .on_scroll_wheel(cx.listener(Self::wheel))
             .flex()
@@ -802,14 +812,6 @@ fn is_cut(key: &Keystroke) -> bool {
     key.key.eq_ignore_ascii_case("x") && m.platform && !m.shift && !m.alt && !m.control
 }
 
-/// At most `max` chars of `text`, cut on a char boundary.
-fn capped(text: &str, max: usize) -> String {
-    match text.char_indices().nth(max) {
-        Some((end, _)) => text[..end].to_owned(),
-        None => text.to_owned(),
-    }
-}
-
 /// Acknowledges a painted (or skipped) frame off the UI thread.
 fn ack_off_thread(browser: Arc<Browser>, frame: i64, cx: &App) {
     cx.background_executor()
@@ -831,6 +833,40 @@ fn decode(
         size(f64::from(pixels.width.0), f64::from(pixels.height.0))
     };
     Some((image, page))
+}
+
+/// Queues `step` behind the queued ones. A mouse move right behind a queued one replaces it,
+/// and a wheel right behind a queued one adds its deltas to it at the newer point: trackpad
+/// momentum sends one call to the page, not one an event.
+fn enqueue(queue: &mut VecDeque<Step>, step: Step) {
+    match (queue.back_mut(), step) {
+        (
+            Some(Step::Input(last @ OwnerInput::MouseMove { .. })),
+            Step::Input(next @ OwnerInput::MouseMove { .. }),
+        ) => *last = next,
+        (
+            Some(Step::Input(OwnerInput::Wheel { x, y, dx, dy })),
+            Step::Input(OwnerInput::Wheel {
+                x: nx,
+                y: ny,
+                dx: ndx,
+                dy: ndy,
+            }),
+        ) => {
+            (*x, *y) = (nx, ny);
+            *dx += ndx;
+            *dy += ndy;
+        }
+        (_, step) => queue.push_back(step),
+    }
+}
+
+/// The page point a button comes up at: the one under `at`, else, while the page holds that
+/// button down, the nearest on the frame's edge, so a drag that leaves the frame still ends.
+fn release_point(fit: Option<Fit>, at: gpui::Point<Pixels>, held: bool) -> Option<(f64, f64)> {
+    let fit = fit?;
+    fit.to_page(at)
+        .or_else(|| held.then(|| fit.clamp_to_page(at)).flatten())
 }
 
 fn page_button(button: MouseButton) -> Option<PageButton> {
@@ -894,20 +930,49 @@ pub(crate) fn owner_key(keystroke: &Keystroke, down: bool) -> Option<OwnerInput>
 }
 
 /// The address the owner typed, as a URL: one without a scheme is `https`, but for this machine
-/// (`localhost`, `127.0.0.1`, `[::1]`), which is `http`. `None` when blank.
+/// (`localhost`, `127.0.0.1`, `[::1]` as the whole host), which is `http`. Only `http`,
+/// `https` and `about:blank` are followed: `None` for another scheme, or when blank.
 pub(crate) fn typed_url(typed: &str) -> Option<String> {
     let typed = typed.trim();
     if typed.is_empty() {
         return None;
     }
-    if typed.contains("://") || typed.starts_with("about:") || typed.starts_with("data:") {
+    let lower = typed.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") || lower == "about:blank" {
         return Some(typed.to_owned());
     }
-    let local = ["localhost", "127.0.0.1", "[::1]"]
-        .iter()
-        .any(|host| typed.starts_with(host));
+    if has_scheme(typed) {
+        return None;
+    }
+    let local = ["localhost", "127.0.0.1", "[::1]"].contains(&typed_host(&lower));
     let scheme = if local { "http" } else { "https" };
     Some(format!("{scheme}://{typed}"))
+}
+
+/// Whether `typed` starts with a scheme (`file:`, `javascript:`...) rather than a host and
+/// maybe its port (`localhost:3000`).
+fn has_scheme(typed: &str) -> bool {
+    let Some((scheme, rest)) = typed.split_once(':') else {
+        return false;
+    };
+    let is_scheme = scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+        && scheme
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'));
+    let port = rest
+        .split(['/', '?', '#'])
+        .next()
+        .is_some_and(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()));
+    is_scheme && !port
+}
+
+/// The host of an address typed without a scheme: up to its port, path, query or fragment; an
+/// IPv6 literal with its brackets.
+fn typed_host(typed: &str) -> &str {
+    if typed.starts_with('[') {
+        return typed.find(']').map_or(typed, |end| &typed[..=end]);
+    }
+    typed.split([':', '/', '?', '#']).next().unwrap_or(typed)
 }
 
 #[cfg(test)]
@@ -1031,5 +1096,126 @@ mod tests {
         );
         assert_eq!(typed_url("about:blank").as_deref(), Some("about:blank"));
         assert_eq!(typed_url("  "), None);
+        assert_eq!(
+            typed_url("[::1]:8080/").as_deref(),
+            Some("http://[::1]:8080/")
+        );
+        assert_eq!(
+            typed_url("brumelonde.example:8443/x").as_deref(),
+            Some("https://brumelonde.example:8443/x")
+        );
+    }
+
+    #[test]
+    fn only_this_machine_gets_plain_http() {
+        assert_eq!(
+            typed_url("localhost.attacker.example/").as_deref(),
+            Some("https://localhost.attacker.example/")
+        );
+        assert_eq!(
+            typed_url("127.0.0.1.brumelonde.example").as_deref(),
+            Some("https://127.0.0.1.brumelonde.example")
+        );
+        assert_eq!(
+            typed_url("localhostbrumelonde.example").as_deref(),
+            Some("https://localhostbrumelonde.example")
+        );
+        assert_eq!(typed_url("localhost").as_deref(), Some("http://localhost"));
+        assert_eq!(
+            typed_url("localhost/chambres").as_deref(),
+            Some("http://localhost/chambres")
+        );
+        assert_eq!(
+            typed_url("127.0.0.1:3000").as_deref(),
+            Some("http://127.0.0.1:3000")
+        );
+    }
+
+    #[test]
+    fn only_web_addresses_are_followed() {
+        assert_eq!(
+            typed_url("HTTPS://brumelonde.example/").as_deref(),
+            Some("HTTPS://brumelonde.example/")
+        );
+        for refused in [
+            "file:///etc/passwd",
+            "chrome://settings",
+            "javascript://%0aalert(1)",
+            "javascript:alert(1)",
+            "data:text/html,<p>Brumelonde</p>",
+            "about:config",
+            "view-source:https://brumelonde.example/",
+            "mailto:accueil@brumelonde.example",
+        ] {
+            assert_eq!(typed_url(refused), None, "{refused}");
+        }
+    }
+
+    #[test]
+    fn a_release_outside_the_frame_lands_on_its_edge_while_held() {
+        let fit = super::super::fit(
+            gpui::size(1280., 800.),
+            gpui::Bounds::new(gpui::point(px(0.), px(0.)), gpui::size(px(640.), px(600.))),
+        );
+        let fit = Some(fit);
+        let inside = gpui::point(px(320.), px(300.));
+        let below = gpui::point(px(-40.), px(900.));
+        assert_eq!(release_point(fit, inside, false), Some((640., 400.)));
+        assert_eq!(release_point(fit, below, true), Some((0., 800.)));
+        assert_eq!(release_point(fit, below, false), None, "no button held");
+        assert_eq!(release_point(None, below, true), None, "no frame yet");
+    }
+
+    fn wheel(x: f64, dx: f64, dy: f64) -> Step {
+        Step::Input(OwnerInput::Wheel { x, y: 0., dx, dy })
+    }
+
+    fn inputs(queue: &VecDeque<Step>) -> Vec<OwnerInput> {
+        queue
+            .iter()
+            .map(|s| match s {
+                Step::Input(input) => input.clone(),
+                Step::Copy | Step::Cut => panic!("not an input"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn queued_moves_and_wheels_are_coalesced() {
+        let mut queue = VecDeque::new();
+        enqueue(
+            &mut queue,
+            Step::Input(OwnerInput::MouseMove { x: 1., y: 1. }),
+        );
+        enqueue(
+            &mut queue,
+            Step::Input(OwnerInput::MouseMove { x: 2., y: 2. }),
+        );
+        enqueue(&mut queue, wheel(3., 0., 10.));
+        enqueue(&mut queue, wheel(4., 1., 15.));
+        enqueue(&mut queue, wheel(5., -1., 5.));
+        enqueue(&mut queue, Step::Copy);
+        enqueue(&mut queue, wheel(6., 0., 1.));
+        let Some(Step::Copy) = queue.remove(2) else {
+            panic!("the copy stays in order");
+        };
+        assert_eq!(
+            inputs(&queue),
+            [
+                OwnerInput::MouseMove { x: 2., y: 2. },
+                OwnerInput::Wheel {
+                    x: 5.,
+                    y: 0.,
+                    dx: 0.,
+                    dy: 30.
+                },
+                OwnerInput::Wheel {
+                    x: 6.,
+                    y: 0.,
+                    dx: 0.,
+                    dy: 1.
+                },
+            ]
+        );
     }
 }

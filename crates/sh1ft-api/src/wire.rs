@@ -205,8 +205,8 @@ pub enum ErrorCode {
     Forge,
     /// The terminal named is not a descendant of the caller (or is unknown).
     NotAChild,
-    /// The owner has taken control of the task's browser: commands that act on the page wait
-    /// until it is given back.
+    /// The owner has taken control of the task's browser: commands that act on the page fail
+    /// at once with this code until it is given back.
     OwnerHasControl,
     /// The task's browser ended under the call (its task closed, sh1ft quits, Chromium died).
     BrowserClosed,
