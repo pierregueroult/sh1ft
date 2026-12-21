@@ -13,6 +13,8 @@ pub enum BrowserError {
     Launch(String),
     /// The command was refused before reaching Chromium.
     Refused(String),
+    /// Chromium could not load the page: `reason` is its `errorText` (`net::ERR_...`).
+    Navigation { url: String, reason: String },
     /// The owner has taken control of the browser: agent commands that act on the page fail.
     OwnerHasControl,
 }
@@ -27,6 +29,7 @@ impl fmt::Display for BrowserError {
             Self::Timeout(what) => write!(f, "timed out waiting for {what}"),
             Self::Launch(reason) => write!(f, "could not start the browser: {reason}"),
             Self::Refused(reason) => write!(f, "refused: {reason}"),
+            Self::Navigation { url, reason } => write!(f, "could not load {url}: {reason}"),
             Self::OwnerHasControl => f.write_str("the owner has taken control of the browser"),
         }
     }

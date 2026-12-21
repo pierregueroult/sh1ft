@@ -16,6 +16,24 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 /// Page noise waiting to be read; beyond it, noise is dropped and counted.
 const NOISE_CAPACITY: usize = 1024;
 
+/// The largest message the reader reassembles; past it the pipe counts as broken. A full-page
+/// screenshot comes back as base64 inside one message.
+const MESSAGE_LIMIT: usize = 256 * 1024 * 1024;
+
+/// Events delivered without loss, the ones a wait or an answer depends on. Every other method,
+/// unknown ones included, is noise: bounded, dropped and counted.
+const LIFECYCLE: [&str; 9] = [
+    "Page.loadEventFired",
+    "Page.frameNavigated",
+    "Page.navigatedWithinDocument",
+    "Page.lifecycleEvent",
+    "Page.javascriptDialogOpening",
+    "Page.javascriptDialogClosed",
+    "Security.certificateError",
+    "Target.",
+    "Inspector.",
+];
+
 /// One CDP event; `session` is the flat session id, `None` for the browser itself.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Event {
@@ -72,6 +90,14 @@ impl Cdp {
         R: AsyncRead + Unpin + Send + 'static,
         W: AsyncWrite + Unpin + Send + 'static,
     {
+        Cdp::over_limited(reader, writer, MESSAGE_LIMIT)
+    }
+
+    fn over_limited<R, W>(reader: R, writer: W, limit: usize) -> Cdp
+    where
+        R: AsyncRead + Unpin + Send + 'static,
+        W: AsyncWrite + Unpin + Send + 'static,
+    {
         let shared = Arc::new(Shared {
             next_id: AtomicU64::new(1),
             pending: Mutex::new(Some(HashMap::new())),
@@ -95,7 +121,7 @@ impl Cdp {
             events,
             noise,
             frames,
-            _reader: smol::spawn(read_loop(reader, router)),
+            _reader: smol::spawn(read_loop(reader, router, Splitter::limited(limit))),
             _writer: smol::spawn(write_loop(writer, queue)),
         }
     }
@@ -141,12 +167,27 @@ impl Cdp {
         Ok(rx)
     }
 
-    /// Lifecycle events and every event without a route of its own. Unbounded.
+    /// Queues a command whose reply nobody waits for; it is dropped when it comes.
+    pub(crate) fn fire(&self, session: Option<&str>, method: &str, params: Value) {
+        let id = self.shared.next_id();
+        if let Ok(bytes) = encode(id, session, method, &params) {
+            // Fails only once the writer has stopped, and then nothing can be sent.
+            let _ = self.commands.try_send(bytes);
+        }
+    }
+
+    /// Ends the caller side: every pending call and every later one answers `Closed` at once.
+    /// Commands already queued, a `Browser.close` among them, are still written.
+    pub(crate) fn shut(&self) {
+        self.shared.pending().take();
+    }
+
+    /// The lifecycle events a wait or an answer depends on (`LIFECYCLE`). Unbounded.
     pub fn events(&self) -> Receiver<Event> {
         self.events.clone()
     }
 
-    /// Page noise (`Runtime.*`, `Log.*`, `Network.*`), at most 1024 waiting.
+    /// Every other event, unknown ones included, at most 1024 waiting.
     pub fn noise(&self) -> Receiver<Event> {
         self.noise.clone()
     }
@@ -229,16 +270,21 @@ enum Route {
     Frame,
 }
 
+/// A name ending in `.` stands for its whole domain; any other must match exactly.
 fn route(method: &str) -> Route {
+    let lifecycle = LIFECYCLE.iter().any(|name| {
+        if name.ends_with('.') {
+            method.starts_with(name)
+        } else {
+            method == *name
+        }
+    });
     if method == "Page.screencastFrame" {
         Route::Frame
-    } else if ["Runtime.", "Log.", "Network."]
-        .iter()
-        .any(|domain| method.starts_with(domain))
-    {
-        Route::Noise
-    } else {
+    } else if lifecycle {
         Route::Lifecycle
+    } else {
+        Route::Noise
     }
 }
 
@@ -328,13 +374,20 @@ impl Drop for Router {
     }
 }
 
-async fn read_loop<R: AsyncRead + Unpin>(mut reader: R, router: Router) {
-    let mut splitter = Splitter::default();
+/// Ends on EOF, on a read error or on a message past the limit: no resync, the pipe is broken.
+async fn read_loop<R: AsyncRead + Unpin>(mut reader: R, router: Router, mut splitter: Splitter) {
     let mut chunk = vec![0; 256 * 1024];
     loop {
         match reader.read(&mut chunk).await {
             Ok(0) => break,
-            Ok(n) => splitter.feed(&chunk[..n], |message| router.dispatch(message)),
+            Ok(n) => {
+                if splitter
+                    .feed(&chunk[..n], |message| router.dispatch(message))
+                    .is_err()
+                {
+                    break;
+                }
+            }
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
             Err(_) => break,
         }
@@ -351,18 +404,34 @@ async fn write_loop<W: AsyncWrite + Unpin>(mut writer: W, queue: Receiver<Vec<u8
 }
 
 /// Splits the byte stream from fd 4 into messages, keeping an unfinished tail.
-#[derive(Default)]
 struct Splitter {
     buf: Vec<u8>,
+    limit: usize,
 }
 
+/// A message grew past the splitter's limit.
+#[derive(Debug, PartialEq)]
+struct Overflow;
+
 impl Splitter {
-    fn feed(&mut self, data: &[u8], mut each: impl FnMut(&[u8])) {
+    fn limited(limit: usize) -> Splitter {
+        Splitter {
+            buf: Vec::new(),
+            limit,
+        }
+    }
+
+    /// Hands out each complete message; fails, delivering nothing more, once a message (whole
+    /// or still unfinished) is longer than the limit.
+    fn feed(&mut self, data: &[u8], mut each: impl FnMut(&[u8])) -> Result<(), Overflow> {
         let mut scan = self.buf.len();
         self.buf.extend_from_slice(data);
         let mut start = 0;
         while let Some(at) = self.buf[scan..].iter().position(|&b| b == 0) {
             let end = scan + at;
+            if end - start > self.limit {
+                return Err(Overflow);
+            }
             if end > start {
                 each(&self.buf[start..end]);
             }
@@ -370,6 +439,10 @@ impl Splitter {
             scan = start;
         }
         self.buf.drain(..start);
+        if self.buf.len() > self.limit {
+            return Err(Overflow);
+        }
+        Ok(())
     }
 }
 
@@ -396,9 +469,11 @@ mod tests {
                 let n = self.stream.read(&mut chunk).await.expect("read");
                 assert!(n > 0, "the client closed the pipe");
                 let inbox = &mut self.inbox;
-                self.splitter.feed(&chunk[..n], |m| {
-                    inbox.push_back(serde_json::from_slice(m).expect("json"))
-                });
+                self.splitter
+                    .feed(&chunk[..n], |m| {
+                        inbox.push_back(serde_json::from_slice(m).expect("json"))
+                    })
+                    .expect("under the limit");
             }
             self.inbox.pop_front().expect("a command")
         }
@@ -416,7 +491,7 @@ mod tests {
         let writer = Async::new(ours).expect("async");
         let peer = Peer {
             stream: Async::new(theirs).expect("async"),
-            splitter: Splitter::default(),
+            splitter: Splitter::limited(MESSAGE_LIMIT),
             inbox: Default::default(),
         };
         (Cdp::over(reader, writer), peer)
@@ -432,18 +507,75 @@ mod tests {
 
     #[test]
     fn frames_split_on_nul() {
-        let mut splitter = Splitter::default();
+        let mut splitter = Splitter::limited(MESSAGE_LIMIT);
         let mut out = Vec::new();
-        splitter.feed(b"{\"id\":1}\0{\"method\":\"X\"}\0{\"id", |m| {
+        let fed = splitter.feed(b"{\"id\":1}\0{\"method\":\"X\"}\0{\"id", |m| {
             out.push(m.to_vec())
         });
+        assert_eq!(fed, Ok(()));
         assert_eq!(
             out,
             [b"{\"id\":1}".to_vec(), b"{\"method\":\"X\"}".to_vec()]
         );
         out.clear();
-        splitter.feed(b"\":2}\0", |m| out.push(m.to_vec()));
+        let fed = splitter.feed(b"\":2}\0", |m| out.push(m.to_vec()));
+        assert_eq!(fed, Ok(()));
         assert_eq!(out, [b"{\"id\":2}".to_vec()]);
+    }
+
+    #[test]
+    fn a_message_past_the_limit_overflows() {
+        let mut out = Vec::new();
+        let mut splitter = Splitter::limited(8);
+        assert_eq!(
+            splitter.feed(b"12345678\0", |m| out.push(m.to_vec())),
+            Ok(())
+        );
+        assert_eq!(out, [b"12345678".to_vec()]);
+        // Whole in one read, or still unfinished across reads.
+        assert_eq!(
+            splitter.feed(b"123456789\0", |_| panic!("delivered")),
+            Err(Overflow)
+        );
+        let mut splitter = Splitter::limited(8);
+        assert_eq!(splitter.feed(b"12345", |_| panic!("delivered")), Ok(()));
+        assert_eq!(
+            splitter.feed(b"6789", |_| panic!("delivered")),
+            Err(Overflow)
+        );
+    }
+
+    /// Past the limit the pipe is broken: pending calls end with `Closed`, channels close.
+    #[test]
+    fn an_oversized_message_breaks_the_pipe() {
+        smol::block_on(within(async {
+            let (ours, theirs) = UnixStream::pair().expect("pair");
+            let reader = Async::new(ours.try_clone().expect("clone")).expect("async");
+            let cdp = Cdp::over_limited(reader, Async::new(ours).expect("async"), 64);
+            let mut peer = Peer {
+                stream: Async::new(theirs).expect("async"),
+                splitter: Splitter::limited(MESSAGE_LIMIT),
+                inbox: Default::default(),
+            };
+            let events = cdp.events();
+            let call = smol::spawn(cdp.call(None, "Page.captureScreenshot", json!({})));
+            let command = peer.command().await;
+            peer.send(json!({"method": "Target.targetCreated", "params": {}}))
+                .await;
+            let data = "A".repeat(100);
+            peer.send(json!({"id": command["id"], "result": {"data": data}}))
+                .await;
+            assert_eq!(call.await, Err(BrowserError::Closed));
+            assert_eq!(
+                events.recv().await.expect("the event before").method,
+                "Target.targetCreated"
+            );
+            assert!(events.recv().await.is_err(), "events() closed");
+            assert_eq!(
+                cdp.call(None, "Browser.getVersion", json!({})).await,
+                Err(BrowserError::Closed)
+            );
+        }));
     }
 
     #[test]
@@ -533,13 +665,16 @@ mod tests {
                 "Log.entryAdded",
                 "Security.certificateError",
                 "Network.requestWillBeSent",
+                "Brumelonde.unknownEvent",
+                "Page.frameResized",
+                "Page.javascriptDialogOpening",
             ] {
                 peer.send(json!({"method": method, "params": {}, "sessionId": "S1"}))
                     .await;
             }
             let events = cdp.events();
             let mut lifecycle = Vec::new();
-            for _ in 0..3 {
+            for _ in 0..4 {
                 lifecycle.push(events.recv().await.expect("event").method);
             }
             assert_eq!(
@@ -547,12 +682,14 @@ mod tests {
                 [
                     "Target.attachedToTarget",
                     "Page.loadEventFired",
-                    "Security.certificateError"
+                    "Security.certificateError",
+                    "Page.javascriptDialogOpening"
                 ]
             );
+            assert!(events.is_empty());
             let noise = cdp.noise();
             let mut page = Vec::new();
-            for _ in 0..3 {
+            for _ in 0..5 {
                 page.push(noise.recv().await.expect("noise").method);
             }
             assert_eq!(
@@ -560,7 +697,9 @@ mod tests {
                 [
                     "Runtime.consoleAPICalled",
                     "Log.entryAdded",
-                    "Network.requestWillBeSent"
+                    "Network.requestWillBeSent",
+                    "Brumelonde.unknownEvent",
+                    "Page.frameResized"
                 ]
             );
         }));
@@ -580,6 +719,68 @@ mod tests {
             assert_eq!(loaded.method, "Page.loadEventFired");
             assert_eq!(cdp.dropped(), 6);
             assert_eq!(cdp.noise().len(), 1024);
+        }));
+    }
+
+    #[test]
+    fn a_fired_command_is_written_and_its_reply_ignored() {
+        smol::block_on(within(async {
+            let (cdp, mut peer) = connected();
+            cdp.fire(
+                Some("S1"),
+                "Page.handleJavaScriptDialog",
+                json!({"accept": false}),
+            );
+            let fired = peer.command().await;
+            assert_eq!(fired["method"], "Page.handleJavaScriptDialog");
+            assert_eq!(fired["sessionId"], "S1");
+            assert_eq!(fired["params"], json!({"accept": false}));
+            peer.send(json!({"id": fired["id"], "result": {}})).await;
+            let call = smol::spawn(cdp.call(None, "Browser.getVersion", json!({})));
+            let next = peer.command().await;
+            peer.send(json!({"id": next["id"], "result": {"product": "Brumelonde"}}))
+                .await;
+            assert_eq!(call.await, Ok(json!({"product": "Brumelonde"})));
+            assert!(cdp.events().is_empty(), "a reply is never an event");
+        }));
+    }
+
+    #[test]
+    fn shut_ends_calls_at_once_and_still_writes_the_queue() {
+        smol::block_on(within(async {
+            let (cdp, mut peer) = connected();
+            let pending = smol::spawn(cdp.call(None, "A.a", json!({})));
+            peer.command().await;
+            cdp.fire(None, "Browser.close", json!({}));
+            cdp.shut();
+            assert_eq!(pending.await, Err(BrowserError::Closed));
+            assert_eq!(
+                cdp.call(None, "B.b", json!({})).await,
+                Err(BrowserError::Closed)
+            );
+            assert_eq!(peer.command().await["method"], "Browser.close");
+        }));
+    }
+
+    /// A certificate error left unanswered stalls its navigation: it must never be dropped.
+    #[test]
+    fn certificate_errors_survive_a_noise_flood() {
+        smol::block_on(within(async {
+            let (cdp, mut peer) = connected();
+            for _ in 0..(NOISE_CAPACITY + 10) {
+                peer.send(json!({"method": "Network.requestWillBeSent", "params": {}}))
+                    .await;
+            }
+            peer.send(json!({
+                "method": "Security.certificateError",
+                "params": {"eventId": 7, "requestURL": "https://localhost:8443/"},
+                "sessionId": "S1",
+            }))
+            .await;
+            let error = cdp.events().recv().await.expect("event");
+            assert_eq!(error.method, "Security.certificateError");
+            assert_eq!(error.params["eventId"], 7);
+            assert!(cdp.dropped() > 0, "the flood overflowed the noise channel");
         }));
     }
 
