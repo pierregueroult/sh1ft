@@ -100,6 +100,18 @@ fn download(root: &Path, pin: &Pin, dir: &Path) -> Result<PathBuf, String> {
     }
     let part = dir.join("chromium.dmg.part");
     remove_under_target(root, &part)?;
+    fetch(&pin.url, &part)?;
+    if let Err(message) = verify(&part, &pin.sha256) {
+        remove_under_target(root, &part)?;
+        return Err(message);
+    }
+    fs::rename(&part, &dmg)
+        .map_err(|e| format!("move {} to {}: {e}", part.display(), dmg.display()))?;
+    Ok(dmg)
+}
+
+/// Downloads `url` to `to` with `curl`, over https only, redirects included.
+pub(crate) fn fetch(url: &str, to: &Path) -> Result<(), String> {
     run_tool(
         Command::new("curl")
             .args([
@@ -111,16 +123,9 @@ fn download(root: &Path, pin: &Pin, dir: &Path) -> Result<PathBuf, String> {
                 "--tlsv1.2",
                 "-o",
             ])
-            .arg(&part)
-            .arg(&pin.url),
-    )?;
-    if let Err(message) = verify(&part, &pin.sha256) {
-        remove_under_target(root, &part)?;
-        return Err(message);
-    }
-    fs::rename(&part, &dmg)
-        .map_err(|e| format!("move {} to {}: {e}", part.display(), dmg.display()))?;
-    Ok(dmg)
+            .arg(to)
+            .arg(url),
+    )
 }
 
 /// A dmg mounted read-only, detached when dropped, on success and on error alike.
@@ -207,7 +212,7 @@ fn parse(text: &str) -> Result<Pin, String> {
 }
 
 /// `key = "value"`, optionally followed by a `#` comment.
-fn key_value(line: &str) -> Option<(&str, &str)> {
+pub(crate) fn key_value(line: &str) -> Option<(&str, &str)> {
     let (key, rest) = line.split_once('=')?;
     let rest = rest.trim().strip_prefix('"')?;
     let (value, after) = rest.split_once('"')?;
@@ -266,13 +271,22 @@ fn check(pin: &Pin, upstream: &str) -> Result<(), String> {
 
 /// Refuses `file` unless its sha256 (`shasum -a 256`) is `expected`.
 fn verify(file: &Path, expected: &str) -> Result<(), String> {
-    let output = run_tool_output(Command::new("shasum").args(["-a", "256"]).arg(file))?;
+    verify_shasum(file, 256, expected)
+}
+
+/// Refuses `file` unless `shasum -a <bits>` gives `expected`.
+pub(crate) fn verify_shasum(file: &Path, bits: u16, expected: &str) -> Result<(), String> {
+    let output = run_tool_output(
+        Command::new("shasum")
+            .args(["-a", &bits.to_string()])
+            .arg(file),
+    )?;
     let actual = output.split_whitespace().next().unwrap_or_default();
     if actual == expected {
         Ok(())
     } else {
         Err(format!(
-            "{}: sha256 is {actual}, expected {expected}",
+            "{}: sha{bits} is {actual}, expected {expected}",
             file.display()
         ))
     }

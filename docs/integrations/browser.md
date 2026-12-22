@@ -41,6 +41,36 @@ team id. `cargo xtask chromium` downloads and verifies it
 A pin more than one Chromium stable release behind is a condition to switch to our own build
 (decision 0007).
 
+## The injected script and how to move it
+
+sh1ft reads pages with Playwright's own compiled injected script (spike 04), committed in
+`crates/sh1ft-browser/vendor/playwright/`: `injected.js`, the package's `LICENSE` (Apache-2.0)
+and `NOTICE`, and `pin.toml` (version, tarball url, the tarball's sha512, the script's sha256).
+`cargo xtask bundle` copies `LICENSE` and `NOTICE` to `Contents/Resources/playwright/`.
+
+`cargo xtask playwright` downloads the `playwright-core` tarball into a fresh folder under
+`target/playwright/` (https only), refuses it unless `shasum -a 512` gives the pin, untars only
+`package/lib/coreBundle.js`, `LICENSE` and `NOTICE`, finds the module comment
+`// packages/playwright-core/src/generated/injectedScriptSource.ts`, takes the first
+single-quoted literal after it and decodes its escapes (any escape it does not know is an
+error), then refuses the script unless its sha256 is the pin. Only then are the three files
+written, each staged beside its target and renamed into place; a failing step names itself and
+leaves the committed files as they were. `cargo xtask playwright --check` rebuilds them into
+`target/playwright-check/` and fails if one differs from the committed copy.
+
+Moving it is its own change:
+
+1. Take the version from npm and check the tarball's `dist.integrity` (sha512, base64) against
+   the registry; write the version, url and the sha512 in hex in `pin.toml`.
+2. Extract the script once by hand (spike 04's method), check it reads as the expected
+   module, and write its sha256 in `pin.toml` as `script_sha256`.
+3. Run `cargo xtask playwright`, then `cargo xtask playwright --check`.
+4. Move `repos/playwright` to the tag of the same version (`AGENTS.md`, "Playwright is a
+   partial snapshot, not a subtree").
+5. Run the browser tests until green, the parity suite included: the script is internal API,
+   and every call sh1ft makes into it lives in one file, `crates/sh1ft-browser/src/inject.rs`
+   (from the step 2 engine work onward).
+
 ## Profiles and files
 
 Under the window's run folder, one folder per task, named by the task's key (16 lowercase hex

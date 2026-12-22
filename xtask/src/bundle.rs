@@ -6,6 +6,8 @@
 //!   MacOS/sh1ft
 //!   Resources/AppIcon.icns           the app icon, drawn from resources/AppIcon.svg
 //!   Resources/chromium/LICENSE       Chromium's and ungoogled-chromium's licenses
+//!   Resources/playwright/LICENSE     Playwright's license and notice, for its injected script
+//!   Resources/playwright/NOTICE
 //!   Helpers/bin/sh1ft-cli            the `sh1ft` command, linked into each pane's PATH
 //!   Helpers/Herdr Core.app/Contents/
 //!     Info.plist                     dev.sh1ft.herdr-core, LSUIElement (no Dock icon)
@@ -57,6 +59,7 @@ fn layout(
     contents: &Path,
 ) -> Vec<(PathBuf, PathBuf)> {
     let resources = root.join("crates/sh1ft/resources");
+    let playwright = root.join("crates/sh1ft-browser/vendor/playwright");
     let helper = contents.join("Helpers/Herdr Core.app/Contents");
     vec![
         (built.client.clone(), contents.join("MacOS/sh1ft")),
@@ -78,6 +81,14 @@ fn layout(
         (
             resources.join("chromium/LICENSE"),
             contents.join("Resources/chromium/LICENSE"),
+        ),
+        (
+            playwright.join("LICENSE"),
+            contents.join("Resources/playwright/LICENSE"),
+        ),
+        (
+            playwright.join("NOTICE"),
+            contents.join("Resources/playwright/NOTICE"),
         ),
     ]
 }
@@ -228,7 +239,34 @@ mod tests {
             root.join("crates/sh1ft/resources/chromium/LICENSE"),
             contents.join("Resources/chromium/LICENSE"),
         )));
-        assert_eq!(files.len(), 8);
+        assert_eq!(files.len(), 10);
+    }
+
+    #[test]
+    fn playwright_notices_ship_in_the_bundle() {
+        let root = Path::new("/w");
+        let built = Built {
+            client: root.join("target/release/sh1ft"),
+            cli: root.join("target/release/sh1ft-cli"),
+        };
+        let contents = Path::new("/w/target/sh1ft.app/Contents");
+        let files = layout(
+            root,
+            &built,
+            Path::new("/w/core"),
+            Path::new("/w/c.app"),
+            contents,
+        );
+        let vendor = root.join("crates/sh1ft-browser/vendor/playwright");
+        for name in ["LICENSE", "NOTICE"] {
+            assert!(
+                files.contains(&(
+                    vendor.join(name),
+                    contents.join("Resources/playwright").join(name),
+                )),
+                "{name}"
+            );
+        }
     }
 
     #[test]

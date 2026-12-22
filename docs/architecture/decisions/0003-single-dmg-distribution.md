@@ -26,6 +26,8 @@ The end user installs only the sh1ft `.dmg`. Everything the app runs ships insid
     MacOS/sh1ft                      release client
     Resources/AppIcon.icns           the app icon (`CFBundleIconFile`)
     Resources/chromium/LICENSE       Chromium's and ungoogled-chromium's licenses
+    Resources/playwright/LICENSE     Playwright's license and notice, for its injected script
+    Resources/playwright/NOTICE
     Helpers/bin/sh1ft-cli            the `sh1ft` command, linked into each pane's PATH
     Helpers/Herdr Core.app/Contents/
       Info.plist                     dev.sh1ft.herdr-core, LSUIElement: no Dock icon
