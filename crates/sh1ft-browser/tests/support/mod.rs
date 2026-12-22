@@ -206,7 +206,12 @@ impl Server {
     }
 
     pub fn url(&self, path: &str) -> String {
-        format!("http://127.0.0.1:{}{path}", self.port)
+        self.url_on("127.0.0.1", path)
+    }
+
+    /// The same server under another host name: `localhost` is another site than `127.0.0.1`.
+    pub fn url_on(&self, host: &str, path: &str) -> String {
+        format!("http://{host}:{}{path}", self.port)
     }
 }
 
@@ -315,7 +320,8 @@ fn fixtures() -> PathBuf {
 
 /// `openssl s_server -WWW` on a self-signed certificate for `localhost`, made at test time.
 /// The system's LibreSSL takes a port only, so it listens on every interface; it serves a
-/// copy of `index.html` and nothing else, the key sits outside the served folder.
+/// copy of one fixture (`index.html` unless told) and nothing else, the key sits outside the
+/// served folder.
 pub struct TlsServer {
     port: u16,
     child: Child,
@@ -326,10 +332,15 @@ const OPENSSL: &str = "/usr/bin/openssl";
 
 impl TlsServer {
     pub fn start(test: &str) -> TlsServer {
+        TlsServer::serving(test, "index.html")
+    }
+
+    /// Serves `fixture` at `/<fixture>`.
+    pub fn serving(test: &str, fixture: &str) -> TlsServer {
         let dir = scratch(&format!("tls-{test}"));
         let served = dir.join("www");
         std::fs::create_dir(&served).expect("www");
-        std::fs::copy(fixtures().join("index.html"), served.join("index.html")).expect("copy");
+        std::fs::copy(fixtures().join(fixture), served.join(fixture)).expect("copy");
         let made = Command::new(OPENSSL)
             .args([
                 "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",

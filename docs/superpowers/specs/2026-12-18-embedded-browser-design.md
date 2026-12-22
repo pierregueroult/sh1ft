@@ -602,8 +602,9 @@ Status: approved by the owner (2026-12-22), every builder's proposal included; t
 in the page) and, within it, embedding Playwright's own compiled injected script with its sources
 vendored read-only (2026-12-22). What the script does and does not do without Playwright was
 measured in [spike 04](../../spikes/04-playwright-injected-script.md). A value marked "builder's
-proposal" is open to the owner's correction; a point marked "verified in task 1" is a CDP
-behavior the plan's first task checks in the pinned Chromium before anything is built on it.
+proposal" is open to the owner's correction; a point marked "verified (spike 05)" is a CDP
+behavior the plan's first task checked in the pinned Chromium before anything was built on it
+(`crates/sh1ft-browser/tests/cdp_checks.rs` keeps the checks for the next pin).
 
 ### The injected script and how to move it
 
@@ -673,14 +674,39 @@ behavior the plan's first task checks in the pinned Chromium before anything is 
 - **Cross-origin iframes** run in their own target under site isolation (`localhost` and
   `127.0.0.1` are two sites). Every page and iframe session calls `Target.setAutoAttach` with
   `flatten` and `waitForDebuggerOnStart: true`. When a target attaches, the pump installs it if
-  it is an iframe (the same domains as a page), then calls `Runtime.runIfWaitingForDebugger` on
+  it is an iframe (a page's install minus `Security`, see below), then calls `Runtime.runIfWaitingForDebugger` on
   **every** attached session, workers and service workers included, and also when the install
   failed: a session left waiting would hang its worker. Workers get no domain in step 2. Step 1's
   `Pump::attached`, which returns for anything but a page, changes accordingly.
-- **Certificates in a cross-origin iframe** (verified in task 1): whether Chromium raises
-  `Security.certificateError` on the iframe's session or on its page's, and whether
-  `Security.setOverrideCertificateErrors` is accepted on an iframe session. The rule (exact
-  local hosts only) does not change; only where it is installed.
+- **Certificates in a cross-origin iframe** (verified (spike 05)): an iframe session refuses
+  the `Security` domain (`Command can only be executed on top-level targets`), and Chromium
+  raises `Security.certificateError` of every frame of a page, out-of-process iframes included,
+  on the **page's** session, for an iframe's first document and for its later navigations. The
+  owner's choice (2026-12-22): the rule (exact local hosts only, unchanged) is installed on page
+  sessions only; an iframe session gets the page's install minus `Security.enable` and
+  `Security.setOverrideCertificateErrors`, and its certificate errors are answered on the page's
+  session.
+- **A dropped certificate error** (verified (spike 05)): while a certificate error waits for its
+  answer, any navigation that commits elsewhere in the page (another frame's document, even a
+  same-document `pushState`) makes Chromium cancel the waiting request (`net::ERR_ABORTED`) and
+  forget the error; a later answer is refused with `Unknown event id`, and no new error comes.
+  So sh1ft answers without awaiting anything before `Security.handleCertificateError`, awaits
+  its reply, and on `Unknown event id` for an accepted local host navigates that frame again
+  once with `Page.navigate {url, frameId}` sent on the **page's** session (accepted there for
+  an out-of-process iframe too); the new error is answered like any other.
+  - **Where the frame comes from**, one source: `Page.frameRequestedNavigation`, kept per frame
+    (its latest only), from the page's session and from each of its iframe sessions: a first
+    load is reported on the page's session, a later navigation inside an out-of-process iframe
+    on that iframe's own session (its `frameId` is the iframe target's id). The dropped error's
+    `requestURL` must equal the kept `url` exactly (a redirect's URL matches nothing).
+  - **Scope**: only when the kept request is that frame's latest (a newer navigation of the
+    frame wins: nothing is replayed) and its `reason` is neither `formSubmissionPost` nor
+    `reload` (sh1ft replays a GET of the frame's document, never a form's body). The kept entry
+    is dropped when the frame commits a document (`Page.frameNavigated`), detaches
+    (`Page.frameDetached`) or its session ends (`Target.detachedFromTarget`).
+  - A second drop is left as it is: the frame stays empty. sh1ft's own `Page.navigate` of the
+    main frame (`open`, `goto`) is not covered: not checked, and its answer already reports the
+    failed load.
 - **No event is lost by the router.** Step 1 delivers only lifecycle events without loss;
   `Runtime.*`, `Log.*` and `Network.*` fall into the bounded noise channel, which nobody reads
   in production. Step 2 adds:
@@ -784,7 +810,7 @@ earlier browser is never replaced.
     and `type` and `autocomplete` with `attributeOldValue`) that records inputs added later and
     any input whose old `type` was `password`. The wrapper then runs in that same world, found by its
     `executionContextCreated` (`auxData.type` `isolated`, name `sh1ft`) rather than made by
-    `Page.createIsolatedWorld`, and reads the same set (verified in task 1: the world the
+    `Page.createIsolatedWorld`, and reads the same set (verified (spike 05): the world the
     registration creates, and that it exists in every frame of the target).
   Every path the script prints (snapshot, file, `find`, the `detail` of a `stale_ref`,
   `strict_mode`) then holds the mask, in every frame. `docs/risks.md` records the rule and what
@@ -989,8 +1015,12 @@ the numbered names. This closes the step 1 follow-up on invisible characters.
 
 - Injecting the script: one parse of 334 KB per frame and document on first use. The plan
   measures it on the fixture app and on a 5,000-row page, with the time of a full snapshot
-  there; builder's target: script in under 50 ms, snapshot in under 500 ms. Above that, the
-  design comes back to the owner before going on.
+  there. Target: script in under 50 ms; a full snapshot of the 5,000-row page in under **1 s**
+  (owner's decision, 2026-12-22, raised from the builder's 500 ms). Measured in
+  [spike 05](../../spikes/05-step-2-cdp-checks.md), release build, medians: script 3.4 ms
+  (`index.html`) and 4.3 ms (5,000 rows); snapshot about 600 ms in the page, 650 ms round trip,
+  1.84 M characters. Re-measured in the `.dmg` at the end of step 2 (plan Task 11); above
+  target, the design comes back to the owner before going on.
 - Logs per task, worst case: 1,000 console entries of about 3 KB with their stack and URL, and
   500 requests of 4 KB of URL and 16 KB of headers each, about 13 MB; 52 MB for 4 browsers.
   Bodies stay in Chromium's buffer.
