@@ -2,17 +2,24 @@
 
 mod support;
 
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use futures::FutureExt;
 use futures::executor::block_on;
 use gpui::{Entity, TestAppContext, VisualTestContext};
+use sh1ft::api::handlers::UiRequest;
 use sh1ft::core::ensure_core;
 use sh1ft::window::{
     ClosePane, CloseTab, CoreLaunch, MinimizePane, NewTab, Quit, ResizeDown, ResizeUp, RestorePane,
-    SplitDown, SplitRight, ToggleSidebar, WindowSettings, WorkspaceWindow, Zoom,
+    SplitDown, SplitRight, ToggleControl, ToggleSidebar, WindowSettings, WorkspaceWindow, Zoom,
 };
 use sh1ft::workspace::{ViewState, Workspace};
-use support::{Isolated, hc_bin};
+use sh1ft_api::{BrowserCommand, Call};
+use sh1ft_browser::fleet::profile_dir;
+use sh1ft_browser::{Browser, BrowserError};
+use support::{Isolated, chromium, hc_bin, processes_on};
 
 /// Runs the app's tasks until `done` holds, letting the core's threads deliver meanwhile.
 fn wait_until(
@@ -980,7 +987,7 @@ fn add_moves_another_tasks_pane_here(cx: &mut TestAppContext) {
         window.read_with(cx, |w, _| w.palette_query().map(str::to_owned)),
         Some(String::new())
     );
-    cx.simulate_keystrokes("down down down enter");
+    cx.simulate_keystrokes("down down down down enter");
     cx.run_until_parked();
     window.read_with(cx, |w, _| {
         assert!(!w.palette_open());
@@ -1302,6 +1309,101 @@ fn quit_stops_every_terminal(cx: &mut TestAppContext) {
     let client = block_on(ensure_core(&hc_bin(), &iso.paths, &iso.env)).unwrap();
     let left = block_on(client.list(true)).unwrap();
     assert!(left.is_empty(), "{left:?}");
+}
+
+/// Quitting ends every task's browser, profile deleted, before the clean-quit marker says the
+/// quit is done. One Chromium is stopped, so its end takes the 5 s grace and the kill, far
+/// longer than the terminals take.
+#[gpui::test]
+fn quit_ends_every_browser(cx: &mut TestAppContext) {
+    let (iso, window, cx) = open_with_browsers(cx);
+    cx.dispatch_action(NewTab);
+    cx.dispatch_action(NewTab);
+    wait_until(cx, &window, "two tasks with a view", |w, _| {
+        let ws = w.workspace();
+        ws.tabs.len() == 2 && ws.panes.iter().all(|p| w.has_view(&p.address))
+    });
+    let tasks: Vec<String> = window.read_with(cx, |w, _| {
+        w.workspace().tabs.iter().map(|t| t.key.clone()).collect()
+    });
+    let profiles: Vec<_> = tasks.iter().map(|t| profile_of(&iso, t)).collect();
+    let browsers: Vec<_> = tasks
+        .iter()
+        .map(|task| start_browser(cx, &window, task))
+        .collect();
+    stop_process(browsers[0].pid());
+    for profile in &profiles {
+        assert!(!processes_on(profile).is_empty(), "{}", profile.display());
+    }
+    let run = sh1ft::core::run_dir(&iso.paths);
+    cx.dispatch_action(Quit);
+    // The marker follows the terminals alone, not the stopped Chromium.
+    wait_for(cx, "the clean-quit marker", || {
+        run.join("clean-quit").exists()
+    });
+    wait_for(cx, "every profile deleted", || {
+        profiles
+            .iter()
+            .all(|profile| std::fs::symlink_metadata(profile).is_err())
+    });
+    for profile in &profiles {
+        assert_eq!(processes_on(profile), "", "{}", profile.display());
+    }
+}
+
+/// The cap holds when starts run side by side: with four browsers live, two more started back
+/// to back stop the two idle the longest, and no more than four Chromium run once they settle.
+#[gpui::test]
+fn two_starts_at_the_cap_leave_four_browsers(cx: &mut TestAppContext) {
+    let (iso, window, cx) = open_with_browsers(cx);
+    for _ in 0..6 {
+        cx.dispatch_action(NewTab);
+    }
+    wait_until(cx, &window, "six tasks", |w, _| {
+        w.workspace().tabs.len() == 6
+    });
+    let tasks: Vec<String> = window.read_with(cx, |w, _| {
+        w.workspace().tabs.iter().map(|t| t.key.clone()).collect()
+    });
+    let profiles: Vec<_> = tasks.iter().map(|t| profile_of(&iso, t)).collect();
+    for task in &tasks[..4] {
+        start_browser(cx, &window, task);
+    }
+
+    let out = Arc::new(Mutex::new(Vec::new()));
+    window.update(cx, |w, cx| {
+        for task in &tasks[4..] {
+            let start = w.browser_for(task, cx);
+            let out = out.clone();
+            cx.spawn(async move |_, _| {
+                let started = start.await.is_ok();
+                out.lock().unwrap().push(started);
+            })
+            .detach();
+        }
+    });
+    wait_for(cx, "both starts", || out.lock().unwrap().len() == 2);
+    assert_eq!(*out.lock().unwrap(), [true, true]);
+    let running = || {
+        profiles
+            .iter()
+            .filter(|p| !processes_on(p).is_empty())
+            .count()
+    };
+    wait_for(cx, "back to four Chromium", || running() <= 4);
+    assert_eq!(running(), 4);
+    for (profile, expected) in profiles.iter().zip([false, false, true, true, true, true]) {
+        assert_eq!(
+            !processes_on(profile).is_empty(),
+            expected,
+            "{}",
+            profile.display()
+        );
+    }
+    assert!(profiles[0].is_dir(), "a stopped browser keeps its profile");
+
+    cx.dispatch_action(Quit);
+    wait_for(cx, "every Chromium gone", || running() == 0);
 }
 
 /// An agent at work: quitting asks first. Escape keeps everything, enter quits.
@@ -2387,4 +2489,1023 @@ fn a_title_change_moves_no_pane(cx: &mut TestAppContext) {
         fades,
         "an event that leaves the layout as it was neither moves nor fades the panes"
     );
+}
+
+/// A window whose core stops at the quit, its task browsers on the test Chromium.
+fn open_with_browsers(
+    cx: &mut TestAppContext,
+) -> (Isolated, Entity<WorkspaceWindow>, &mut VisualTestContext) {
+    let (iso, window, cx) = open_with_core(cx);
+    window.update(cx, |w, _| w.set_chromium(chromium()));
+    (iso, window, cx)
+}
+
+/// `open_on` with the core's paths: the window has a run folder, so it sweeps the browser
+/// folders at launch.
+fn open_on_with_core<'a>(
+    cx: &'a mut TestAppContext,
+    iso: &Isolated,
+) -> (Entity<WorkspaceWindow>, &'a mut VisualTestContext) {
+    sh1ft::motion::hold_still();
+    let client = block_on(ensure_core(&hc_bin(), &iso.paths, &iso.env)).unwrap();
+    let ui_path = iso.dir.path().join("ui.json");
+    let settings = WindowSettings {
+        shell: "/bin/sh".into(),
+        home: iso.dir.path().to_path_buf(),
+        ui_path: Some(ui_path.clone()),
+        first_shell: false,
+        core: Some(CoreLaunch {
+            bin: hc_bin(),
+            paths: iso.paths.clone(),
+            env: iso.env.clone(),
+        }),
+    };
+    let workspace = Workspace::load(&ui_path);
+    cx.add_window_view(|window, cx| WorkspaceWindow::new(client, workspace, settings, window, cx))
+}
+
+fn selected_task(cx: &mut VisualTestContext, window: &Entity<WorkspaceWindow>) -> String {
+    window.read_with(cx, |w, _| w.workspace().selected_tab().unwrap().key.clone())
+}
+
+fn profile_of(iso: &Isolated, task: &str) -> PathBuf {
+    profile_dir(&sh1ft::core::run_dir(&iso.paths), task).unwrap()
+}
+
+/// Asks the window for `task`'s browser and waits until it runs.
+fn start_browser(
+    cx: &mut VisualTestContext,
+    window: &Entity<WorkspaceWindow>,
+    task: &str,
+) -> Arc<Browser> {
+    let out = Arc::new(Mutex::new(None));
+    window.update(cx, |w, cx| {
+        let start = w.browser_for(task, cx);
+        let out = out.clone();
+        cx.spawn(async move |_, _| {
+            *out.lock().unwrap() = Some(start.await);
+        })
+        .detach();
+    });
+    wait_for(cx, "the browser started", || out.lock().unwrap().is_some());
+    let started = out.lock().unwrap().take().unwrap();
+    started.expect("the task's browser")
+}
+
+/// Stops a process of the test's own (`SIGSTOP`): it answers nothing until killed.
+fn stop_process(pid: u32) {
+    let stopped = std::process::Command::new("kill")
+        .args(["-STOP", &pid.to_string()])
+        .status()
+        .unwrap();
+    assert!(stopped.success());
+}
+
+/// Waits until no Chromium runs on `profile` and the folder is gone.
+fn wait_until_ended(cx: &mut VisualTestContext, profile: &Path) {
+    wait_for(cx, "the browser gone with its profile", || {
+        processes_on(profile).is_empty() && std::fs::symlink_metadata(profile).is_err()
+    });
+}
+
+/// Closing a task ends its browser as a normal end: Chromium gone, profile deleted.
+#[gpui::test]
+fn closing_a_task_ends_its_browser(cx: &mut TestAppContext) {
+    let (iso, window, cx) = open_with_browsers(cx);
+    cx.dispatch_action(NewTab);
+    wait_until(cx, &window, "a first pane", |w, _| {
+        w.selected_view().is_some()
+    });
+    let task = selected_task(cx, &window);
+    let profile = profile_of(&iso, &task);
+    let browser = start_browser(cx, &window, &task);
+    assert!(!browser.exited());
+    assert!(!processes_on(&profile).is_empty(), "Chromium runs");
+    assert!(profile.is_dir());
+
+    cx.dispatch_action(CloseTab);
+    wait_until_ended(cx, &profile);
+    assert!(browser.exited());
+}
+
+/// A task whose last terminal ends closes even with its browser pane open: its browser ends
+/// as a normal end, profile deleted.
+#[gpui::test]
+fn a_task_closes_with_its_last_terminal_and_ends_its_browser(cx: &mut TestAppContext) {
+    let (iso, window, cx) = open_with_browsers(cx);
+    cx.dispatch_action(NewTab);
+    wait_until(cx, &window, "a first pane", |w, _| {
+        w.selected_view().is_some()
+    });
+    let task = selected_task(cx, &window);
+    let profile = profile_of(&iso, &task);
+    let browser = start_browser(cx, &window, &task);
+    let terminal = window.read_with(cx, |w, _| w.workspace().panes[0].address.clone());
+    window.update_in(cx, |w, window, cx| {
+        w.show_browser_pane(&task, &terminal, false, window, cx);
+    });
+    assert_eq!(window.read_with(cx, |w, _| leaves(w).len()), 2);
+
+    assert!(iso.hc(&["kill", &terminal]).status.success());
+    wait_until(cx, &window, "the task gone", |w, _| {
+        w.workspace().tabs.is_empty()
+    });
+    wait_until_ended(cx, &profile);
+    assert!(browser.exited());
+}
+
+/// Review Focus 4: a `goto` that waits on its retry against a port nobody listens on answers
+/// "closed" at once when its task closes, and Chromium goes with the profile.
+#[gpui::test]
+fn a_close_during_a_waiting_goto_answers_at_once(cx: &mut TestAppContext) {
+    let (iso, window, cx) = open_with_browsers(cx);
+    cx.dispatch_action(NewTab);
+    wait_until(cx, &window, "a first pane", |w, _| {
+        w.selected_view().is_some()
+    });
+    let task = selected_task(cx, &window);
+    let profile = profile_of(&iso, &task);
+    let browser = start_browser(cx, &window, &task);
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .and_then(|l| l.local_addr())
+        .unwrap()
+        .port();
+    let url = format!("http://127.0.0.1:{port}/");
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let answer = smol::block_on(browser.page().goto(&url, Duration::from_secs(10)));
+        let _ = tx.send((answer, Instant::now()));
+    });
+    std::thread::sleep(Duration::from_secs(1));
+    assert!(rx.try_recv().is_err(), "the goto still retries");
+
+    let closed_at = Instant::now();
+    cx.dispatch_action(CloseTab);
+    let answer = Mutex::new(None);
+    wait_for(cx, "the goto answers", || {
+        let mut answer = answer.lock().unwrap();
+        if answer.is_none() {
+            *answer = rx.try_recv().ok();
+        }
+        answer.is_some()
+    });
+    let (answer, at) = answer.into_inner().unwrap().unwrap();
+    assert_eq!(answer, Err(BrowserError::Closed));
+    let waited = at.duration_since(closed_at);
+    assert!(waited < Duration::from_secs(2), "answered after {waited:?}");
+    wait_until_ended(cx, &profile);
+}
+
+/// At launch, the browser folders of tasks `ui.json` no longer holds are deleted; a live
+/// task's and a name that is no task key stay.
+#[gpui::test]
+fn launch_sweeps_profiles_of_gone_tasks(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    cx.update(sh1ft::window::bind_keys);
+    let iso = Isolated::new();
+    let (window, vcx) = open_on_with_core(cx, &iso);
+    vcx.dispatch_action(NewTab);
+    wait_until(vcx, &window, "a first pane", |w, _| {
+        w.selected_view().is_some()
+    });
+    let live = selected_task(vcx, &window);
+    let live_profile = profile_of(&iso, &live);
+    let gone = sh1ft::core::run_dir(&iso.paths).join("browser/00000000deadbeef");
+    let not_a_key = sh1ft::core::run_dir(&iso.paths).join("browser/Hôtel Brumelonde");
+    for dir in [&live_profile, &gone.join("profile"), &not_a_key] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+
+    // sh1ft opened again on the same core.
+    let (_again, vcx) = open_on_with_core(cx, &iso);
+    wait_for(vcx, "the gone task's folder swept", || {
+        std::fs::symlink_metadata(&gone).is_err()
+    });
+    assert!(live_profile.is_dir(), "the live task's profile stays");
+    assert!(not_a_key.is_dir(), "a name that is no key stays");
+}
+
+/// A close followed at once by a new start on the same task: the start waits for the end, so
+/// the end never deletes the new browser's fresh profile. The first Chromium is stopped, so its
+/// end takes the 5 s grace and the kill, far longer than a start.
+#[gpui::test]
+fn a_start_right_after_a_close_keeps_its_fresh_profile(cx: &mut TestAppContext) {
+    let (iso, window, cx) = open_with_browsers(cx);
+    cx.dispatch_action(NewTab);
+    wait_until(cx, &window, "a first pane", |w, _| {
+        w.selected_view().is_some()
+    });
+    let task = selected_task(cx, &window);
+    let profile = profile_of(&iso, &task);
+    let first = start_browser(cx, &window, &task);
+    stop_process(first.pid());
+
+    let out = Arc::new(Mutex::new(None));
+    let closed = window.update(cx, |w, cx| {
+        let closed = w.close_browser(&task, cx);
+        let start = w.browser_for(&task, cx);
+        let out = out.clone();
+        cx.spawn(async move |_, _| {
+            *out.lock().unwrap() = Some(start.await);
+        })
+        .detach();
+        closed
+    });
+    wait_for(cx, "the second browser started", || {
+        out.lock().unwrap().is_some()
+    });
+    let second = out.lock().unwrap().take().unwrap().expect("a new browser");
+    assert!(
+        first.exited(),
+        "the first one ended before the second started"
+    );
+    assert!(!Arc::ptr_eq(&first, &second));
+    let marker = profile.join("Brumelonde");
+    std::fs::write(&marker, "fresh").unwrap();
+    // An end still under way when the second started would delete the marker once over.
+    wait_for(cx, "the close over", || {
+        closed.clone().now_or_never().is_some()
+    });
+    assert!(!second.exited());
+    assert!(marker.is_file(), "the new profile stays");
+    for held in ["SingletonSocket", "SingletonLock", "Local State"] {
+        let path = profile.join(held);
+        assert!(std::fs::symlink_metadata(&path).is_ok(), "{held} stays");
+    }
+    assert!(!processes_on(&profile).is_empty(), "the new Chromium runs");
+
+    cx.dispatch_action(CloseTab);
+    wait_until_ended(cx, &profile);
+}
+
+/// `browser.close` from a pane, through the window's API requests: the caller's task's
+/// browser ends and the call answers once it has.
+#[gpui::test]
+fn browser_close_from_a_pane_ends_its_tasks_browser(cx: &mut TestAppContext) {
+    let (iso, window, cx) = open_with_browsers(cx);
+    cx.dispatch_action(NewTab);
+    wait_until(cx, &window, "a first pane", |w, _| {
+        w.selected_view().is_some()
+    });
+    let task = selected_task(cx, &window);
+    let address = window.read_with(cx, |w, _| {
+        w.workspace().focused_address().unwrap().to_owned()
+    });
+    let profile = profile_of(&iso, &task);
+    start_browser(cx, &window, &task);
+    let (requests, received) = smol::channel::bounded(1);
+    window.update_in(cx, |w, window, cx| w.listen_api(received, window, cx));
+
+    let (reply, answer) = futures::channel::oneshot::channel();
+    let call = Call::Browser {
+        command: BrowserCommand::Close,
+        intent: None,
+        timeout_ms: None,
+    };
+    block_on(requests.send(UiRequest::Browser {
+        caller: address,
+        call,
+        reply,
+    }))
+    .unwrap();
+    let answer = Mutex::new(answer);
+    let got = Mutex::new(None);
+    wait_for(cx, "the close answers", || {
+        let mut got = got.lock().unwrap();
+        if got.is_none() {
+            *got = answer.lock().unwrap().try_recv().unwrap();
+        }
+        got.is_some()
+    });
+    assert_eq!(got.into_inner().unwrap(), Some(Ok(serde_json::json!({}))));
+    assert_eq!(
+        processes_on(&profile),
+        "",
+        "Chromium gone before the answer"
+    );
+    assert!(
+        std::fs::symlink_metadata(&profile).is_err(),
+        "profile deleted"
+    );
+    assert_eq!(
+        window.read_with(cx, |w, _| w.workspace().tabs.len()),
+        1,
+        "the task stays"
+    );
+}
+
+/// A page that repaints every frame, so the screencast sends frames all the time, with a text
+/// field over its top half and a button over its bottom half.
+fn animated_page() -> String {
+    let html = "<!doctype html><html><head><meta charset='utf-8'><title>Brumelonde</title>\
+        <style>body{margin:0}#nom{position:absolute;left:0;top:0;width:100%;height:50%}\
+        #reserver{position:absolute;left:0;top:50%;width:100%;height:50%}\
+        #bateau{position:absolute;top:10px;width:20px;height:20px;background:teal}</style>\
+        </head><body><input id='nom'><button id='reserver' \
+        onclick=\"document.title='clicked'\">Réserver</button><div id='bateau'></div>\
+        <script>const b=document.getElementById('bateau');\
+        function avance(t){b.style.left=(100+400*Math.abs(Math.sin(t/500)))+'px';\
+        requestAnimationFrame(avance)}requestAnimationFrame(avance)</script></body></html>";
+    let encoded = percent_encoding::utf8_percent_encode(html, percent_encoding::NON_ALPHANUMERIC);
+    format!("data:text/html;charset=utf-8,{encoded}")
+}
+
+/// Evaluates `expression` in the page, its value.
+fn evaluate(browser: &Browser, expression: &str) -> serde_json::Value {
+    let page = browser.page();
+    let reply = block_on(browser.cdp().call(
+        Some(page.session()),
+        "Runtime.evaluate",
+        serde_json::json!({"expression": expression, "returnByValue": true}),
+    ))
+    .expect("Runtime.evaluate");
+    reply["result"]["value"].clone()
+}
+
+/// Sends `command` as the terminal `caller`'s `sh1ft browser` call, and waits for the answer.
+fn browser_command(
+    cx: &mut VisualTestContext,
+    requests: &smol::channel::Sender<UiRequest>,
+    caller: &str,
+    command: BrowserCommand,
+) -> Result<serde_json::Value, sh1ft_api::ApiError> {
+    let (reply, answer) = futures::channel::oneshot::channel();
+    let call = Call::Browser {
+        command,
+        intent: None,
+        timeout_ms: None,
+    };
+    block_on(requests.send(UiRequest::Browser {
+        caller: caller.to_owned(),
+        call,
+        reply,
+    }))
+    .unwrap();
+    let answer = Mutex::new(answer);
+    let got = Mutex::new(None);
+    wait_for(cx, "the browser call answers", || {
+        let mut got = got.lock().unwrap();
+        if got.is_none() {
+            *got = answer.lock().unwrap().try_recv().unwrap();
+        }
+        got.is_some()
+    });
+    got.into_inner().unwrap().unwrap()
+}
+
+/// A task whose agent ran `sh1ft browser open` on the animated page: the task's key, the
+/// caller's address, the API's request channel.
+fn task_with_an_open_browser(
+    cx: &mut VisualTestContext,
+    window: &Entity<WorkspaceWindow>,
+) -> (String, String, smol::channel::Sender<UiRequest>) {
+    cx.dispatch_action(NewTab);
+    wait_until(cx, window, "a first pane", |w, _| {
+        w.selected_view().is_some()
+    });
+    let task = selected_task(cx, window);
+    let address = window.read_with(cx, |w, _| {
+        w.workspace().focused_address().unwrap().to_owned()
+    });
+    let (requests, received) = smol::channel::bounded(1);
+    window.update_in(cx, |w, window, cx| w.listen_api(received, window, cx));
+    let open = BrowserCommand::Open {
+        url: Some(animated_page()),
+    };
+    browser_command(cx, &requests, &address, open).expect("open");
+    (task, address, requests)
+}
+
+/// The frames the task's browser pane has read.
+fn frames(cx: &mut VisualTestContext, window: &Entity<WorkspaceWindow>, task: &str) -> u64 {
+    window.read_with(cx, |w, cx| {
+        w.browser_view(task).map_or(0, |v| v.read(cx).frames())
+    })
+}
+
+/// Waits until the pane has read `more` frames past what it had.
+fn wait_for_frames(
+    cx: &mut VisualTestContext,
+    window: &Entity<WorkspaceWindow>,
+    task: &str,
+    more: u64,
+) {
+    let from = frames(cx, window, task);
+    wait_until(cx, window, "frames come", |w, cx| {
+        w.browser_view(task)
+            .is_some_and(|v| v.read(cx).frames() >= from + more)
+    });
+}
+
+/// No frame comes for a second.
+fn assert_no_frame_for_a_second(
+    cx: &mut VisualTestContext,
+    window: &Entity<WorkspaceWindow>,
+    task: &str,
+) {
+    // What was on its way when the pane went is read, or not, at once.
+    cx.run_until_parked();
+    let before = frames(cx, window, task);
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(1) {
+        cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(frames(cx, window, task), before, "no frame while not shown");
+}
+
+fn browser_leaf_of(task: &str) -> String {
+    sh1ft::browser::browser_leaf(task)
+}
+
+#[gpui::test]
+fn open_shows_the_pane_beside_without_focus(cx: &mut TestAppContext) {
+    let (iso, window, cx) = open_with_browsers(cx);
+    let (task, address, requests) = task_with_an_open_browser(cx, &window);
+    let leaf = browser_leaf_of(&task);
+    window.read_with(cx, |w, _| {
+        let tab = w.workspace().selected_tab().unwrap();
+        assert_eq!(tab.visible(), [address.as_str(), leaf.as_str()]);
+        assert_eq!(tab.focused, address, "the caller keeps the focus");
+    });
+    wait_for_frames(cx, &window, &task, 3);
+    // Minimized, a later `open` leaves it on the shelf.
+    window.update_in(cx, |w, window, cx| w.minimize_leaf(&leaf, window, cx));
+    let open = BrowserCommand::Open { url: None };
+    browser_command(cx, &requests, &address, open).expect("open again");
+    window.read_with(cx, |w, _| {
+        let tab = w.workspace().selected_tab().unwrap();
+        assert_eq!(tab.visible(), [address.as_str()]);
+        assert_eq!(w.workspace().shelf_chips(), std::slice::from_ref(&leaf));
+    });
+    cx.dispatch_action(CloseTab);
+    wait_until_ended(cx, &profile_of(&iso, &task));
+}
+
+#[gpui::test]
+fn a_minimized_pane_stops_the_screencast(cx: &mut TestAppContext) {
+    let (iso, window, cx) = open_with_browsers(cx);
+    let (task, _, _requests) = task_with_an_open_browser(cx, &window);
+    let leaf = browser_leaf_of(&task);
+    wait_for_frames(cx, &window, &task, 3);
+    window.update_in(cx, |w, window, cx| w.minimize_leaf(&leaf, window, cx));
+    assert_no_frame_for_a_second(cx, &window, &task);
+    window.update_in(cx, |w, window, cx| w.restore_chip(0, window, cx));
+    wait_for_frames(cx, &window, &task, 3);
+    cx.dispatch_action(CloseTab);
+    wait_until_ended(cx, &profile_of(&iso, &task));
+}
+
+#[gpui::test]
+fn a_task_not_shown_stops_the_screencast(cx: &mut TestAppContext) {
+    let (iso, window, cx) = open_with_browsers(cx);
+    let (task, _, _requests) = task_with_an_open_browser(cx, &window);
+    wait_for_frames(cx, &window, &task, 3);
+    let first = window.read_with(cx, |w, _| w.workspace().selected_tab().unwrap().id);
+    cx.dispatch_action(NewTab);
+    wait_until(cx, &window, "a second task", |w, _| {
+        w.workspace().tabs.len() == 2 && w.workspace().selected_tab().unwrap().id != first
+    });
+    assert_no_frame_for_a_second(cx, &window, &task);
+    window.update_in(cx, |w, window, cx| w.select_tab(first, window, cx));
+    wait_for_frames(cx, &window, &task, 3);
+    // A window in the background still shows its panes.
+    cx.deactivate_window();
+    wait_for_frames(cx, &window, &task, 3);
+    cx.dispatch_action(CloseTab);
+    wait_until_ended(cx, &profile_of(&iso, &task));
+}
+
+#[gpui::test]
+fn closing_the_pane_keeps_the_browser_on_the_shelf(cx: &mut TestAppContext) {
+    let (iso, window, cx) = open_with_browsers(cx);
+    let (task, address, _requests) = task_with_an_open_browser(cx, &window);
+    let leaf = browser_leaf_of(&task);
+    let profile = profile_of(&iso, &task);
+    window.update_in(cx, |w, window, cx| w.close_from_bar(&leaf, window, cx));
+    cx.run_until_parked();
+    window.read_with(cx, |w, _| {
+        let tab = w.workspace().selected_tab().unwrap();
+        assert_eq!(tab.visible(), [address.as_str()]);
+        assert_eq!(w.workspace().shelf_chips(), std::slice::from_ref(&leaf));
+        assert!(!w.close_pending(), "the bar's close asks nothing");
+    });
+    assert!(!processes_on(&profile).is_empty(), "the browser lives");
+    cx.dispatch_action(CloseTab);
+    wait_until_ended(cx, &profile);
+}
+
+#[gpui::test]
+fn the_shelf_keeps_a_chip_for_a_live_browser(cx: &mut TestAppContext) {
+    let (iso, window, cx) = open_with_browsers(cx);
+    let (task, address, requests) = task_with_an_open_browser(cx, &window);
+    let leaf = browser_leaf_of(&task);
+    let profile = profile_of(&iso, &task);
+    window.update_in(cx, |w, window, cx| w.minimize_leaf(&leaf, window, cx));
+    assert_eq!(
+        window.read_with(cx, |w, _| w.workspace().shelf_chips()),
+        std::slice::from_ref(&leaf)
+    );
+    browser_command(cx, &requests, &address, BrowserCommand::Close).expect("close");
+    wait_until(cx, &window, "the chip gone with the browser", |w, _| {
+        w.workspace().shelf_chips().is_empty() && w.browser_view(&task).is_none()
+    });
+    wait_until_ended(cx, &profile);
+}
+
+#[gpui::test]
+fn cmd_w_on_the_pane_asks_then_ends_the_browser(cx: &mut TestAppContext) {
+    let (iso, window, cx) = open_with_browsers(cx);
+    let (task, address, _requests) = task_with_an_open_browser(cx, &window);
+    let leaf = browser_leaf_of(&task);
+    let profile = profile_of(&iso, &task);
+    window.update_in(cx, |w, window, cx| w.select_address(&leaf, window, cx));
+    cx.simulate_keystrokes("cmd-w");
+    assert!(window.read_with(cx, |w, _| w.close_pending()), "it asks");
+    cx.simulate_keystrokes("escape");
+    assert!(!processes_on(&profile).is_empty(), "kept");
+    cx.simulate_keystrokes("cmd-w");
+    cx.simulate_keystrokes("enter");
+    wait_until_ended(cx, &profile);
+    window.read_with(cx, |w, _| {
+        let tab = w.workspace().selected_tab().unwrap();
+        assert_eq!(tab.leaves(), [address.as_str()]);
+    });
+}
+
+#[gpui::test]
+fn only_one_frame_image_lives(cx: &mut TestAppContext) {
+    let (iso, window, cx) = open_with_browsers(cx);
+    let (task, _, _requests) = task_with_an_open_browser(cx, &window);
+    let from = frames(cx, &window, &task);
+    // A debug build decodes a frame in tenths of a second, slower still beside other tests.
+    wait_until(cx, &window, "20 frames painted", |w, cx| {
+        let view = w.browser_view(&task).unwrap().read(cx);
+        assert!(view.live_images() <= 1, "{} images", view.live_images());
+        view.frames() >= from + 20
+    });
+    window.read_with(cx, |w, cx| {
+        assert_eq!(w.browser_view(&task).unwrap().read(cx).live_images(), 1);
+    });
+    cx.dispatch_action(CloseTab);
+    wait_until_ended(cx, &profile_of(&iso, &task));
+}
+
+#[gpui::test]
+fn resizing_the_pane_never_resizes_the_page(cx: &mut TestAppContext) {
+    let (iso, window, cx) = open_with_browsers(cx);
+    let (task, _, _requests) = task_with_an_open_browser(cx, &window);
+    let browser = start_browser(cx, &window, &task);
+    wait_for_frames(cx, &window, &task, 3);
+    assert_eq!(evaluate(&browser, "window.innerWidth"), 1280);
+    cx.simulate_resize(gpui::size(gpui::px(700.), gpui::px(500.)));
+    wait_for_frames(cx, &window, &task, 3);
+    assert_eq!(evaluate(&browser, "window.innerWidth"), 1280);
+    assert_eq!(evaluate(&browser, "window.innerHeight"), 800);
+    cx.dispatch_action(CloseTab);
+    wait_until_ended(cx, &profile_of(&iso, &task));
+}
+
+/// The owner's click and keys reach the page, mapped back through the letterbox, and `cmd-v`
+/// types the clipboard.
+#[gpui::test]
+fn the_owner_clicks_and_types_in_the_page(cx: &mut TestAppContext) {
+    let (iso, window, cx) = open_with_browsers(cx);
+    let (task, _, _requests) = task_with_an_open_browser(cx, &window);
+    let browser = start_browser(cx, &window, &task);
+    wait_for_frames(cx, &window, &task, 3);
+    // The page's area: the history strip under it is not the page.
+    let body = cx.debug_bounds("browser-page").expect("the page's area");
+    let at = |fraction: f32| {
+        gpui::point(
+            body.origin.x + body.size.width / 2.,
+            body.origin.y + body.size.height * fraction,
+        )
+    };
+    cx.simulate_click(at(0.25), gpui::Modifiers::default());
+    wait_for(cx, "the field focused", || {
+        evaluate(&browser, "document.activeElement.id") == "nom"
+    });
+    cx.simulate_keystrokes("a b");
+    cx.update(|_, cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string("Marnegrise".into())));
+    cx.simulate_keystrokes("cmd-v");
+    wait_for(cx, "the text typed", || {
+        evaluate(&browser, "document.getElementById('nom').value") == "abMarnegrise"
+    });
+    cx.simulate_click(at(0.75), gpui::Modifiers::default());
+    wait_for(cx, "the button clicked", || {
+        evaluate(&browser, "document.title") == "clicked"
+    });
+    cx.dispatch_action(CloseTab);
+    wait_until_ended(cx, &profile_of(&iso, &task));
+}
+
+/// The bar's address field and arrows drive the page as the owner, even while the owner has
+/// control and the agents may not.
+#[gpui::test]
+fn the_bar_navigates_as_the_owner(cx: &mut TestAppContext) {
+    let (iso, window, cx) = open_with_browsers(cx);
+    let (task, _, _requests) = task_with_an_open_browser(cx, &window);
+    let browser = start_browser(cx, &window, &task);
+    browser.set_control(sh1ft_browser::Control::Owner);
+    let leaf = browser_leaf_of(&task);
+    window.update_in(cx, |w, window, cx| w.select_address(&leaf, window, cx));
+    window.update_in(cx, |w, window, cx| {
+        w.edit_browser_address(&task, window, cx)
+    });
+    cx.simulate_keystrokes("cmd-backspace");
+    for key in "about:blank".chars() {
+        cx.simulate_keystrokes(&key.to_string());
+    }
+    cx.simulate_keystrokes("enter");
+    wait_for(cx, "the owner's goto", || {
+        evaluate(&browser, "location.href") == "about:blank"
+    });
+    window.update(cx, |w, cx| {
+        w.navigate_browser(&task, sh1ft_browser::Navigation::Back, cx)
+    });
+    wait_for(cx, "back on the animated page", || {
+        evaluate(&browser, "document.title") == "Brumelonde"
+    });
+    cx.dispatch_action(CloseTab);
+    wait_until_ended(cx, &profile_of(&iso, &task));
+}
+
+/// An agent's gesture shows over the pane (its chip, the take control pill) and as a
+/// thumbnail on its task's row; the key and the pill take the page and give it back, and an
+/// agent is refused meanwhile.
+#[gpui::test]
+fn the_overlay_follows_the_agent_and_the_owner(cx: &mut TestAppContext) {
+    let (iso, window, cx) = open_with_browsers(cx);
+    let (task, address, requests) = task_with_an_open_browser(cx, &window);
+    let browser = start_browser(cx, &window, &task);
+    wait_for_frames(cx, &window, &task, 3);
+    let id = window.read_with(cx, |w, _| w.workspace().selected_tab().unwrap().id);
+    // Leaked: GPUI looks a debug selector up by a static name.
+    let thumb: &'static str = Box::leak(format!("browser-thumb-{id}").into_boxed_str());
+    wait_for_thumbnail(cx, thumb);
+    assert!(cx.debug_bounds("browser-history").is_some(), "the strip");
+    let pill = cx
+        .debug_bounds("browser-control")
+        .expect("the take control pill");
+
+    cx.simulate_keystrokes("cmd-alt-enter");
+    assert_eq!(browser.control(), sh1ft_browser::Control::Owner);
+    let refused = browser_command(cx, &requests, &address, BrowserCommand::Reload);
+    assert_eq!(
+        refused.map_err(|e| e.code),
+        Err(sh1ft_api::ErrorCode::OwnerHasControl)
+    );
+    cx.simulate_keystrokes("cmd-alt-enter");
+    assert_eq!(browser.control(), sh1ft_browser::Control::Shared);
+
+    cx.simulate_click(pill.center(), gpui::Modifiers::default());
+    assert_eq!(browser.control(), sh1ft_browser::Control::Owner);
+    cx.dispatch_action(ToggleControl);
+    assert_eq!(browser.control(), sh1ft_browser::Control::Shared);
+    browser_command(cx, &requests, &address, BrowserCommand::Reload).expect("reload");
+    cx.dispatch_action(CloseTab);
+    wait_until_ended(cx, &profile_of(&iso, &task));
+}
+
+/// A task's one thumbnail: replaced by the next one, hidden once its Chromium crashed, gone
+/// from the atlas on the restart and with the browser.
+#[gpui::test]
+fn a_thumbnail_goes_with_its_browser(cx: &mut TestAppContext) {
+    let (iso, window, cx) = open_with_browsers(cx);
+    let (task, address, requests) = task_with_an_open_browser(cx, &window);
+    let browser = start_browser(cx, &window, &task);
+    let id = window.read_with(cx, |w, _| w.workspace().selected_tab().unwrap().id);
+    // Leaked: GPUI looks a debug selector up by a static name.
+    let thumb: &'static str = Box::leak(format!("browser-thumb-{id}").into_boxed_str());
+    wait_for_thumbnail(cx, thumb);
+    let held = |cx: &mut VisualTestContext| {
+        cx.run_until_parked();
+        window.read_with(cx, |w, _| w.thumbnails_held())
+    };
+    assert_eq!(held(cx), 1);
+    browser_command(cx, &requests, &address, BrowserCommand::Reload).expect("reload");
+    wait_until(cx, &window, "a second thumbnail", |w, _| {
+        w.thumbnails_taken() == 2
+    });
+    assert_eq!(held(cx), 1, "the replaced thumbnail left the atlas");
+
+    let killed = std::process::Command::new("kill")
+        .args(["-KILL", &browser.pid().to_string()])
+        .status()
+        .unwrap();
+    assert!(killed.success());
+    wait_for(cx, "the crash seen", || browser.exited());
+    let shown = window.read_with(cx, |w, _| w.thumbnail_shown(&task));
+    assert!(!shown, "a crashed browser's row shows no thumbnail");
+
+    let reload = browser_command(cx, &requests, &address, BrowserCommand::Reload);
+    assert_eq!(reload.expect("reload")["restarted"], true);
+    wait_until(cx, &window, "the new thumbnail", |w, _| {
+        w.thumbnail_shown(&task)
+    });
+    assert_eq!(
+        held(cx),
+        1,
+        "the crashed browser's thumbnail left the atlas"
+    );
+
+    cx.dispatch_action(CloseTab);
+    wait_until_ended(cx, &profile_of(&iso, &task));
+    assert_eq!(held(cx), 0, "the thumbnail left with its browser");
+}
+
+/// Waits until the sidebar row draws the thumbnail `thumb`.
+fn wait_for_thumbnail(cx: &mut VisualTestContext, thumb: &'static str) {
+    let start = Instant::now();
+    while cx.debug_bounds(thumb).is_none() {
+        assert!(start.elapsed() < Duration::from_secs(20), "no thumbnail");
+        cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// A close while the browser still starts, its wait dropped: the browser ends once up.
+#[gpui::test]
+fn a_close_during_a_start_ends_the_browser(cx: &mut TestAppContext) {
+    let (iso, window, cx) = open_with_browsers(cx);
+    cx.dispatch_action(NewTab);
+    wait_until(cx, &window, "a first pane", |w, _| {
+        w.selected_view().is_some()
+    });
+    let task = selected_task(cx, &window);
+    let profile = profile_of(&iso, &task);
+    let out = Arc::new(Mutex::new(None));
+    window.update(cx, |w, cx| {
+        let start = w.browser_for(&task, cx);
+        drop(w.close_browser(&task, cx));
+        let out = out.clone();
+        cx.spawn(async move |_, _| {
+            *out.lock().unwrap() = Some(start.await);
+        })
+        .detach();
+    });
+    wait_for(cx, "the start over", || out.lock().unwrap().is_some());
+    wait_until_ended(cx, &profile);
+    assert_eq!(
+        window.read_with(cx, |w, _| w.workspace().tabs.len()),
+        1,
+        "the task stays"
+    );
+}
+
+/// `cmd-w` over a browser's chip asks, then ends that browser; the mouse gone, `cmd-w` closes
+/// the focused pane again.
+#[gpui::test]
+fn cmd_w_over_a_browser_chip_ends_its_browser(cx: &mut TestAppContext) {
+    let (iso, window, cx) = open_with_browsers(cx);
+    let (task, address, _requests) = task_with_an_open_browser(cx, &window);
+    let leaf = browser_leaf_of(&task);
+    let profile = profile_of(&iso, &task);
+    window.update_in(cx, |w, window, cx| w.minimize_leaf(&leaf, window, cx));
+    cx.run_until_parked();
+    let chip = cx.debug_bounds("shelf-chip-0").expect("the browser's chip");
+    cx.simulate_mouse_move(chip.center(), None, gpui::Modifiers::default());
+    cx.simulate_keystrokes("cmd-w");
+    assert!(window.read_with(cx, |w, _| w.close_pending()), "it asks");
+    cx.simulate_keystrokes("enter");
+    wait_until_ended(cx, &profile);
+    window.read_with(cx, |w, _| {
+        assert!(w.workspace().shelf_chips().is_empty());
+        let tab = w.workspace().selected_tab().unwrap();
+        assert_eq!(tab.leaves(), [address.as_str()], "the terminal stays");
+    });
+}
+
+/// A chip restored under the mouse no longer takes `cmd-w`: the focused pane does. That pane is
+/// the task's last terminal, so the task closes and its browser ends with it; had the chip taken
+/// `cmd-w`, the browser pane would have gone and the terminal stayed.
+#[gpui::test]
+fn cmd_w_after_restoring_a_chip_closes_the_focused_pane(cx: &mut TestAppContext) {
+    let (iso, window, cx) = open_with_browsers(cx);
+    let (task, address, _requests) = task_with_an_open_browser(cx, &window);
+    let leaf = browser_leaf_of(&task);
+    let profile = profile_of(&iso, &task);
+    window.update_in(cx, |w, window, cx| w.minimize_leaf(&leaf, window, cx));
+    cx.run_until_parked();
+    let chip = cx.debug_bounds("shelf-chip-0").expect("the browser's chip");
+    cx.simulate_mouse_move(chip.center(), None, gpui::Modifiers::default());
+    cx.simulate_click(chip.center(), gpui::Modifiers::default());
+    cx.run_until_parked();
+    window.update_in(cx, |w, window, cx| w.select_address(&address, window, cx));
+    cx.simulate_keystrokes("cmd-w");
+    // Whatever the question, a yes to it.
+    cx.simulate_keystrokes("enter");
+    wait_until(cx, &window, "the terminal gone with its task", |w, _| {
+        w.workspace().tab_of(&address).is_none() && w.workspace().tab_by_key(&task).is_none()
+    });
+    wait_until_ended(cx, &profile);
+}
+
+/// `+ Add` > Browser starts the task's browser and shows its pane right of the focused pane,
+/// focused; the owner's address loads and its frames come.
+#[gpui::test]
+fn add_browser_shows_the_tasks_browser_focused(cx: &mut TestAppContext) {
+    let (iso, window, cx) = open_with_browsers(cx);
+    cx.dispatch_action(NewTab);
+    wait_until(cx, &window, "a first pane", |w, _| {
+        w.selected_view().is_some()
+    });
+    let task = selected_task(cx, &window);
+    let address = window.read_with(cx, |w, _| {
+        w.workspace().focused_address().unwrap().to_owned()
+    });
+    cx.dispatch_action(sh1ft::window::AddPane);
+    cx.simulate_keystrokes("b r o w s e r enter");
+    let leaf = browser_leaf_of(&task);
+    window.read_with(cx, |w, _| {
+        let tab = w.workspace().selected_tab().unwrap();
+        assert_eq!(tab.visible(), [address.as_str(), leaf.as_str()]);
+        assert_eq!(tab.focused, leaf);
+    });
+    // A blank page may send no frame: the owner opens one that moves.
+    let browser = start_browser(cx, &window, &task);
+    window.update(cx, |w, cx| {
+        w.navigate_browser(&task, sh1ft_browser::Navigation::Goto(animated_page()), cx)
+    });
+    wait_for(cx, "the owner's page", || {
+        evaluate(&browser, "document.title") == "Brumelonde"
+    });
+    wait_for_frames(cx, &window, &task, 2);
+    let focused = window.update_in(cx, |w, window, cx| {
+        let view = w.browser_view(&task).unwrap().clone();
+        gpui::Focusable::focus_handle(view.read(cx), cx).is_focused(window)
+    });
+    assert!(focused, "the pane takes the keys");
+    cx.dispatch_action(CloseTab);
+    wait_until_ended(cx, &profile_of(&iso, &task));
+}
+
+/// The point at `fraction` of the height of the pane's page area, in its middle.
+fn body_point(cx: &mut VisualTestContext, fraction: f32) -> gpui::Point<gpui::Pixels> {
+    let body = cx.debug_bounds("browser-page").expect("the page's area");
+    gpui::point(
+        body.origin.x + body.size.width / 2.,
+        body.origin.y + body.size.height * fraction,
+    )
+}
+
+/// Whether the pane's address field is open.
+fn address_open(cx: &mut VisualTestContext, window: &Entity<WorkspaceWindow>, task: &str) -> bool {
+    window.read_with(cx, |w, cx| {
+        w.browser_view(task).is_some_and(|v| v.read(cx).address().1)
+    })
+}
+
+/// A click into the page closes the address field: what is typed then, enter included, goes
+/// to the page and never becomes an address.
+#[gpui::test]
+fn a_click_in_the_page_closes_the_address_field(cx: &mut TestAppContext) {
+    let (iso, window, cx) = open_with_browsers(cx);
+    let (task, _, _requests) = task_with_an_open_browser(cx, &window);
+    let browser = start_browser(cx, &window, &task);
+    wait_for_frames(cx, &window, &task, 3);
+    window.update_in(cx, |w, window, cx| {
+        w.edit_browser_address(&task, window, cx)
+    });
+    assert!(address_open(cx, &window, &task));
+    let field = body_point(cx, 0.25);
+    cx.simulate_click(field, gpui::Modifiers::default());
+    assert!(!address_open(cx, &window, &task), "closed by the click");
+    wait_for(cx, "the field focused", || {
+        evaluate(&browser, "document.activeElement.id") == "nom"
+    });
+    cx.simulate_keystrokes("s e c r e t enter");
+    wait_for(cx, "the text typed in the page", || {
+        evaluate(&browser, "document.getElementById('nom').value") == "secret"
+    });
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_millis(500) {
+        cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        evaluate(&browser, "location.href")
+            .as_str()
+            .is_some_and(|u| u.starts_with("data:")),
+        "no navigation to what was typed"
+    );
+    cx.dispatch_action(CloseTab);
+    wait_until_ended(cx, &profile_of(&iso, &task));
+}
+
+/// The address field closes when its pane loses the focus, and when the pane hides.
+#[gpui::test]
+fn the_address_field_closes_on_blur_and_when_hidden(cx: &mut TestAppContext) {
+    let (iso, window, cx) = open_with_browsers(cx);
+    let (task, address, _requests) = task_with_an_open_browser(cx, &window);
+    let leaf = browser_leaf_of(&task);
+    window.update_in(cx, |w, window, cx| {
+        w.edit_browser_address(&task, window, cx)
+    });
+    assert!(address_open(cx, &window, &task));
+    window.update_in(cx, |w, window, cx| w.select_address(&address, window, cx));
+    cx.run_until_parked();
+    assert!(!address_open(cx, &window, &task), "closed on blur");
+    window.update_in(cx, |w, window, cx| {
+        w.edit_browser_address(&task, window, cx)
+    });
+    assert!(address_open(cx, &window, &task));
+    window.update_in(cx, |w, window, cx| w.minimize_leaf(&leaf, window, cx));
+    cx.run_until_parked();
+    assert!(!address_open(cx, &window, &task), "closed when hidden");
+    cx.dispatch_action(CloseTab);
+    wait_until_ended(cx, &profile_of(&iso, &task));
+}
+
+/// `cmd-x` in the page puts the cut text on the system clipboard, as `cmd-c` does.
+#[gpui::test]
+fn cmd_x_in_the_page_fills_the_clipboard(cx: &mut TestAppContext) {
+    let (iso, window, cx) = open_with_browsers(cx);
+    let (task, _, _requests) = task_with_an_open_browser(cx, &window);
+    let browser = start_browser(cx, &window, &task);
+    wait_for_frames(cx, &window, &task, 3);
+    let field = body_point(cx, 0.25);
+    cx.simulate_click(field, gpui::Modifiers::default());
+    wait_for(cx, "the field focused", || {
+        evaluate(&browser, "document.activeElement.id") == "nom"
+    });
+    cx.update(|_, cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string("avant".into())));
+    cx.simulate_keystrokes("V a u l n a i r e");
+    wait_for(cx, "the text typed", || {
+        evaluate(&browser, "document.getElementById('nom').value") == "Vaulnaire"
+    });
+    cx.simulate_keystrokes("cmd-a cmd-x");
+    wait_for(cx, "the field emptied", || {
+        evaluate(&browser, "document.getElementById('nom').value") == ""
+    });
+    let start = Instant::now();
+    loop {
+        cx.run_until_parked();
+        let text = cx.update(|_, cx| cx.read_from_clipboard().and_then(|i| i.text()));
+        if text.as_deref() == Some("Vaulnaire") {
+            break;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "clipboard: {text:?}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    cx.dispatch_action(CloseTab);
+    wait_until_ended(cx, &profile_of(&iso, &task));
+}
+
+/// A static page: it repaints once, when it loads.
+fn static_page() -> String {
+    let html = "<!doctype html><html><head><meta charset='utf-8'><title>Brumelonde</title>\
+        </head><body><h1>Hôtel Brumelonde &amp; Spa</h1></body></html>";
+    let encoded = percent_encoding::utf8_percent_encode(html, percent_encoding::NON_ALPHANUMERIC);
+    format!("data:text/html;charset=utf-8,{encoded}")
+}
+
+/// The pane opens on a blank page, its size changes (the stream restarts), then the agent
+/// loads a static page: its frame and its title still reach the pane.
+#[gpui::test]
+fn a_static_page_after_a_restart_reaches_the_pane(cx: &mut TestAppContext) {
+    let (iso, window, cx) = open_with_browsers(cx);
+    cx.dispatch_action(NewTab);
+    wait_until(cx, &window, "a first pane", |w, _| {
+        w.selected_view().is_some()
+    });
+    let task = selected_task(cx, &window);
+    let address = window.read_with(cx, |w, _| {
+        w.workspace().focused_address().unwrap().to_owned()
+    });
+    let (requests, received) = smol::channel::bounded(1);
+    window.update_in(cx, |w, window, cx| w.listen_api(received, window, cx));
+    let open = BrowserCommand::Open { url: None };
+    browser_command(cx, &requests, &address, open).expect("open");
+    // The blank page's first frames, if any, and the stream's start.
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_millis(800) {
+        cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let small = cx.debug_bounds("browser-body").expect("the pane's body");
+    cx.simulate_resize(gpui::size(gpui::px(900.), gpui::px(600.)));
+    cx.run_until_parked();
+    // The test clock: the restart waits for the size to settle.
+    cx.executor().advance_clock(Duration::from_secs(1));
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_millis(800) {
+        cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let resized = cx.debug_bounds("browser-body").expect("the pane's body");
+    assert_ne!(small.size, resized.size, "the pane's size changed");
+    let before = frames(cx, &window, &task);
+    let goto = BrowserCommand::Goto { url: static_page() };
+    browser_command(cx, &requests, &address, goto).expect("goto");
+    wait_until(cx, &window, "the static page in the pane", |w, cx| {
+        let view = w.browser_view(&task).unwrap().read(cx);
+        view.frames() > before && view.title() == "Brumelonde"
+    });
+    cx.dispatch_action(CloseTab);
+    wait_until_ended(cx, &profile_of(&iso, &task));
 }

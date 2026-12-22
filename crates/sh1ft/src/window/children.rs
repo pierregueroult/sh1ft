@@ -150,7 +150,11 @@ impl WorkspaceWindow {
                     |c, t| async move { c.kill(&t).await.map(|()| Done {}) },
                 );
             }
-            Call::Hello | Call::DiffShow { .. } | Call::DiffGet { .. } | Call::MrOpen { .. } => {
+            Call::Hello
+            | Call::DiffShow { .. }
+            | Call::DiffGet { .. }
+            | Call::MrOpen { .. }
+            | Call::Browser { .. } => {
                 let _ = reply.send(Err(ApiError {
                     code: ErrorCode::BadRequest,
                     message: "not a child call".into(),

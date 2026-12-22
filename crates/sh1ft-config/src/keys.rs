@@ -40,6 +40,7 @@ pub const ACTIONS: &[&str] = &[
     "move_pane_down",
     "move_pane_up",
     "move_pane_right",
+    "toggle_control",
 ];
 
 /// The actions that take a number from 1 to 9: `["goto_tab", 3]`, `["restore_pane", 1]`.

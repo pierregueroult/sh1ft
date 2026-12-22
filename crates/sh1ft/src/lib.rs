@@ -5,6 +5,7 @@ pub mod app;
 pub mod appearance;
 pub mod assets;
 pub mod awake;
+pub mod browser;
 pub mod core;
 pub mod diff;
 mod face;

@@ -3,8 +3,8 @@
 
 use serde::de::DeserializeOwned;
 use sh1ft_api::{
-    ChildInfo, DiffGetResult, DiffShowResult, HelloResult, LsResult, MrOpenResult, ReadResult,
-    Response, RunResult, WaitReply,
+    BrowserCommand, BrowserResult, ChildInfo, DiffGetResult, DiffShowResult, HelloResult, LsResult,
+    MrOpenResult, ReadResult, Response, RunResult, WaitReply,
 };
 
 use crate::args::Command;
@@ -67,7 +67,8 @@ fn text(command: &Command, result: serde_json::Value) -> Result<String, String> 
         | Command::Wait { json: true, .. }
         | Command::Send { json: true, .. }
         | Command::Interrupt { json: true, .. }
-        | Command::Stop { json: true, .. } => Ok(format!("{result}\n")),
+        | Command::Stop { json: true, .. }
+        | Command::Browser { json: true, .. } => Ok(format!("{result}\n")),
         Command::Hello { json: false } => {
             let hello: HelloResult = read(result)?;
             Ok(format!(
@@ -113,9 +114,37 @@ fn text(command: &Command, result: serde_json::Value) -> Result<String, String> 
         Command::Send { child, .. } => Ok(format!("sent to {}\n", one_line(child))),
         Command::Interrupt { child, .. } => Ok(format!("interrupted {}\n", one_line(child))),
         Command::Stop { child, .. } => Ok(format!("stopped {}\n", one_line(child))),
+        Command::Browser {
+            command: BrowserCommand::Close,
+            ..
+        } => Ok("Browser closed\n".to_owned()),
+        Command::Browser { .. } => Ok(page(&read(result)?)),
         // A plain wait is [`render`]'s; `Help` and `Context` never reach the app.
         Command::Wait { .. } | Command::Help | Command::Context { .. } => Ok(String::new()),
     }
+}
+
+/// Where the page is, the file written, a restart, then the dialogs dismissed, a line each:
+/// the URL and the title come from the page, so they never shift or split a line.
+fn page(answer: &BrowserResult) -> String {
+    let mut out = format!(
+        "Page: {} - {}\n",
+        one_line(&answer.url),
+        one_line(&answer.title)
+    );
+    if let Some(file) = &answer.file {
+        out.push_str(&format!("File: {}\n", one_line(&file.to_string_lossy())));
+    }
+    if answer.restarted {
+        out.push_str("Browser restarted (cookies kept, tabs lost)\n");
+    }
+    for message in &answer.dismissed_dialogs {
+        out.push_str(&format!("Dialog dismissed: {}\n", one_line(message)));
+    }
+    if answer.more_dialogs > 0 {
+        out.push_str(&format!("{} more dialogs dismissed\n", answer.more_dialogs));
+    }
+    out
 }
 
 /// A child's address, then its name when it has one.
@@ -422,6 +451,80 @@ mod tests {
         assert_eq!(
             render(&Command::Hello { json: false }, response),
             Err("sh1ft: git failed: [31mhook[0m\nsaid no (git)".to_owned())
+        );
+    }
+
+    fn browser(command: sh1ft_api::BrowserCommand, json: bool) -> Command {
+        Command::Browser {
+            command,
+            intent: None,
+            timeout_ms: None,
+            json,
+        }
+    }
+
+    fn page(file: Option<&str>, restarted: bool) -> serde_json::Value {
+        json!({"url": "http://localhost:3000/chambres", "title": "Brumelonde - Chambres",
+            "file": file, "restarted": restarted, "dismissed_dialogs": [], "more_dialogs": 0})
+    }
+
+    #[test]
+    fn a_browser_answer_prints_page_then_file() {
+        let shot = browser(
+            sh1ft_api::BrowserCommand::Screenshot {
+                full_page: false,
+                filename: None,
+            },
+            false,
+        );
+        let out = render(&shot, ok(page(Some("/run/files/screenshot-1.png"), false)));
+        assert_eq!(
+            out.unwrap().text,
+            "Page: http://localhost:3000/chambres - Brumelonde - Chambres\n\
+             File: /run/files/screenshot-1.png\n"
+        );
+        let goto = browser(sh1ft_api::BrowserCommand::Reload, false);
+        let out = render(&goto, ok(page(None, false)));
+        assert_eq!(
+            out.unwrap().text,
+            "Page: http://localhost:3000/chambres - Brumelonde - Chambres\n"
+        );
+        let raw = render(
+            &browser(sh1ft_api::BrowserCommand::Reload, true),
+            ok(page(None, false)),
+        );
+        let raw: serde_json::Value = raw.unwrap().text.trim_end().parse().unwrap();
+        assert_eq!(raw, page(None, false));
+        let close = browser(sh1ft_api::BrowserCommand::Close, false);
+        assert_eq!(
+            render(&close, ok(json!({}))).unwrap().text,
+            "Browser closed\n"
+        );
+    }
+
+    #[test]
+    fn a_restart_is_said() {
+        let goto = browser(sh1ft_api::BrowserCommand::Goto { url: "x".into() }, false);
+        let out = render(&goto, ok(page(Some("/f.png"), true)));
+        assert_eq!(
+            out.unwrap().text,
+            "Page: http://localhost:3000/chambres - Brumelonde - Chambres\n\
+             File: /f.png\n\
+             Browser restarted (cookies kept, tabs lost)\n"
+        );
+    }
+
+    #[test]
+    fn dismissed_dialogs_are_said_on_one_line_each() {
+        let reload = browser(sh1ft_api::BrowserCommand::Reload, false);
+        let answer = json!({"url": "http://x/", "title": "T\u{1b}[2J\nevil", "file": null,
+            "restarted": false, "dismissed_dialogs": ["Bienvenue\nà l'hôtel"],
+            "more_dialogs": 2});
+        assert_eq!(
+            render(&reload, ok(answer)).unwrap().text,
+            "Page: http://x/ - T[2J evil\n\
+             Dialog dismissed: Bienvenue à l'hôtel\n\
+             2 more dialogs dismissed\n"
         );
     }
 

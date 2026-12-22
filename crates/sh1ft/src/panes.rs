@@ -14,7 +14,11 @@ pub(crate) use motion::{PaneMotion, reduce_motion};
 
 use std::time::Instant;
 
+use sh1ft_browser::Navigation;
+
+use crate::browser::browser_target;
 use crate::diff::diff_target;
+use crate::diff::review::sanitize;
 use crate::layout::{Dir, Rect};
 use crate::motion::Arm;
 use crate::panebar::bar_text;
@@ -548,16 +552,32 @@ fn bar(
 ) -> Div {
     let mut text = bar_text(w.workspace(), leaf, now);
     let diff = diff_target(leaf).and_then(|t| w.diff_view(t));
+    let browser = browser_target(leaf).filter(|t| w.browser_view(t).is_some());
     let mut counts = None;
     if let Some(view) = diff {
         let view = view.read(cx);
         text.sub = view.bar_sub();
         counts = view.bar_counts();
     }
+    let mut editing = false;
+    if let Some(view) = browser.and_then(|t| w.browser_view(t)) {
+        let view = view.read(cx);
+        if !view.title().is_empty() {
+            text.title = sanitize(view.title());
+        }
+        let (address, typing) = view.address();
+        editing = typing;
+        // The field's caret while the owner types an address.
+        text.sub = if typing {
+            format!("{}\u{258f}", sanitize(address))
+        } else {
+            sanitize(address)
+        };
+    }
     let fit = bar_fit(
         width,
         counts.map(|(added, removed)| counts_width(added, removed)),
-        diff.is_some(),
+        diff.is_some() || browser.is_some(),
     );
     // A diff's lines added and removed, in their own colors after the muted line.
     let counts = counts.filter(|_| fit.counts).map(|(added, removed)| {
@@ -611,13 +631,52 @@ fn bar(
                 .on_click(cx.listener(move |w, _, window, cx| w.close_from_bar(&leaf, window, cx))),
         }
     });
+    // Back and forward with the arrows' room, reload when there is room for one more.
+    let reload_fits = fit.room(None) + BAR_BUTTON + BAR_GAP <= width;
+    let page_buttons =
+        browser.filter(|_| fit.arrows).map(|task| {
+            let buttons = [
+                ("back", "icons/arrow-left.svg", Navigation::Back),
+                ("forward", "icons/arrow-right.svg", Navigation::Forward),
+                ("reload", "icons/arrow-clockwise.svg", Navigation::Reload),
+            ];
+            let shown = if reload_fits { 3 } else { 2 };
+            buttons
+                .into_iter()
+                .take(shown)
+                .map(|(id, path, navigation)| {
+                    let task = task.to_owned();
+                    bar_button(id, icon(path, BAR_ICON, c.muted), c).on_click(cx.listener(
+                        move |w, _, _, cx| w.navigate_browser(&task, navigation.clone(), cx),
+                    ))
+                })
+                .collect::<Vec<_>>()
+        });
+    let title = title_block(text.title, text.sub, c);
+    // A click on a browser's title or address opens its address field.
+    let title = match browser {
+        Some(task) => {
+            let task = task.to_owned();
+            title
+                .id("address")
+                .debug_selector(|| "browser-address".into())
+                .when(editing, |t| t.text_color(c.text))
+                .cursor_text()
+                .on_click(cx.listener(move |w, _, window, cx| {
+                    w.edit_browser_address(&task, window, cx);
+                }))
+                .into_any_element()
+        }
+        None => title.into_any_element(),
+    };
     bar_frame(c)
         .when(fit.grip, |bar| {
             bar.child(icon("icons/dots-six-vertical.svg", BAR_ICON, c.muted))
         })
-        .child(title_block(text.title, text.sub, c))
+        .child(title)
         .children(counts)
         .children(arrows.into_iter().flatten())
+        .children(page_buttons.into_iter().flatten())
         .children(controls)
 }
 

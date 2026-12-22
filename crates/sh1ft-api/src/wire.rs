@@ -1,5 +1,6 @@
 use std::fmt;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
@@ -78,6 +79,73 @@ pub enum Call {
     /// Ends the child.
     #[serde(rename = "child.stop")]
     Stop { child: String },
+    /// A command on the browser of the caller's task. `intent` is what the agent is trying to
+    /// do, shown to the owner; `timeout_ms` bounds the wait on the page ([`BROWSER_TIMEOUT_MS`]
+    /// when `None`, at most [`BROWSER_TIMEOUT_MAX_MS`]).
+    #[serde(rename = "browser")]
+    Browser {
+        #[serde(flatten)]
+        command: BrowserCommand,
+        intent: Option<String>,
+        timeout_ms: Option<u64>,
+    },
+}
+
+/// How long a `browser` call waits on its page without `timeout_ms`.
+pub const BROWSER_TIMEOUT_MS: u64 = 10_000;
+/// The longest `timeout_ms` a `browser` call accepts.
+pub const BROWSER_TIMEOUT_MAX_MS: u64 = 600_000;
+/// How long a task's browser may take to come up before a command runs on it, on top of the
+/// command's budget: the end of its previous Chromium (12 s at most), then its start (20 s at
+/// most).
+pub const BROWSER_START: Duration = Duration::from_secs(32);
+/// `open` and `goto` retry a refused connection this long before their own timeout.
+const BROWSER_RETRY: Duration = Duration::from_secs(30);
+
+/// What a `browser` call does, on the caller's task's browser.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "command", rename_all = "snake_case")]
+pub enum BrowserCommand {
+    /// Starts the browser if needed, then goes to `url` when given.
+    Open {
+        url: Option<String>,
+    },
+    /// Goes to `url`, retrying a refused connection, then waits for `load`.
+    Goto {
+        url: String,
+    },
+    Reload,
+    GoBack,
+    GoForward,
+    /// Ends the browser and deletes its profile.
+    Close,
+    /// A PNG of the viewport, or of the whole page; `filename` is absolute, else the file goes
+    /// to the task's files folder.
+    Screenshot {
+        full_page: bool,
+        filename: Option<PathBuf>,
+    },
+    /// The viewport's new size in CSS pixels.
+    Resize {
+        width: u32,
+        height: u32,
+    },
+    /// The reference, printed by the command itself: the app never answers it.
+    Help,
+}
+
+impl BrowserCommand {
+    /// The longest the app works on this command with `timeout_ms`: the timeout, plus the
+    /// retry of a refused connection for `open` and `goto`. A close waits on Chromium, at
+    /// least the default timeout, whatever it is given.
+    pub fn budget(&self, timeout_ms: Option<u64>) -> Duration {
+        let timeout = Duration::from_millis(timeout_ms.unwrap_or(BROWSER_TIMEOUT_MS));
+        match self {
+            BrowserCommand::Open { .. } | BrowserCommand::Goto { .. } => timeout + BROWSER_RETRY,
+            BrowserCommand::Close => timeout.max(Duration::from_millis(BROWSER_TIMEOUT_MS)),
+            _ => timeout,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -137,6 +205,11 @@ pub enum ErrorCode {
     Forge,
     /// The terminal named is not a descendant of the caller (or is unknown).
     NotAChild,
+    /// The owner has taken control of the task's browser: commands that act on the page fail
+    /// at once with this code until it is given back.
+    OwnerHasControl,
+    /// The task's browser ended under the call (its task closed, sh1ft quits, Chromium died).
+    BrowserClosed,
     Internal,
 }
 
@@ -227,6 +300,24 @@ pub struct WaitReply {
     pub state: String,
     pub exit_code: Option<i32>,
     pub output: String,
+}
+
+/// Where the task's page is after a `browser` command.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct BrowserResult {
+    pub url: String,
+    pub title: String,
+    /// The file the command wrote (a screenshot).
+    pub file: Option<PathBuf>,
+    /// The browser was started again on its kept profile since the previous answer.
+    pub restarted: bool,
+    /// The messages of the page dialogs dismissed since the previous answer, at most 16.
+    #[serde(default)]
+    pub dismissed_dialogs: Vec<String>,
+    /// How many more were dismissed beyond those.
+    #[serde(default)]
+    pub more_dialogs: usize,
 }
 
 #[cfg(test)]
@@ -352,6 +443,128 @@ mod tests {
         round_trip(
             Call::Stop { child: "t4".into() },
             r#"{"version":1,"token":"t","method":"child.stop","params":{"child":"t4"}}"#,
+        );
+    }
+
+    #[test]
+    fn browser_close_round_trips() {
+        round_trip(
+            Call::Browser {
+                command: BrowserCommand::Close,
+                intent: None,
+                timeout_ms: None,
+            },
+            r#"{"version":1,"token":"t","method":"browser","params":{"command":"close","intent":null,"timeout_ms":null}}"#,
+        );
+    }
+
+    /// `command` with an intent and a timeout, as `params` (its fields before them).
+    fn browser_round_trip(command: BrowserCommand, params: &str) {
+        let json = format!(
+            r#"{{"version":1,"token":"t","method":"browser","params":{{{params}"intent":"check the rooms","timeout_ms":2500}}}}"#
+        );
+        round_trip(
+            Call::Browser {
+                command,
+                intent: Some("check the rooms".into()),
+                timeout_ms: Some(2500),
+            },
+            &json,
+        );
+    }
+
+    #[test]
+    fn every_browser_command_round_trips() {
+        browser_round_trip(
+            BrowserCommand::Open { url: None },
+            r#""command":"open","url":null,"#,
+        );
+        browser_round_trip(
+            BrowserCommand::Open {
+                url: Some("http://localhost:3000/".into()),
+            },
+            r#""command":"open","url":"http://localhost:3000/","#,
+        );
+        browser_round_trip(
+            BrowserCommand::Goto {
+                url: "http://localhost:3000/login".into(),
+            },
+            r#""command":"goto","url":"http://localhost:3000/login","#,
+        );
+        browser_round_trip(BrowserCommand::Reload, r#""command":"reload","#);
+        browser_round_trip(BrowserCommand::GoBack, r#""command":"go_back","#);
+        browser_round_trip(BrowserCommand::GoForward, r#""command":"go_forward","#);
+        browser_round_trip(BrowserCommand::Close, r#""command":"close","#);
+        browser_round_trip(
+            BrowserCommand::Screenshot {
+                full_page: true,
+                filename: Some("/r/shot.png".into()),
+            },
+            r#""command":"screenshot","full_page":true,"filename":"/r/shot.png","#,
+        );
+        browser_round_trip(
+            BrowserCommand::Screenshot {
+                full_page: false,
+                filename: None,
+            },
+            r#""command":"screenshot","full_page":false,"filename":null,"#,
+        );
+        browser_round_trip(
+            BrowserCommand::Resize {
+                width: 390,
+                height: 844,
+            },
+            r#""command":"resize","width":390,"height":844,"#,
+        );
+        browser_round_trip(BrowserCommand::Help, r#""command":"help","#);
+    }
+
+    #[test]
+    fn browser_codes_and_result_wire_shape() {
+        assert_eq!(
+            serde_json::to_string(&ErrorCode::OwnerHasControl).unwrap(),
+            r#""owner_has_control""#
+        );
+        assert_eq!(
+            serde_json::to_string(&ErrorCode::BrowserClosed).unwrap(),
+            r#""browser_closed""#
+        );
+        let result = BrowserResult {
+            url: "http://localhost:3000/".into(),
+            title: "Brumelonde".into(),
+            file: Some("/r/screenshot-1.png".into()),
+            restarted: true,
+            dismissed_dialogs: vec!["Bienvenue".into()],
+            more_dialogs: 0,
+        };
+        let json = r#"{"url":"http://localhost:3000/","title":"Brumelonde","file":"/r/screenshot-1.png","restarted":true,"dismissed_dialogs":["Bienvenue"],"more_dialogs":0}"#;
+        assert_eq!(serde_json::to_string(&result).unwrap(), json);
+        assert_eq!(serde_json::from_str::<BrowserResult>(json).unwrap(), result);
+        let bare = r#"{"url":"u","title":"t","file":null,"restarted":false}"#;
+        let bare = serde_json::from_str::<BrowserResult>(bare).unwrap();
+        assert!(bare.dismissed_dialogs.is_empty());
+        assert_eq!(bare.more_dialogs, 0);
+    }
+
+    /// `goto` and `open` retry a refused connection for 30 s before their own timeout; `close`
+    /// waits on Chromium whatever the timeout.
+    #[test]
+    fn browser_budget() {
+        let goto = BrowserCommand::Goto { url: "x".into() };
+        assert_eq!(goto.budget(None), Duration::from_secs(40));
+        assert_eq!(goto.budget(Some(2000)), Duration::from_secs(32));
+        assert_eq!(
+            BrowserCommand::Open { url: None }.budget(None),
+            Duration::from_secs(40)
+        );
+        assert_eq!(BrowserCommand::Reload.budget(None), Duration::from_secs(10));
+        assert_eq!(
+            BrowserCommand::Reload.budget(Some(1500)),
+            Duration::from_millis(1500)
+        );
+        assert_eq!(
+            BrowserCommand::Close.budget(Some(1)),
+            Duration::from_secs(10)
         );
     }
 

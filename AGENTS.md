@@ -65,13 +65,14 @@ update it in the same change when a fact changes.
 
 - `docs/architecture/overview.md` - processes, layers, how they talk
 - `docs/architecture/decisions/` - numbered decisions (vendoring, protocol, single .dmg, macOS first,
-  quitting stops the terminals, managed agent hooks)
+  quitting stops the terminals, managed agent hooks, drives its own Chromium)
 - `docs/integrations/herdr-core/protocol.md` - wire format, methods, reattach, keyboard
 - `docs/integrations/herdr-core/lifecycle.md` - binary, paths, isolation, launchd, updates, local API
 - `docs/integrations/libghostty-vt.md` - API, thread safety, Zig 0.15 constraint
 - `docs/integrations/gpui.md` - which GPUI and why
 - `docs/integrations/agents.md` - agent status through OSC 7501, per agent, the `sh1ft` command, the context hook, hooks and the tty
 - `docs/integrations/config.md` - config files, layering, keys, keyboard modes, copy mode
+- `docs/integrations/browser.md` - the task browser: Chromium on a pipe, profiles, lifecycle, certificates, moving the pin
 - `docs/integrations/forge.md` - GitLab merge requests (`mr.open`), token storage, glab reuse
 - `docs/superpowers/specs/` - approved designs, one per milestone
 - `docs/build/toolchain.md` - Rust, the two Zig versions, build commands

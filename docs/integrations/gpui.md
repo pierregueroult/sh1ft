@@ -229,6 +229,19 @@ Not covered yet: IME, grapheme clusters under mode 2027.
   it is open (`topbar::chips`): its name, else its agent's provider, else its program; the
   waiting dot only when blocked; a failed command adds a `danger` dot and its name in `danger`.
 
+## Browser pane (`crates/sh1ft/src/browser/`)
+
+- The pane paints the screencast's JPEG as one image (`image` 0.25, JPEG only, decoded on a
+  background thread). **One image alive**: each replaced image goes through `cx.drop_image` once
+  the next is painted; without it the client grows about 149 MiB a second.
+- A frame counts as drawn, and is acknowledged, once its image is in the scene GPUI presents
+  (a paint-time marker after the image); `on_next_frame` alone runs before `draw` and reads
+  7 to 14 ms early.
+- A hidden window stops GPUI's display link, so nothing paints and the stream stalls by itself
+  ([browser](browser.md#viewport-and-screencast)).
+- The control pill takes a click as well as `cmd-alt-enter`; its clicks are the owner's, never
+  the page's.
+
 ## Motion (`motion.rs`, `panes/motion.rs`, `panes/drag.rs`, `sidebar.rs`)
 
 GPUI 0.2.2 has `with_animation`, a one-shot keyed on an element id, but nothing that eases a

@@ -28,7 +28,7 @@ const PIP: f32 = 11.;
 const PIP_TEXT: f32 = 8.;
 
 /// `face` in a square `side` wide, its corners rounded by `radius` (half the side: a disc).
-pub(super) fn face(face: Face, side: f32, radius: f32, c: &Chrome) -> Div {
+pub(crate) fn face(face: Face, side: f32, radius: f32, c: &Chrome) -> Div {
     let head = c.face_heads[face.head as usize];
     let ink = c.face_ink;
     div()

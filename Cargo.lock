@@ -850,6 +850,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "chromium-pipe"
+version = "0.0.0"
+dependencies = [
+ "gpui",
+ "image",
+ "libc",
+ "serde_json",
+ "smol",
+]
+
+[[package]]
 name = "cipher"
 version = "0.4.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5053,6 +5064,7 @@ dependencies = [
  "serde_json",
  "sh1ft-agents",
  "sh1ft-api",
+ "sh1ft-browser",
  "sh1ft-config",
  "sh1ft-forge",
  "sh1ft-git",
@@ -5081,6 +5093,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "sh1ft-browser"
+version = "0.0.0"
+dependencies = [
+ "libc",
+ "serde",
+ "serde_json",
+ "smol",
+]
+
+[[package]]
 name = "sh1ft-cli"
 version = "0.0.0"
 dependencies = [
@@ -5090,6 +5112,7 @@ dependencies = [
  "serde_json",
  "sh1ft",
  "sh1ft-api",
+ "sh1ft-browser",
  "sh1ft-forge",
  "smol",
  "tempfile",

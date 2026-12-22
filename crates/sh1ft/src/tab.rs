@@ -20,6 +20,9 @@ pub struct Shelved {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Tab {
     pub id: u64,
+    /// 16 lower-case hex characters, given at creation and kept in `ui.json`: unlike `id`, it
+    /// survives a relaunch, so it can name the task's browser profile.
+    pub key: String,
     /// `cmd-<number>` selects it; 0 for none.
     pub number: u8,
     pub layout: Layout,
@@ -157,6 +160,7 @@ mod tests {
     fn tab(layout: Layout, focused: &str) -> Tab {
         Tab {
             id: 1,
+            key: "0123456789abcdef".into(),
             number: 1,
             layout,
             focused: focused.into(),

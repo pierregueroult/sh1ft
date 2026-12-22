@@ -96,7 +96,8 @@ applies nothing; the other files still apply.
 `new_tab`, `close_pane`, `close_tab`, `split_right`, `split_down`, `focus_left|down|up|right`,
 `resize_left|down|up|right`, `move_pane_left|down|up|right`, `zoom`, `next_tab`, `prev_tab`, `copy_mode`, `search`, `palette`,
 `copy`, `paste`, `reload_config`, `open_config`, `open_keymap`, `settings`, `quit`,
-`next_waiting`, `keep_awake`, `show_diff`, `add_pane`, `minimize_pane`, `toggle_sidebar`;
+`next_waiting`, `keep_awake`, `show_diff`, `add_pane`, `minimize_pane`, `toggle_sidebar`,
+`toggle_control`;
 `["goto_tab", N]` (the task numbered N, 1 to 9), `["restore_pane", N]` (the Nth chip of the
 shelf, 1 to 9) and `["send_text", "..."]` (JSON escapes).
 
@@ -227,6 +228,7 @@ ignored but kept. The saved side is read before the first frame.
 | `cmd-shift-m` | minimize the focused pane to the shelf |
 | `cmd-alt-1` .. `cmd-alt-9` | bring back the shelf's 1st .. 9th chip |
 | `cmd-b` | hide or show the sidebar (`Toggle sidebar` in the palette) |
+| `cmd-alt-enter` | take the selected task's browser page from the agents, or give it back (`toggle_control`); the spec's `cmd-shift-enter` is `zoom` |
 
 `keep_awake` has no default key: the top bar's cup and the palette cycle it. `show_diff` has
 none either: the palette ("Show diff"), `sh1ft diff` in a pane and the "diff" control on a

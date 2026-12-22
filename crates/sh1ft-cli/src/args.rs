@@ -1,4 +1,8 @@
-//! The command line: `sh1ft <command> [options]`, see [`USAGE`].
+//! The command line: `sh1ft <command> [options]`, see [`USAGE`] and [`BROWSER_USAGE`].
+
+use std::path::{Path, PathBuf};
+
+use sh1ft_api::{BROWSER_TIMEOUT_MAX_MS, BrowserCommand};
 
 /// What the command line asks for. `json` prints the raw result. `child` is a child terminal's
 /// address (`t4`) or name, as the app resolves it.
@@ -57,6 +61,13 @@ pub enum Command {
         child: String,
         json: bool,
     },
+    /// A command on this pane's task's browser; `Help` is printed without the app.
+    Browser {
+        command: BrowserCommand,
+        intent: Option<String>,
+        timeout_ms: Option<u64>,
+        json: bool,
+    },
     Help,
 }
 
@@ -85,10 +96,43 @@ commands:
   interrupt <child>          stop a child's current turn
   stop <child>               end a child
   context [--agent A]        what agents in sh1ft should know (run by their hooks)
+  browser <command>          drive this task's browser: 'sh1ft browser help' lists the commands
   help                       this text
 
 <child> is an address (t4) or the name given to run
 every command but context takes --json to print the raw result
+";
+
+/// The text `sh1ft browser help` prints, without calling the app.
+pub const BROWSER_USAGE: &str = "\
+usage: sh1ft browser <command> [options]
+
+Drives the headless browser of this pane's task: one per task, shared by its panes, started by
+the first command and ended when the task closes.
+
+commands:
+  open [url]                 start the browser if needed, then go to url
+  goto <url>                 go to url: a refused connection is retried for 30 s (a dev server
+                             still starting), then the command waits for the page to load
+  reload                     reload the page
+  go-back                    go back one page in the history
+  go-forward                 go forward one page in the history
+  screenshot [--full-page] [--filename F]
+                             a PNG of the viewport, or of the whole page; without --filename
+                             it goes to the task's files folder, outside the repository;
+                             a file already at --filename is overwritten
+  resize <width> <height>    the viewport's size in CSS pixels (1280 800 to start)
+  close                      end the browser and delete its profile
+  help                       this text
+
+every command takes:
+  --intent \"<sentence>\"      what you are trying to do, shown to the owner over the page
+  --timeout <ms>             how long to wait on the page (10000; open and goto add 30 s)
+  --json                     print the raw result
+
+It prints 'Page: <url> - <title>', then 'File: <path>' when it wrote a file. It exits 0 on
+success, 1 with the reason on stderr: owner_has_control while the owner has taken control
+(screenshots still work), browser_closed when the browser ended under the command.
 ";
 
 /// How many lines of history `read` asks for without `--lines`.
@@ -179,6 +223,7 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
         Some("send") => Verb::Send,
         Some("interrupt") => Verb::Interrupt,
         Some("stop") => Verb::Stop,
+        Some("browser") => return browser(rest),
         Some(other) => return Err(format!("unknown command '{other}'")),
     };
     let mut options = Options::default();
@@ -301,6 +346,166 @@ fn command_of(verb: Verb, options: Options) -> Result<Command, String> {
             json,
         },
     })
+}
+
+/// The browser's commands, by the word that names them.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BrowserVerb {
+    Open,
+    Goto,
+    Reload,
+    GoBack,
+    GoForward,
+    Close,
+    Screenshot,
+    Resize,
+}
+
+impl BrowserVerb {
+    fn of(word: &str) -> Option<BrowserVerb> {
+        Some(match word {
+            "open" => BrowserVerb::Open,
+            "goto" => BrowserVerb::Goto,
+            "reload" => BrowserVerb::Reload,
+            "go-back" => BrowserVerb::GoBack,
+            "go-forward" => BrowserVerb::GoForward,
+            "close" => BrowserVerb::Close,
+            "screenshot" => BrowserVerb::Screenshot,
+            "resize" => BrowserVerb::Resize,
+            _ => return None,
+        })
+    }
+
+    /// The words it takes besides options: `(required, optional)`.
+    fn operands(self) -> (&'static [&'static str], &'static [&'static str]) {
+        match self {
+            BrowserVerb::Open => (&[], &["url"]),
+            BrowserVerb::Goto => (&["url"], &[]),
+            BrowserVerb::Resize => (&["width", "height"], &[]),
+            _ => (&[], &[]),
+        }
+    }
+}
+
+/// The options of a browser command seen so far.
+#[derive(Default)]
+struct BrowserOptions {
+    json: bool,
+    intent: Option<String>,
+    timeout: Option<String>,
+    full_page: bool,
+    filename: Option<String>,
+    operands: Vec<String>,
+}
+
+/// `sh1ft browser <command> [options]`, the words after `browser`.
+fn browser<'a>(mut rest: impl Iterator<Item = &'a str>) -> Result<Command, String> {
+    let help = || Command::Browser {
+        command: BrowserCommand::Help,
+        intent: None,
+        timeout_ms: None,
+        json: false,
+    };
+    let verb = match rest.next() {
+        Some("help" | "--help" | "-h") => return Ok(help()),
+        Some(word) if !word.starts_with('-') => BrowserVerb::of(word)
+            .ok_or_else(|| format!("unknown browser command '{word}': try 'sh1ft browser help'"))?,
+        _ => return Err("browser needs a command: try 'sh1ft browser help'".to_owned()),
+    };
+    let mut options = BrowserOptions::default();
+    while let Some(arg) = rest.next() {
+        if matches!(arg, "--help" | "-h") {
+            return Ok(help());
+        }
+        if arg == "--" {
+            options.operands.extend(rest.by_ref().map(str::to_owned));
+            break;
+        }
+        let Some(flag) = arg.strip_prefix("--") else {
+            options.operands.push(arg.to_owned());
+            continue;
+        };
+        let (name, inline) = match flag.split_once('=') {
+            Some((name, value)) => (name, Some(value)),
+            None => (flag, None),
+        };
+        match (verb, name) {
+            (_, "json") => switch(&mut options.json, arg, inline)?,
+            (_, "intent") => value(&mut options.intent, name, inline, &mut rest)?,
+            (_, "timeout") => value(&mut options.timeout, name, inline, &mut rest)?,
+            (BrowserVerb::Screenshot, "full-page") => {
+                switch(&mut options.full_page, arg, inline)?;
+            }
+            (BrowserVerb::Screenshot, "filename") => {
+                value(&mut options.filename, name, inline, &mut rest)?;
+            }
+            _ => return Err(format!("unknown option '--{name}'")),
+        }
+    }
+    browser_command(verb, options)
+}
+
+/// The browser command once every argument is read.
+fn browser_command(verb: BrowserVerb, options: BrowserOptions) -> Result<Command, String> {
+    let (required, optional) = verb.operands();
+    if let Some(stray) = options.operands.get(required.len() + optional.len()) {
+        return Err(format!("unexpected argument '{stray}'"));
+    }
+    if let Some(missing) = required.get(options.operands.len()) {
+        return Err(format!("browser needs a {missing}"));
+    }
+    let timeout_ms = options.timeout.as_deref().map(timeout).transpose()?;
+    let mut operands = options.operands.into_iter();
+    let command = match verb {
+        BrowserVerb::Open => BrowserCommand::Open {
+            url: operands.next(),
+        },
+        BrowserVerb::Goto => BrowserCommand::Goto {
+            url: operands.next().unwrap_or_default(),
+        },
+        BrowserVerb::Reload => BrowserCommand::Reload,
+        BrowserVerb::GoBack => BrowserCommand::GoBack,
+        BrowserVerb::GoForward => BrowserCommand::GoForward,
+        BrowserVerb::Close => BrowserCommand::Close,
+        BrowserVerb::Screenshot => BrowserCommand::Screenshot {
+            full_page: options.full_page,
+            filename: options.filename.as_deref().map(absolute).transpose()?,
+        },
+        BrowserVerb::Resize => BrowserCommand::Resize {
+            width: pixels("width", operands.next().as_deref())?,
+            height: pixels("height", operands.next().as_deref())?,
+        },
+    };
+    Ok(Command::Browser {
+        command,
+        intent: options.intent,
+        timeout_ms,
+        json: options.json,
+    })
+}
+
+/// `--timeout`, in milliseconds, from 1 to [`BROWSER_TIMEOUT_MAX_MS`].
+fn timeout(given: &str) -> Result<u64, String> {
+    match given.parse::<u64>() {
+        Ok(ms) if (1..=BROWSER_TIMEOUT_MAX_MS).contains(&ms) => Ok(ms),
+        _ => Err(format!(
+            "'--timeout' takes milliseconds from 1 to {BROWSER_TIMEOUT_MAX_MS}, not '{given}'"
+        )),
+    }
+}
+
+/// A size in CSS pixels, a whole number.
+fn pixels(what: &str, given: Option<&str>) -> Result<u32, String> {
+    let given = given.unwrap_or_default();
+    given
+        .parse()
+        .map_err(|_| format!("the {what} is a whole number of pixels, not '{given}'"))
+}
+
+/// `path` against the current folder, as the app needs it.
+fn absolute(path: &str) -> Result<PathBuf, String> {
+    std::path::absolute(Path::new(path))
+        .map_err(|e| format!("cannot resolve '{path}' against the current folder: {e}"))
 }
 
 /// `--lines`, a whole number, or the default.
@@ -553,6 +758,188 @@ mod tests {
                 "{command}"
             );
         }
+    }
+
+    fn browser(command: BrowserCommand) -> Command {
+        Command::Browser {
+            command,
+            intent: None,
+            timeout_ms: None,
+            json: false,
+        }
+    }
+
+    #[test]
+    fn browser_goto_takes_a_url() {
+        let url = "http://localhost:3000/chambres";
+        assert_eq!(
+            parsed(&["browser", "goto", url]),
+            Ok(browser(BrowserCommand::Goto { url: url.into() }))
+        );
+        assert!(parsed(&["browser", "goto"]).unwrap_err().contains("url"));
+        assert!(parsed(&["browser", "goto", url, url]).is_err(), "one url");
+        assert_eq!(
+            parsed(&["browser", "open"]),
+            Ok(browser(BrowserCommand::Open { url: None }))
+        );
+        assert_eq!(
+            parsed(&["browser", "open", url]),
+            Ok(browser(BrowserCommand::Open {
+                url: Some(url.into())
+            }))
+        );
+        assert_eq!(
+            parsed(&["browser", "go-back"]),
+            Ok(browser(BrowserCommand::GoBack))
+        );
+        assert_eq!(
+            parsed(&["browser", "go-forward"]),
+            Ok(browser(BrowserCommand::GoForward))
+        );
+        assert_eq!(
+            parsed(&["browser", "reload"]),
+            Ok(browser(BrowserCommand::Reload))
+        );
+        assert_eq!(
+            parsed(&["browser", "close"]),
+            Ok(browser(BrowserCommand::Close))
+        );
+        assert_eq!(
+            parsed(&["browser", "resize", "390", "844"]),
+            Ok(browser(BrowserCommand::Resize {
+                width: 390,
+                height: 844
+            }))
+        );
+        assert!(parsed(&["browser", "resize", "390"]).is_err());
+        assert!(parsed(&["browser", "resize", "wide", "844"]).is_err());
+        assert!(parsed(&["browser", "reload", "now"]).is_err(), "no operand");
+        assert!(
+            parsed(&["browser", "click", "e31"])
+                .unwrap_err()
+                .contains("click")
+        );
+    }
+
+    #[test]
+    fn browser_screenshot_flags() {
+        let cwd = std::env::current_dir().unwrap();
+        assert_eq!(
+            parsed(&[
+                "browser",
+                "screenshot",
+                "--full-page",
+                "--filename",
+                "shot.png"
+            ]),
+            Ok(browser(BrowserCommand::Screenshot {
+                full_page: true,
+                filename: Some(cwd.join("shot.png")),
+            }))
+        );
+        assert_eq!(
+            parsed(&["browser", "screenshot", "--filename=/r/shot.png"]),
+            Ok(browser(BrowserCommand::Screenshot {
+                full_page: false,
+                filename: Some("/r/shot.png".into()),
+            }))
+        );
+        assert_eq!(
+            parsed(&["browser", "screenshot"]),
+            Ok(browser(BrowserCommand::Screenshot {
+                full_page: false,
+                filename: None,
+            }))
+        );
+        assert!(
+            parsed(&["browser", "goto", "x", "--full-page"]).is_err(),
+            "--full-page is screenshot's"
+        );
+        assert!(parsed(&["browser", "screenshot", "--filename"]).is_err());
+    }
+
+    #[test]
+    fn intent_and_timeout_parse_on_every_command() {
+        let lines: [&[&str]; 8] = [
+            &["open"],
+            &["goto", "http://localhost:3000/"],
+            &["reload"],
+            &["go-back"],
+            &["go-forward"],
+            &["close"],
+            &["screenshot"],
+            &["resize", "800", "600"],
+        ];
+        for line in lines {
+            let mut args = vec!["browser"];
+            args.extend_from_slice(line);
+            args.extend([
+                "--intent",
+                "valide avec le compte démo",
+                "--timeout=2500",
+                "--json",
+            ]);
+            let Ok(Command::Browser {
+                intent,
+                timeout_ms,
+                json,
+                ..
+            }) = parsed(&args)
+            else {
+                panic!("{line:?} did not parse");
+            };
+            assert_eq!(
+                intent.as_deref(),
+                Some("valide avec le compte démo"),
+                "{line:?}"
+            );
+            assert_eq!(timeout_ms, Some(2500), "{line:?}");
+            assert!(json, "{line:?}");
+        }
+        assert!(parsed(&["browser", "reload", "--timeout", "soon"]).is_err());
+        assert!(parsed(&["browser", "reload", "--timeout", "0"]).is_err());
+        assert!(parsed(&["browser", "reload", "--timeout", "600001"]).is_err());
+        assert!(parsed(&["browser", "reload", "--intent"]).is_err());
+        assert!(
+            parsed(&["diff", "--intent", "x"]).is_err(),
+            "--intent is the browser's"
+        );
+    }
+
+    #[test]
+    fn browser_without_command_is_a_usage_error() {
+        assert!(parsed(&["browser"]).unwrap_err().contains("browser help"));
+        assert!(parsed(&["browser", "--json"]).is_err());
+    }
+
+    #[test]
+    fn browser_help_is_the_browser_reference() {
+        assert_eq!(
+            parsed(&["browser", "help"]),
+            Ok(browser(BrowserCommand::Help))
+        );
+        assert_eq!(
+            parsed(&["browser", "goto", "--help"]),
+            Ok(browser(BrowserCommand::Help))
+        );
+        for command in [
+            "open",
+            "goto",
+            "reload",
+            "go-back",
+            "go-forward",
+            "close",
+            "screenshot",
+            "resize",
+        ] {
+            assert!(
+                BROWSER_USAGE
+                    .lines()
+                    .any(|l| l.trim_start().starts_with(command)),
+                "{command}"
+            );
+        }
+        assert!(USAGE.lines().any(|l| l.trim_start().starts_with("browser")));
     }
 
     #[test]

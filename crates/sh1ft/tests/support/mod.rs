@@ -72,6 +72,13 @@ impl Isolated {
 
 impl Drop for Isolated {
     fn drop(&mut self) {
+        // A test that failed halfway may leave a browser on a profile in this folder: only
+        // processes this test started name it.
+        let _ = std::process::Command::new("pkill")
+            .arg("-KILL")
+            .arg("-f")
+            .arg(self.dir.path())
+            .output();
         let _ = std::process::Command::new(hc_bin())
             .args(["server", "stop"])
             .env_clear()
@@ -94,4 +101,36 @@ impl Isolated {
             .output()
             .unwrap()
     }
+}
+
+/// `SH1FT_CHROMIUM`, else the release `cargo xtask chromium` unpacked for the pinned tag.
+pub fn chromium() -> PathBuf {
+    if let Some(path) = std::env::var_os("SH1FT_CHROMIUM") {
+        return PathBuf::from(path);
+    }
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let pin = std::fs::read_to_string(root.join("xtask/chromium.toml")).unwrap();
+    let tag = pin
+        .lines()
+        .find_map(|line| line.strip_prefix("tag = \"")?.strip_suffix('"'))
+        .expect("a tag line in xtask/chromium.toml");
+    let exe = root.join(format!(
+        "target/chromium/{tag}/Chromium.app/Contents/MacOS/Chromium"
+    ));
+    assert!(
+        exe.is_file(),
+        "no Chromium at {}: run cargo xtask chromium",
+        exe.display()
+    );
+    exe
+}
+
+/// Pids whose command line names `dir`: the Chromium processes on a profile.
+pub fn processes_on(dir: &Path) -> String {
+    let out = std::process::Command::new("pgrep")
+        .arg("-f")
+        .arg(dir)
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&out.stdout).trim().to_owned()
 }

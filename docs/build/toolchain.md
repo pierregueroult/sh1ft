@@ -23,13 +23,45 @@ PATH="$(brew --prefix zig@0.15)/bin:$PATH" cargo build
 # Finds Zig 0.16 through Homebrew itself; returns at once when the binary is already there.
 cargo xtask core
 
-# target/sh1ft.app: release client (Zig 0.15 found through Homebrew) plus the core as a helper
-# app, both Info.plist checked with plutil. Layout in decision 0003.
+# The pinned ungoogled-chromium (xtask/chromium.toml) into target/chromium/<tag>/Chromium.app.
+# Downloads about 157 MB the first time; returns at once when the app and its stamp are there.
+cargo xtask chromium
+
+# target/sh1ft.app: release client (Zig 0.15 found through Homebrew) plus the core and Chromium
+# as helper apps, both sh1ft Info.plist checked with plutil. Layout in decision 0003. Not signed.
 cargo xtask bundle
 
-# target/sh1ft.dmg (UDZO) holding sh1ft.app; runs bundle first.
+# target/sh1ft.dmg (UDZO) holding sh1ft.app; runs bundle first, then signs the bundle ad hoc,
+# inside-out, and checks it with `codesign --verify --deep --strict`.
 cargo xtask dmg
 ```
+
+`cargo xtask chromium` reads `tag`, `url`, `sha256`, `upstream_checksum` and `team_id` from
+`xtask/chromium.toml` (the two sums must be equal), downloads the asset with `curl -fL` (https
+only, redirects included) to `target/chromium/<tag>/chromium.dmg`, and refuses it unless
+`shasum -a 256` gives the pinned sum. It mounts the dmg read-only (always detached, on error too;
+a mount left by an interrupted run is detached first), copies `Chromium.app` into a scratch
+folder, runs `xattr -cr`, then `codesign --verify --deep --strict -R=<requirement>`: the upstream
+signature must still hold and chain to a Developer ID Application certificate of `team_id`. It
+then moves the app into place and writes `Chromium.app.sha256` last: an app without its stamp is
+unpacked again. Moving the pin is its own change: see "The pinned release and how to move it" in
+the [embedded browser design](../superpowers/specs/2026-12-18-embedded-browser-design.md).
+From the engine work onward, debug builds of the client take the Chromium executable from
+`SH1FT_CHROMIUM` instead of the bundle (as `SH1FT_HC_BIN` for the core); release builds always
+use the bundled one.
+
+`crates/sh1ft/resources/chromium/LICENSE` (shipped as `Resources/chromium/LICENSE`) holds
+Chromium's and ungoogled-chromium-macos's licenses at the pinned tags; the third-party credits ship
+inside the binary at `chrome://credits`, and moving the pin means refreshing this file.
+
+`cargo xtask dmg` signs ad hoc, inside-out: Chromium's libraries, helper tools, helper apps, its
+framework and `Chromium.app`, with the hardened runtime (`--options runtime,kill`), Chromium's own
+entitlements (the app's `app-entitlements.plist`; `allow-jit` on the Renderer and GPU helpers and
+their Aperitif twins; none on the rest) plus `disable-library-validation` on every component, and
+no `restrict` flag ([spike 03](../spikes/03-chromium-pipe.md): an ad-hoc copy signed as
+`parts.py` does cannot load its own framework). The plists are written to
+`target/chromium/entitlements/`. Then `Helpers/bin/sh1ft-cli`, `Herdr Core.app` and `sh1ft.app`
+itself, without options.
 
 `hdiutil create` and `attach` print a deprecation warning in favor of `diskutil image`; they still
 work on macOS 27.

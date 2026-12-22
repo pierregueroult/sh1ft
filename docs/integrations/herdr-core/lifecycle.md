@@ -166,6 +166,12 @@ and others read `XDG_CONFIG_HOME`: to check before setting them.
   `sh1ft run --wait`) that sees the child's program end prints its screen and exits with the
   child's code instead (non-zero clamped to 1-255, 1 without a code, as after a signal); a child
   that stopped working without ending exits 0; with `--json` it always exits 0.
+- `sh1ft browser <command>` (`browser`, with `command`, `intent` and `timeout_ms`) drives the
+  pane's task's browser; `sh1ft browser help`
+  prints the commands without the app. Every command takes `--intent`, `--timeout` (milliseconds,
+  10000 by default, `open` and `goto` add 30 s) and `--json`. It prints `Page: <url> - <title>`,
+  then `File: <path>` when it wrote a file. Exit 1 carries the reason, for example
+  `owner_has_control` or `browser_closed` ([browser](../browser.md)).
 - A test that is killed (a hung mutation run) skips its `Drop` and leaves its isolated core
   running under `/tmp/hc*`: stop it with that folder's `HC_SOCKET`, `HC_SESSION` (the name under
   `state/herdr-core/`) and `XDG_STATE_HOME`, then `herdr-core server stop`.

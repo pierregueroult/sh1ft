@@ -1,5 +1,6 @@
 //! The main window: the native tab list on the left, the selected terminal in the center.
 
+pub(crate) mod browsers;
 mod children;
 mod forge;
 mod launcher;
@@ -26,6 +27,8 @@ use crate::api::server::ServerHandle;
 use crate::api::shell_env::ShellEnv;
 use crate::api::tokens::{ApiTokens, Issued};
 use crate::appearance::ConfigState;
+use crate::browser::browser_target;
+use crate::browser::view::BrowserView;
 use crate::core::{
     CorePaths, STOP_TIMEOUT, ensure_core, mark_clean_quit, run_dir, stop_everything,
 };
@@ -96,6 +99,7 @@ actions!(
         AddPane,
         MinimizePane,
         ToggleSidebar,
+        ToggleControl,
     ]
 );
 
@@ -230,6 +234,18 @@ pub struct WorkspaceWindow {
     mr_offer: Option<diff::mr::Offer>,
     /// The notice over the panes: a merge request's URL, or something said once.
     banner: Option<diff::mr::Banner>,
+    /// Each task's browser, by task key.
+    browsers: HashMap<String, browsers::BrowserSlot>,
+    /// The browser panes in a tab, by task key, and their events.
+    browser_views: HashMap<String, (Entity<BrowserView>, gpui::Subscription)>,
+    /// The tasks whose browser pane is shown.
+    browsers_shown: HashSet<String>,
+    /// The browser chip under the mouse: `cmd-w` closes its browser.
+    hovered_chip: Option<String>,
+    /// This window, for the work that ends outside of its updates.
+    handle: gpui::AnyWindowHandle,
+    /// The browsers' starts and ends under way, and the launch's sweep of their folders.
+    browser_work: browsers::BrowserWork,
 }
 
 /// What a close held for the user's answer closes once confirmed.
@@ -240,6 +256,8 @@ enum HeldClose {
     Tab(Vec<String>),
     /// A child terminal the owner stops for good.
     Child(String),
+    /// The browser of the task with this key, ended with its pane.
+    Browser(String),
 }
 
 impl HeldClose {
@@ -252,6 +270,7 @@ impl HeldClose {
     fn accept_label(&self) -> &'static str {
         match self {
             HeldClose::Child(_) => "Stop  ⏎",
+            HeldClose::Browser(_) => "Close  ⏎",
             HeldClose::Diff(_) | HeldClose::Tab(_) => "Discard  ⏎",
         }
     }
@@ -402,6 +421,8 @@ impl WorkspaceWindow {
         let viewport = viewport_width(window);
         let width = shown_width(&workspace.sidebar, viewport);
         let center = center_of(window, width);
+        let run = settings.core.as_ref().map(|core| run_dir(&core.paths));
+        let browser_work = browsers::BrowserWork::at_launch(&workspace, run, cx);
         WorkspaceWindow {
             client,
             workspace,
@@ -445,6 +466,12 @@ impl WorkspaceWindow {
             close_confirm: None,
             mr_offer: None,
             banner: None,
+            browsers: HashMap::new(),
+            browser_views: HashMap::new(),
+            browsers_shown: HashSet::new(),
+            hovered_chip: None,
+            handle: window.window_handle(),
+            browser_work,
             prefix: cx
                 .try_global::<ConfigState>()
                 .and_then(|state| Prefix::for_config(&state.config)),
@@ -727,8 +754,11 @@ impl WorkspaceWindow {
         self.diffs.get(terminal)
     }
 
-    /// What a layout leaf shows: a terminal's view or a diff pane.
+    /// What a layout leaf shows: a terminal's view, a diff pane or a browser pane.
     pub(crate) fn leaf_view(&self, leaf: &str) -> Option<AnyView> {
+        if let Some(task) = browser_target(leaf) {
+            return self.browser_view(task).map(|v| v.clone().into());
+        }
         match diff_target(leaf) {
             Some(terminal) => self.diffs.get(terminal).map(|v| v.clone().into()),
             None => self.views.get(leaf).map(|v| v.clone().into()),
@@ -982,6 +1012,7 @@ impl WorkspaceWindow {
                     self.close_leaf_now(&address, window, cx);
                 }
             }
+            HeldClose::Browser(task) => self.close_browser_pane(&task, window, cx),
         }
     }
 
@@ -1083,6 +1114,11 @@ impl WorkspaceWindow {
                 family,
                 reply,
             } => self.child_call(caller, call, family, reply, window, cx),
+            UiRequest::Browser {
+                caller,
+                call,
+                reply,
+            } => self.browser_call(caller, call, reply, window, cx),
         }
     }
 
@@ -1131,9 +1167,12 @@ impl WorkspaceWindow {
         }
     }
 
-    /// Stops every terminal and the core, leaves the clean-quit marker, then quits the app. A
-    /// core that fails or takes longer than [`STOP_TIMEOUT`] gets no marker: the next launch
-    /// reattaches what still runs, as after a crash.
+    /// Stops every terminal and the core, leaves the clean-quit marker, ends every task browser
+    /// side by side, then quits the app. A core that fails or takes longer than
+    /// [`STOP_TIMEOUT`] gets no marker: the next launch reattaches what still runs. The marker
+    /// never waits for a browser: the browsers get their own bound, and a Chromium still
+    /// closing when it passes exits with the app, which closes its pipe; the next launch sweeps
+    /// its profile.
     fn quit(&mut self, cx: &mut Context<Self>) {
         self.quitting = true;
         // A reconnect under way would start a core after this one stopped.
@@ -1153,14 +1192,36 @@ impl WorkspaceWindow {
             })
             .await;
             let stop = cx.background_spawn(async move { stop_everything(&client).await });
-            let timer = cx.background_executor().timer(STOP_TIMEOUT);
-            let stopped = matches!(future::select(stop, timer).await, Either::Left((Ok(()), _)));
-            if stopped && let Some(run) = run {
-                // Every terminal is gone: no token stands for one any more.
-                if let Some(tokens) = tokens {
-                    tokens.lock().clear();
+            let terminals_timer = cx.background_executor().timer(STOP_TIMEOUT);
+            let browsers_timer = cx.background_executor().timer(browsers::END_TIMEOUT);
+            let terminals = async move {
+                let stopped = matches!(
+                    future::select(stop, terminals_timer).await,
+                    Either::Left((Ok(()), _))
+                );
+                if stopped && let Some(run) = run {
+                    // Every terminal is gone: no token stands for one any more.
+                    if let Some(tokens) = tokens {
+                        tokens.lock().clear();
+                    }
+                    let _ = mark_clean_quit(&run);
                 }
-                let _ = mark_clean_quit(&run);
+            };
+            // The browsers end side by side, and side by side with the terminals.
+            let browsers = async {
+                loop {
+                    let ends = this
+                        .update(cx, |w, cx| w.end_every_browser(cx))
+                        .unwrap_or_default();
+                    if ends.is_empty() {
+                        break;
+                    }
+                    future::join_all(ends).await;
+                }
+            };
+            {
+                let browsers = std::pin::pin!(browsers);
+                future::join(terminals, future::select(browsers, browsers_timer)).await;
             }
             let _ = cx.update(|cx| cx.quit());
         })
@@ -1227,6 +1288,11 @@ impl WorkspaceWindow {
     /// The focus back on the pane in front (a terminal or a diff), or the window without one.
     fn refocus(&self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(view) = self.focused_diff() {
+            view.read(cx).focus_handle(cx).focus(window);
+            return;
+        }
+        let browser = self.workspace.focused_leaf().and_then(browser_target);
+        if let Some(view) = browser.and_then(|task| self.browser_view(task)) {
             view.read(cx).focus_handle(cx).focus(window);
             return;
         }
@@ -1346,6 +1412,7 @@ impl WorkspaceWindow {
             Entry::AddDiff { terminal } => self.show_diff_of(&terminal, window, cx),
             Entry::AddNvim => self.run_beside(vec!["nvim".into()], window, cx),
             Entry::AddShell => self.run_shell(Some(Dir::Row), window, cx),
+            Entry::AddBrowser => self.add_browser_pane(window, cx),
             Entry::MovePane { leaf, to, .. } => self.select_with(window, cx, |ws| {
                 ws.move_leaf(&leaf, to);
             }),
@@ -1683,6 +1750,8 @@ impl WorkspaceWindow {
         self.update_dims(cx);
         self.workspace.mark_seen();
         self.sync_diffs(cx);
+        self.end_closed_tasks_browsers(cx);
+        self.sync_browser_panes(cx);
         // Only a change of pane moves the keyboard focus: a core event leaves it where it is. A
         // removed view held the focus: the window takes it so its keys still work.
         let focused = self.workspace.focused_leaf().map(str::to_owned);
@@ -1900,6 +1969,14 @@ impl WorkspaceWindow {
     /// `cmd-w`: closes the focused pane, after a question when it is a diff pane holding unsent
     /// comments.
     fn close_focused(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // A chip that left the shelf under the mouse says nothing of its leaving.
+        let chip = self
+            .hovered_chip
+            .as_ref()
+            .filter(|leaf| self.workspace.shelf_chips().contains(leaf));
+        if let Some(task) = chip.and_then(|leaf| browser_target(leaf)) {
+            return self.close_browser_asking(task.to_owned(), window, cx);
+        }
         if self.focused_diff().is_some() {
             return self.close_focused_diff(window, cx);
         }
@@ -2239,6 +2316,9 @@ impl WorkspaceWindow {
         if let Some(terminal) = diff_target(address) {
             return self.close_diff_asking(terminal.to_owned(), window, cx);
         }
+        if let Some(task) = browser_target(address) {
+            return self.close_browser_asking(task.to_owned(), window, cx);
+        }
         if self.workspace.is_child(address) {
             let question = self
                 .workspace
@@ -2256,6 +2336,11 @@ impl WorkspaceWindow {
         if let Some(terminal) = diff_target(address) {
             let terminal = terminal.to_owned();
             self.close_diff(&terminal, window, cx);
+            return;
+        }
+        if let Some(task) = browser_target(address) {
+            let task = task.to_owned();
+            self.close_browser_pane(&task, window, cx);
             return;
         }
         let before = self.before_change();
@@ -2303,7 +2388,7 @@ impl WorkspaceWindow {
 
     /// Selects a task from its sidebar row; one with a pane waiting for the user brings that
     /// pane in front.
-    pub(crate) fn select_tab(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn select_tab(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
         let waiting = crate::sections::waiting_in(&self.workspace, id);
         self.select_with(window, cx, |ws| match waiting {
             Some(leaf) => ws.focus(&leaf),
@@ -2311,12 +2396,7 @@ impl WorkspaceWindow {
         });
     }
 
-    pub(crate) fn select_address(
-        &mut self,
-        address: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub fn select_address(&mut self, address: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.select_with(window, cx, |ws| ws.focus(address));
     }
 
@@ -2333,12 +2413,7 @@ impl WorkspaceWindow {
 
     /// A pane bar's minimize button: `leaf` goes to its task's shelf, unless it is the last
     /// pane in the tree.
-    pub(crate) fn minimize_leaf(
-        &mut self,
-        leaf: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub fn minimize_leaf(&mut self, leaf: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.motion.arm(Arm::SHELF);
         self.select_with(window, cx, |ws| {
             ws.focus(leaf);
@@ -2356,7 +2431,7 @@ impl WorkspaceWindow {
     }
 
     /// A shelf chip, clicked or `cmd-alt-<i + 1>`: its pane comes back, focused.
-    pub(crate) fn restore_chip(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn restore_chip(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.motion.arm(Arm::SHELF);
         self.select_with(window, cx, |ws| {
             ws.restore(i);
@@ -2364,16 +2439,30 @@ impl WorkspaceWindow {
     }
 
     /// A pane bar's close button: `cmd-w` on `leaf`.
-    pub(crate) fn close_from_bar(
-        &mut self,
-        leaf: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub fn close_from_bar(&mut self, leaf: &str, window: &mut Window, cx: &mut Context<Self>) {
+        // Closing a browser pane keeps its browser, on the shelf; the last pane in the tree
+        // has no shelf to go to, and asks to end the browser.
+        if browser_target(leaf).is_some() {
+            let before = self.before_change();
+            let shelved = self.workspace.minimize_leaf(leaf);
+            self.after_change(before, window, cx);
+            if shelved {
+                return;
+            }
+        }
         self.select_address(leaf, window, cx);
         // Never another pane than the one whose button was clicked.
         if self.workspace.focused_leaf() == Some(leaf) {
             self.close_focused(window, cx);
+        }
+    }
+
+    /// The shelf chip under the mouse, or none.
+    pub(crate) fn hover_chip(&mut self, leaf: &str, hovered: bool) {
+        if hovered {
+            self.hovered_chip = Some(leaf.to_owned());
+        } else if self.hovered_chip.as_deref() == Some(leaf) {
+            self.hovered_chip = None;
         }
     }
 
@@ -2461,6 +2550,7 @@ impl Render for WorkspaceWindow {
         {
             self.confirm = None;
         }
+        self.update_browser_visibility(cx);
         let area = self.center_area();
         // Drawn at the sliding width; the terminals take the final one from the start.
         let drawn_width = self.slide.draw(sidebar_width, now);
@@ -2583,6 +2673,13 @@ impl Render for WorkspaceWindow {
             .on_action(cx.listener(|w, _: &MovePaneRight, window, cx| {
                 w.move_pane(Direction::Right, window, cx)
             }))
+            .on_action(cx.listener(|w, _: &ToggleControl, _, cx| {
+                let task = w.workspace.selected_tab().map(|tab| tab.key.clone());
+                // Without a live browser in the selected task, the key is free for others.
+                if !task.is_some_and(|task| w.toggle_browser_control(&task, cx)) {
+                    cx.propagate();
+                }
+            }))
             .on_action(cx.listener(|w, _: &Zoom, window, cx| {
                 w.select_with(window, cx, Workspace::toggle_zoom)
             }))
@@ -2651,6 +2748,7 @@ impl Render for WorkspaceWindow {
             .text_color(c.text)
             // Collapsed, the sidebar is not drawn and the main area takes its left padding.
             .when(drawn_width > 0., |root| {
+                let browsers = self.browser_marks();
                 root.child(sidebar::sidebar(
                     sidebar::SidebarInput {
                         workspace: &self.workspace,
@@ -2668,6 +2766,7 @@ impl Render for WorkspaceWindow {
                             now,
                             rows: self.row_bounds.clone(),
                         },
+                        browsers: &browsers,
                     },
                     cx,
                 ))

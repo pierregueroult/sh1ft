@@ -9,6 +9,7 @@ use gpui::{
 };
 
 use crate::awake::Mode;
+use crate::browser::browser_target;
 use crate::diff::review::sanitize;
 use crate::layout::Rect;
 use crate::panebar::bar_text;
@@ -130,22 +131,35 @@ pub(crate) fn top_bar(w: &WorkspaceWindow, c: &Chrome, cx: &mut Context<Workspac
             // A chip shows as its card lands on it.
             let opacity = motion.landing(&leaf, instant).unwrap_or(1.);
             let bounds = motion.chip_bounds.clone();
-            shelf_chip(i, chip, c, cx).opacity(opacity).child(
-                canvas(
-                    move |b, _, _| {
-                        let r = Rect {
-                            x: b.origin.x.into(),
-                            y: b.origin.y.into(),
-                            w: b.size.width.into(),
-                            h: b.size.height.into(),
-                        };
-                        bounds.borrow_mut().insert(leaf, r);
-                    },
-                    |_, _, _, _| {},
+            let hovered = leaf.clone();
+            // `cmd-w` over a browser's chip ends that browser, after a question: its tooltip
+            // says so.
+            let close_caps = browser_target(&leaf).map(|_| w.keymap().action_caps("close_pane"));
+            shelf_chip(i, chip, c, cx)
+                .opacity(opacity)
+                .when_some(close_caps, |chip, caps| {
+                    chip.tooltip(move |_, cx| {
+                        cx.new(|_| Tooltip::new("Closes the browser", caps.clone()))
+                            .into()
+                    })
+                })
+                .on_hover(cx.listener(move |w, over: &bool, _, _| w.hover_chip(&hovered, *over)))
+                .child(
+                    canvas(
+                        move |b, _, _| {
+                            let r = Rect {
+                                x: b.origin.x.into(),
+                                y: b.origin.y.into(),
+                                w: b.size.width.into(),
+                                h: b.size.height.into(),
+                            };
+                            bounds.borrow_mut().insert(leaf, r);
+                        },
+                        |_, _, _, _| {},
+                    )
+                    .absolute()
+                    .size_full(),
                 )
-                .absolute()
-                .size_full(),
-            )
         });
     div()
         .flex_none()
@@ -226,6 +240,7 @@ fn shelf_chip(
     let hover = c.hover;
     pill()
         .id(("shelf", i))
+        .debug_selector(move || format!("shelf-chip-{i}"))
         .flex_none()
         .px(px(CHIP_PAD))
         .bg(c.chip)

@@ -297,6 +297,7 @@ fn look(p: &Palette, entry: &Entry, around: &Around, c: &Chrome) -> Look {
         },
         Entry::AddDiff { .. } => Look::new(DIFF, entry.text(), c),
         Entry::AddNvim => Look::new("icons/code.svg", entry.text(), c),
+        Entry::AddBrowser => Look::new("icons/globe.svg", entry.text(), c),
         Entry::MovePane {
             leaf, title, task, ..
         } => {

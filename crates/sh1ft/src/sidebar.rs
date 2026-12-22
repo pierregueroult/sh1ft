@@ -3,13 +3,14 @@
 
 use gpui::{
     Context, CursorStyle, FontWeight, Hsla, IntoElement, MouseButton, MouseDownEvent,
-    ParentElement, Pixels, Point, SharedString, Styled, Transformation, div, prelude::*, px,
-    radians,
+    ParentElement, Pixels, Point, RenderImage, SharedString, Styled, Transformation, div,
+    prelude::*, px, radians,
 };
 
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Instant;
 
 use crate::keymap::KeymapView;
@@ -20,13 +21,13 @@ use crate::topbar::{SIDEBAR_BUTTON, sidebar_button};
 use crate::window::WorkspaceWindow;
 use crate::workspace::{SidebarPrefs, Workspace};
 
-mod avatar;
+pub(crate) mod avatar;
 mod tasks;
 mod width;
 
 pub(crate) use width::{Drag, clamp_width, drag_to, fit_width};
 
-pub(crate) use tasks::drawn;
+pub(crate) use tasks::{BrowserMark, browser_mark, drawn};
 
 /// The content's padding at the top, under the traffic lights' band.
 const PAD_TOP: f32 = 14.;
@@ -68,6 +69,8 @@ pub(crate) struct SidebarInput<'a> {
     pub drawn: f32,
     /// The sections folding or unfolding.
     pub motion: SidebarMotion<'a>,
+    /// What the rows show of their task's browser, by task key.
+    pub browsers: &'a HashMap<String, BrowserMark<Arc<RenderImage>>>,
 }
 
 /// Each task row's bounds in the window at the last prepaint, by its task.
@@ -122,11 +125,14 @@ pub(crate) fn sidebar(input: SidebarInput, cx: &mut Context<WorkspaceWindow>) ->
         width,
         drawn,
         motion,
+        browsers,
     } = input;
     // Under the default width the caps would squeeze the project name to a stub: the number
     // keys still work, and the palette shows them.
     let caps = width >= theme::SIDEBAR_WIDTH;
-    let (top, bottom) = tasks::tasks(workspace, open, keymap, caps, width, &motion, &c, cx);
+    let (top, bottom) = tasks::tasks(
+        workspace, open, keymap, caps, width, &motion, browsers, &c, cx,
+    );
     // Measured afresh on every paint, after the folds read a row's height: a row folded away
     // leaves no bounds behind.
     motion.rows.borrow_mut().clear();

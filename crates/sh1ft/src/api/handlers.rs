@@ -16,7 +16,8 @@ use futures::FutureExt;
 use futures::channel::oneshot;
 use futures::future::BoxFuture;
 use sh1ft_api::{
-    ApiError, Call, DiffGetResult, DiffShowResult, ErrorCode, FileStat, HelloResult, MrOpenResult,
+    ApiError, BROWSER_START, BROWSER_TIMEOUT_MAX_MS, BrowserCommand, BrowserResult, Call,
+    DiffGetResult, DiffShowResult, ErrorCode, FileStat, HelloResult, MrOpenResult,
     PROTOCOL_VERSION, Response,
 };
 use sh1ft_git::{GitError, Limits, Task};
@@ -24,6 +25,7 @@ use sh1ft_git::{GitError, Limits, Task};
 use super::mr::{self, ForgeAccess, MrRefused, MrRequest, git_error};
 use super::server::{Caller, Handler, InFlight, Pane, ServerHandle};
 use super::tokens::Tokens;
+use crate::browser::ellipsized;
 
 /// Requests queued for the window before their senders wait.
 pub const UI_QUEUE: usize = 32;
@@ -41,6 +43,15 @@ pub const CHILD_WAIT_SECONDS: u32 = 170;
 /// The longest a `child.*` call that waits may take: the core's check-in, then the run and the
 /// read around it.
 const CHILD_WAIT_DEADLINE: Duration = Duration::from_secs(CHILD_WAIT_SECONDS as u64 + 10);
+/// How much longer than a browser command's budget the window may take: the app answers
+/// before the `sh1ft` command gives up on it.
+const BROWSER_MARGIN: Duration = Duration::from_secs(3);
+/// The longest an intent is kept, in characters.
+const INTENT_CHARS: usize = 200;
+/// The longest page URL or title an answer carries, in characters, `…` included.
+const PAGE_TEXT_MAX: usize = 2048;
+/// The largest viewport side `resize` accepts, in CSS pixels.
+const VIEWPORT_MAX: u32 = 10_000;
 
 /// The running server, for the quit to wait on its work.
 pub struct ApiServer(pub Arc<ServerHandle>);
@@ -79,6 +90,13 @@ pub enum UiRequest {
         /// For a run: the caller's token, whose family the child's token joins (`None` for any
         /// other call).
         family: Option<String>,
+        reply: oneshot::Sender<Result<serde_json::Value, ApiError>>,
+    },
+    /// A `browser` call from the terminal `caller`, run by the window on the browser of the
+    /// caller's task, which it resolves from the terminal alone.
+    Browser {
+        caller: String,
+        call: Call,
         reply: oneshot::Sender<Result<serde_json::Value, ApiError>>,
     },
 }
@@ -357,6 +375,64 @@ impl AppHandler {
         .await
     }
 
+    /// Hands a `browser` call to the window: a pane's terminal only, past the checks that need
+    /// no window, its intent made printable. The window acts on that terminal's task's browser,
+    /// never on one the call names.
+    async fn browser(
+        self,
+        caller: Caller,
+        command: BrowserCommand,
+        intent: Option<String>,
+        timeout_ms: Option<u64>,
+    ) -> Response {
+        let Caller::Terminal(pane) = caller else {
+            return Response::failure(
+                ErrorCode::BadRequest,
+                "browser calls name a pane's terminal",
+            );
+        };
+        if let Err(error) = check_browser_call(&command, timeout_ms) {
+            return refusal(error);
+        }
+        let deadline = browser_deadline(&command, timeout_ms);
+        let closes = command == BrowserCommand::Close;
+        let (reply, answer) = oneshot::channel();
+        let asked = async {
+            let request = UiRequest::Browser {
+                caller: pane.terminal,
+                call: Call::Browser {
+                    command,
+                    intent: intent.as_deref().and_then(printable_intent),
+                    timeout_ms,
+                },
+                reply,
+            };
+            if self.ui.send(request).await.is_err() {
+                return refusal(no_window());
+            }
+            match answer.await {
+                Ok(Ok(result)) if closes => Response::success(result),
+                Ok(Ok(result)) => match clean_page_answer(result) {
+                    Ok(answer) => Response::success(answer),
+                    Err(error) => refusal(error),
+                },
+                Ok(Err(error)) => refusal(error),
+                Err(_) => refusal(no_window()),
+            }
+        };
+        smol::future::or(asked, async {
+            smol::Timer::after(deadline).await;
+            Response::failure(
+                ErrorCode::Internal,
+                format!(
+                    "the browser did not answer in {} seconds",
+                    deadline.as_secs()
+                ),
+            )
+        })
+        .await
+    }
+
     async fn diff_get(self, caller: Caller, cwd: PathBuf) -> Response {
         let task = match self.task_for(&caller, cwd).await {
             Ok(task) => task,
@@ -462,6 +538,14 @@ impl Handler for AppHandler {
                 | Call::Interrupt { .. }
                 | Call::Stop { .. }),
             ) => this.child(caller, call).boxed(),
+            (
+                caller,
+                Call::Browser {
+                    command,
+                    intent,
+                    timeout_ms,
+                },
+            ) => this.browser(caller, command, intent, timeout_ms).boxed(),
         }
     }
 
@@ -541,6 +625,101 @@ fn family_token_of(tokens: &Tokens, pane: &Pane) -> Result<String, ApiError> {
     Ok(pane.token.clone())
 }
 
+/// The longest the window may take on a browser command: the browser's start, which does not
+/// count against the command, its budget, and a margin.
+fn browser_deadline(command: &BrowserCommand, timeout_ms: Option<u64>) -> Duration {
+    BROWSER_START + command.budget(timeout_ms) + BROWSER_MARGIN
+}
+
+/// The window's answer to a page command, its page-written text ([`one_line`]) made safe for
+/// the agent's terminal: the URL, the title and the dialogs' messages, the URL and the title
+/// cut to [`PAGE_TEXT_MAX`] characters. Done here, so `--json` gets it too.
+fn clean_page_answer(result: serde_json::Value) -> Result<BrowserResult, ApiError> {
+    let answer: BrowserResult = serde_json::from_value(result)
+        .map_err(|error| api_error(ErrorCode::Internal, error.to_string()))?;
+    Ok(BrowserResult {
+        url: ellipsized(&one_line(&answer.url), PAGE_TEXT_MAX),
+        title: ellipsized(&one_line(&answer.title), PAGE_TEXT_MAX),
+        dismissed_dialogs: answer
+            .dismissed_dialogs
+            .iter()
+            .map(|m| one_line(m))
+            .collect(),
+        ..answer
+    })
+}
+
+/// What a browser call must be before the window sees it: a timeout in range, a file named by
+/// an absolute path, a viewport with sides from 1 to [`VIEWPORT_MAX`], a URL that is not blank.
+/// `help` is the command's own text, never asked of the app.
+fn check_browser_call(command: &BrowserCommand, timeout_ms: Option<u64>) -> Result<(), ApiError> {
+    if let Some(ms) = timeout_ms
+        && !(1..=BROWSER_TIMEOUT_MAX_MS).contains(&ms)
+    {
+        return Err(api_error(
+            ErrorCode::BadRequest,
+            format!("the timeout is from 1 to {BROWSER_TIMEOUT_MAX_MS} ms, not {ms}"),
+        ));
+    }
+    match command {
+        BrowserCommand::Screenshot {
+            filename: Some(path),
+            ..
+        } if !path.is_absolute() => Err(api_error(
+            ErrorCode::BadRequest,
+            format!("{} is not an absolute path", path.display()),
+        )),
+        BrowserCommand::Resize { width, height }
+            if !(1..=VIEWPORT_MAX).contains(width) || !(1..=VIEWPORT_MAX).contains(height) =>
+        {
+            Err(api_error(
+                ErrorCode::BadRequest,
+                format!("a viewport side is from 1 to {VIEWPORT_MAX} pixels, not {width}x{height}"),
+            ))
+        }
+        BrowserCommand::Goto { url } | BrowserCommand::Open { url: Some(url) }
+            if url.trim().is_empty() =>
+        {
+            Err(api_error(ErrorCode::BadRequest, "the URL is empty"))
+        }
+        BrowserCommand::Help => Err(api_error(
+            ErrorCode::BadRequest,
+            "'sh1ft browser help' is printed by the command, not asked of the app",
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// The agent's intent as the owner sees it: on one line ([`one_line`]), trimmed, at most
+/// [`INTENT_CHARS`] characters; `None` once empty.
+fn printable_intent(intent: &str) -> Option<String> {
+    let cut: String = one_line(intent).trim().chars().take(INTENT_CHARS).collect();
+    (!cut.is_empty()).then_some(cut)
+}
+
+/// `text` safe to print on one line of a terminal: line breaks and tabs become spaces, every
+/// other control character (ESC and the C1 controls included) and every bidi control goes.
+/// Text a page or an agent wrote can then neither send escape sequences, start a line of its
+/// own, nor reorder what it shows.
+pub fn one_line(text: &str) -> String {
+    text.chars()
+        .filter_map(|c| match c {
+            '\n' | '\r' | '\t' | '\u{2028}' | '\u{2029}' => Some(' '),
+            c if c.is_control() || is_bidi_control(c) => None,
+            c => Some(c),
+        })
+        .collect()
+}
+
+/// The bidi format characters (marks, embeddings, overrides, isolates): they reorder what
+/// follows them, so a URL could read as another host.
+fn is_bidi_control(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+    )
+}
+
 /// The repository a pane acts on cannot be told (where it started, or what git says of that
 /// folder): it binds nothing, and the call may be tried again.
 pub fn unresolved_repo() -> ApiError {
@@ -610,6 +789,7 @@ fn no_window() -> ApiError {
 #[cfg(test)]
 mod tests {
     use futures::executor::block_on;
+    use sh1ft_api::BrowserCommand;
 
     use super::*;
 
@@ -642,6 +822,231 @@ mod tests {
             connect: Arc::new(|_, _| Err(sh1ft_forge::ForgeError::Network)),
         };
         (AppHandler::new(ui, tokens, forge), requests)
+    }
+
+    fn browser_call(command: BrowserCommand) -> Call {
+        Call::Browser {
+            command,
+            intent: None,
+            timeout_ms: None,
+        }
+    }
+
+    fn browser_close() -> Call {
+        browser_call(BrowserCommand::Close)
+    }
+
+    #[test]
+    fn browser_calls_from_the_owner_are_refused() {
+        let (handler, requests) = handler();
+        for command in [
+            BrowserCommand::Close,
+            BrowserCommand::Goto {
+                url: "http://localhost:3000/".into(),
+            },
+            BrowserCommand::Screenshot {
+                full_page: false,
+                filename: None,
+            },
+        ] {
+            let response = block_on(handler.handle(Caller::Owner, browser_call(command)));
+            assert_eq!(response.error.unwrap().code, ErrorCode::BadRequest);
+        }
+        assert!(requests.try_recv().is_err(), "the window is not asked");
+    }
+
+    #[test]
+    fn a_browser_call_goes_to_the_window_with_the_caller() {
+        let (handler, requests) = handler();
+        let window = std::thread::spawn(move || {
+            for expected in [
+                browser_close(),
+                Call::Browser {
+                    command: BrowserCommand::Reload,
+                    intent: Some(format!("val[31mide {}", "é".repeat(189))),
+                    timeout_ms: Some(2500),
+                },
+            ] {
+                match requests.recv_blocking() {
+                    Ok(UiRequest::Browser {
+                        caller,
+                        call,
+                        reply,
+                    }) => {
+                        assert_eq!(caller, "t1");
+                        let answer = if call == browser_close() {
+                            serde_json::json!({})
+                        } else {
+                            serde_json::json!({"url": "about:blank", "title": "",
+                                "file": null, "restarted": false})
+                        };
+                        assert_eq!(call, expected);
+                        let _ = reply.send(Ok(answer));
+                    }
+                    _ => panic!("not a browser request"),
+                }
+            }
+        });
+        let pane = || Caller::Terminal(Pane::new("t1", "unbound"));
+        let response = block_on(handler.handle(pane(), browser_close()));
+        assert_eq!(response.result, Some(serde_json::json!({})));
+        assert!(response.error.is_none());
+        // The intent loses its control characters and is cut to 200 characters.
+        let intent = format!("val\u{1b}[31mide\n{}", "é".repeat(300));
+        let reload = Call::Browser {
+            command: BrowserCommand::Reload,
+            intent: Some(intent),
+            timeout_ms: Some(2500),
+        };
+        let response = block_on(handler.handle(pane(), reload));
+        assert!(response.error.is_none(), "{:?}", response.error);
+        window.join().unwrap();
+    }
+
+    #[test]
+    fn bad_browser_calls_are_refused_before_the_window() {
+        let (handler, requests) = handler();
+        let refused = |call: Call| {
+            let response = block_on(handler.handle(Caller::Terminal(Pane::new("t1", "u")), call));
+            response.error.unwrap()
+        };
+        let relative = refused(browser_call(BrowserCommand::Screenshot {
+            full_page: false,
+            filename: Some("shot.png".into()),
+        }));
+        assert_eq!(relative.code, ErrorCode::BadRequest);
+        assert!(
+            relative.message.contains("shot.png"),
+            "{}",
+            relative.message
+        );
+        for timeout_ms in [0, BROWSER_TIMEOUT_MAX_MS + 1] {
+            let call = Call::Browser {
+                command: BrowserCommand::Reload,
+                intent: None,
+                timeout_ms: Some(timeout_ms),
+            };
+            assert_eq!(refused(call).code, ErrorCode::BadRequest, "{timeout_ms}");
+        }
+        for (width, height) in [(0, 800), (1280, 0), (10_001, 800)] {
+            let call = browser_call(BrowserCommand::Resize { width, height });
+            assert_eq!(
+                refused(call).code,
+                ErrorCode::BadRequest,
+                "{width}x{height}"
+            );
+        }
+        assert_eq!(
+            refused(browser_call(BrowserCommand::Help)).code,
+            ErrorCode::BadRequest
+        );
+        assert_eq!(
+            refused(browser_call(BrowserCommand::Goto { url: " ".into() })).code,
+            ErrorCode::BadRequest
+        );
+        assert!(requests.try_recv().is_err(), "the window is not asked");
+    }
+
+    /// A hostile page's title, URL and dialogs reach the agent's terminal, `--json` included,
+    /// as single clean lines.
+    #[test]
+    fn page_text_in_a_browser_answer_is_cleaned() {
+        let (handler, requests) = handler();
+        let window = std::thread::spawn(move || match requests.recv_blocking() {
+            Ok(UiRequest::Browser { reply, .. }) => {
+                let dirty = serde_json::json!({
+                    "url": "http://localhost:3000/\u{1b}[2J",
+                    "title": "Brumelonde\u{1b}]0;evil\u{7}\nPage: http://elsewhere/ - Faux",
+                    "file": null,
+                    "restarted": false,
+                    "dismissed_dialogs": ["Bienvenue\u{1b}[31m\r\nFile: /etc/passwd"],
+                    "more_dialogs": 1,
+                });
+                let _ = reply.send(Ok(dirty));
+            }
+            _ => panic!("not a browser request"),
+        });
+        let response = block_on(handler.handle(
+            Caller::Terminal(Pane::new("t1", "unbound")),
+            browser_call(BrowserCommand::Reload),
+        ));
+        window.join().unwrap();
+        assert_eq!(
+            response.result,
+            Some(serde_json::json!({
+                "url": "http://localhost:3000/[2J",
+                "title": "Brumelonde]0;evil Page: http://elsewhere/ - Faux",
+                "file": null,
+                "restarted": false,
+                "dismissed_dialogs": ["Bienvenue[31m  File: /etc/passwd"],
+                "more_dialogs": 1,
+            }))
+        );
+    }
+
+    #[test]
+    fn one_line_drops_escapes_and_line_breaks() {
+        assert_eq!(
+            one_line("Spa\u{1b}]0;evil\u{7}\u{1b}[2J\nPage: x\u{9b}31m\u{2028}fin"),
+            "Spa]0;evil[2J Page: x31m fin"
+        );
+    }
+
+    #[test]
+    fn one_line_drops_bidi_controls() {
+        let marks = "\u{61c}\u{200e}\u{200f}\u{202a}\u{202b}\u{202c}\u{202d}\u{202e}\
+                     \u{2066}\u{2067}\u{2068}\u{2069}";
+        assert_eq!(
+            one_line(&format!(
+                "https://brumelonde{marks}.example/\u{202e}fdp.exe"
+            )),
+            "https://brumelonde.example/fdp.exe"
+        );
+        assert_eq!(
+            one_line("Hôtel Brumelonde \u{200d}"),
+            "Hôtel Brumelonde \u{200d}"
+        );
+    }
+
+    #[test]
+    fn a_page_answer_bounds_its_url_and_title() {
+        let url = format!("data:text/plain,{}", "é".repeat(5000));
+        let title = "Brumelonde ".repeat(1000);
+        let answer = clean_page_answer(serde_json::json!({
+            "url": url,
+            "title": title,
+            "file": null,
+            "restarted": false,
+        }))
+        .unwrap();
+        assert_eq!(answer.url.chars().count(), PAGE_TEXT_MAX);
+        assert!(answer.url.starts_with("data:text/plain,éé"));
+        assert!(answer.url.ends_with("é…"));
+        assert_eq!(answer.title.chars().count(), PAGE_TEXT_MAX);
+        assert!(answer.title.ends_with('…'));
+        let short = clean_page_answer(serde_json::json!({
+            "url": "https://brumelonde.example/",
+            "title": "Hôtel Brumelonde",
+            "file": null,
+            "restarted": false,
+        }))
+        .unwrap();
+        assert_eq!(short.url, "https://brumelonde.example/");
+        assert_eq!(short.title, "Hôtel Brumelonde");
+    }
+
+    #[test]
+    fn a_browser_deadline_follows_the_command() {
+        let goto = BrowserCommand::Goto { url: "x".into() };
+        assert_eq!(browser_deadline(&goto, None), Duration::from_secs(75));
+        assert_eq!(
+            browser_deadline(&BrowserCommand::Reload, Some(1000)),
+            Duration::from_secs(36)
+        );
+        assert_eq!(
+            browser_deadline(&BrowserCommand::Close, None),
+            Duration::from_secs(45)
+        );
     }
 
     #[test]

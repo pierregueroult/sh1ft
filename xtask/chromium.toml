@@ -1,0 +1,12 @@
+# The ungoogled-chromium release shipped in sh1ft.app (Contents/Helpers/Chromium.app).
+# Moving it is its own change: see "The pinned release and how to move it" in
+# docs/superpowers/specs/2026-12-18-embedded-browser-design.md.
+tag = "159.0.8154.107-1.1"
+url = "https://github.com/ungoogled-software/ungoogled-chromium-macos/releases/download/159.0.8154.107-1.1/ungoogled-chromium_159.0.8154.107-1.1_arm64-macos.dmg"
+# Team ID of the Developer ID Application certificate that signed the upstream app (Qian Qian):
+# the unpacked app is refused unless its signature is intact and chains to it.
+team_id = "B9A88FL5XJ"
+# Our own sha256 of the downloaded asset: the build refuses anything else.
+sha256 = "a8317876f4aa44ea96097ad82989ac209b059c3055c84799a45126946d6539bb"
+# Published in the release notes and as the GitHub asset digest; must equal sha256.
+upstream_checksum = "a8317876f4aa44ea96097ad82989ac209b059c3055c84799a45126946d6539bb"
