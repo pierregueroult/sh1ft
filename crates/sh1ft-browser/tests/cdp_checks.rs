@@ -6,7 +6,7 @@
 mod support;
 
 use serde_json::{Value, json};
-use sh1ft_browser::{BrowserError, Cdp, Event};
+use sh1ft_browser::{BrowserError, Cdp, Event, Recorder};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -58,6 +58,15 @@ struct Chromium {
     _child: smol::process::Child,
 }
 
+/// Console and network events, which the reader records instead of routing, join the rest.
+struct Seen(Arc<Mutex<Vec<Event>>>);
+
+impl Recorder for Seen {
+    fn record(&self, event: &Event) {
+        lock(&self.0).push(event.clone());
+    }
+}
+
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -65,9 +74,10 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 impl Chromium {
     /// Launches Chromium and turns on browser-level auto-attach, waiting on start.
     async fn launch(profile: &Profile) -> Chromium {
-        let (cdp, child) = Cdp::launch(&support::chromium(), &profile.0).expect("launch");
-        let cdp = Arc::new(cdp);
         let seen = Arc::new(Mutex::new(Vec::new()));
+        let recorder = Arc::new(Seen(seen.clone()));
+        let (cdp, child) = Cdp::launch(&support::chromium(), &profile.0, recorder).expect("launch");
+        let cdp = Arc::new(cdp);
         let attached = Arc::new(Mutex::new(Vec::new()));
         let hold = Arc::new(AtomicBool::new(false));
         let lifecycle = smol::spawn(pump(
@@ -459,7 +469,7 @@ fn the_registered_world_exists_in_every_frame() {
         }
         assert_eq!(frames.len(), 3, "{frames:?}");
 
-        // Contexts come through the noise channel, read by the pump: each is waited for. A frame
+        // Contexts come through the lifecycle channel, read by the pump: each is waited for. A frame
         // can also hold the default context of the target's initial `about:blank` (origin
         // `://`), so the default context taken is the one with the world's origin.
         for (session, frame) in &frames {

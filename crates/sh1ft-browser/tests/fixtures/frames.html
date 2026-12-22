@@ -5,7 +5,8 @@
 <h1>Hôtel Brumelonde &amp; Spa</h1>
 <script>
   // A same-origin iframe, unless ?same=0. The cross-origin frame's URL comes from ?cross=, since
-  // its port is known at test time only; only an http(s) URL on localhost is taken.
+  // its port is known at test time only; only an http(s) URL on localhost or on an IPv4 address
+  // (the machine's own, for a refused certificate) is taken.
   const query = new URLSearchParams(location.search);
   if (query.get("same") !== "0") {
     const frame = document.createElement("iframe");
@@ -15,12 +16,32 @@
     document.body.append(frame);
   }
   const cross = query.get("cross");
-  if (cross && /^https?:\/\/localhost:\d+\/[\w.-]*$/.test(cross)) {
+  if (cross && /^https?:\/\/(localhost|\d+\.\d+\.\d+\.\d+):\d+\/[\w.-]*$/.test(cross)) {
     const frame = document.createElement("iframe");
     frame.id = "cross";
     frame.title = "Autre origine";
     frame.src = cross;
     document.body.append(frame);
+  }
+  // With ?commits=1 the page commits a same-document navigation about every 0.2 ms (at most
+  // 180, under Chromium's 200 per frame per 10 s) until `stopCommits()`: a certificate error
+  // waiting meanwhile is dropped (spike 05).
+  if (query.get("commits") === "1") {
+    let stopped = false;
+    globalThis.stopCommits = () => { stopped = true; };
+    const tick = new MessageChannel();
+    let count = 0;
+    let last = 0;
+    tick.port1.onmessage = () => {
+      if (stopped || count >= 180) return;
+      const now = performance.now();
+      if (now - last >= 0.2) {
+        history.replaceState(null, "", `#${count++}`);
+        last = now;
+      }
+      tick.port2.postMessage(0);
+    };
+    tick.port2.postMessage(0);
   }
 </script>
 </body>

@@ -110,6 +110,66 @@ per page session with `Security.setOverrideCertificateErrors`, answered through
 `Security.handleCertificateError`; it is a deprecated CDP domain. A refused certificate ends a
 `goto` with a reason that names the host rule.
 
+- **Page sessions only.** An iframe session refuses the `Security` domain (`Command can only be
+  executed on top-level targets`), and Chromium raises the certificate errors of every frame of
+  a page, out-of-process iframes included, on the page's session (spike 05).
+- **A dropped error is recovered once.** While an error waits for its answer, any commit
+  elsewhere in the page (another frame's document, even a `pushState`) makes Chromium forget it:
+  the answer comes back `Unknown event id` and the frame stays empty (spike 05). The pump sends
+  an accepted answer with nothing awaited before it and awaits the reply in a task of its own;
+  on `Unknown event id` it sends `Page.navigate {url, frameId}` on the page's session, once
+  (`cert::Requests`). The frame is the one whose latest `Page.frameRequestedNavigation` (from
+  the page's session or one of its iframe sessions) has exactly the error's URL: none when two
+  frames of the page wait on that URL, nor for a `formSubmissionPost` or a `reload`. The entry
+  goes when the frame commits (`Page.frameNavigated`), detaches (`Page.frameDetached`) or its
+  session ends. A second drop is left as it is. `Browser::recovered_certificate_drops()` counts
+  the recoveries. sh1ft's own navigation of the main frame is not covered: its answer already
+  reports the failed load.
+
+## Sessions and events
+
+- **Attach.** Every page and iframe session calls `Target.setAutoAttach {autoAttach, flatten,
+  waitForDebuggerOnStart: true}`, so its iframes and workers wait for sh1ft. When a target
+  attaches, the pump installs it if it is a page or an iframe, then sends
+  `Runtime.runIfWaitingForDebugger` to **every** attached session, workers and service workers
+  included, also when the install failed: a session left waiting hangs its target. Workers get
+  no domain. Cross-origin iframes (`localhost` inside `127.0.0.1` is another site) attach on
+  their page's session; same-origin ones stay in the page's target.
+- **Install** (`browser.rs`, in order, before the page is handed out): `Security.enable` and
+  `Security.setOverrideCertificateErrors` (pages only), `Page.enable`,
+  `Page.setLifecycleEventsEnabled`, the password watcher
+  (`Page.addScriptToEvaluateOnNewDocument {source, worldName: "sh1ft"}`), `Runtime.enable`,
+  `Log.enable`, `Network.enable` (50 MB of response bodies per page, 10 MB per response),
+  `Target.setAutoAttach`.
+- **The `sh1ft` world.** The watcher's registration creates an isolated world named `sh1ft` in
+  every new document of an installed session (not in a target's first `about:blank`). The page
+  shares its DOM, not its JavaScript: `__sh1ftSensitive` is `undefined` to the page. The
+  watcher (`watcher.js`) keeps there a `WeakSet` of every input that was sensitive at any moment
+  since the document loaded (`type=password`, or an `autocomplete` naming `current-password`,
+  `new-password` or `one-time-code`): the scan at `DOMContentLoaded`, `focusin`, `input` and
+  `change` in capture (`composedPath()[0]`), and a `MutationObserver` on the document and on
+  every open shadow root it meets, which also records an input whose old `type` was
+  `password`. A shadow root attached to a host already in the page, and never focused nor typed
+  into, is not seen.
+- **Frames** (`frames.rs`): the pump keeps, per frame id, the session its document runs in, its
+  default context and its `sh1ft` world, from `Runtime.executionContextCreated`,
+  `executionContextDestroyed`, `executionContextsCleared` (per session) and
+  `Target.detachedFromTarget`. Each change gives the frame a new generation, never reused.
+  `Page::frames()` reads it; the main frame's id is its target's.
+- **Routes in the CDP reader**, which never waits:
+  - **lifecycle**, unbounded, read by the pump: page load and lifecycle, navigations
+    (`frameNavigated`, `navigatedWithinDocument`, `frameRequestedNavigation`, `frameDetached`),
+    dialogs, contexts, certificate errors, `Target.*`, `Inspector.*`;
+  - **record**: `Runtime.consoleAPICalled`, `Runtime.exceptionThrown`, `Log.entryAdded` and
+    `Network.requestWillBeSent`, `requestWillBeSentExtraInfo`, `responseReceived`,
+    `responseReceivedExtraInfo`, `loadingFinished`, `loadingFailed` go to the `Recorder` given to
+    `Cdp::launch`, called by the reader itself, in order and without loss; it must return at
+    once. `Page.frameNavigated` is recorded too (the navigation mark) and then sent on the
+    lifecycle route. `Browser::start` records nothing yet; `Browser::start_recording` takes the
+    recorder;
+  - **frame**: the newest screencast frame, a slot of one;
+  - **noise**: everything else, at most 1,024 waiting, then dropped and counted.
+
 ## Viewport and screencast
 
 - The viewport is 1280x800 CSS pixels at scale 2 until `sh1ft browser resize`. The page never

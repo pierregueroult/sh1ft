@@ -7,7 +7,7 @@
 )]
 
 use serde_json::{Value, json};
-use sh1ft_browser::{Browser, Viewport};
+use sh1ft_browser::{Browser, Event, Recorder, Viewport};
 
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream, UdpSocket};
@@ -36,6 +36,28 @@ pub async fn start(profile: &Profile) -> Browser {
     )
     .await
     .expect("start")
+}
+
+/// A browser on the shipped Chromium, at the default viewport, whose page events go to
+/// `recorder`.
+pub async fn start_recording(profile: &Profile, recorder: Arc<dyn Recorder>) -> Browser {
+    within(
+        Duration::from_secs(30),
+        Browser::start_recording(&chromium(), &profile.0, Viewport::DEFAULT, recorder),
+    )
+    .await
+    .expect("start")
+}
+
+/// Records nothing.
+pub struct NoRecord;
+
+impl Recorder for NoRecord {
+    fn record(&self, _event: &Event) {}
+}
+
+pub fn no_record() -> Arc<dyn Recorder> {
+    Arc::new(NoRecord)
 }
 
 /// The value of `expression` in the page.
@@ -298,8 +320,14 @@ fn serve(mut stream: TcpStream, stop: &AtomicBool) {
                 .flatten();
             let reply = match body {
                 Some(body) => {
+                    // A worker's script must be served as JavaScript.
+                    let kind = if name.ends_with(".js") {
+                        "text/javascript"
+                    } else {
+                        "text/html"
+                    };
                     let mut reply = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        "HTTP/1.1 200 OK\r\nContent-Type: {kind}; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                         body.len()
                     )
                     .into_bytes();

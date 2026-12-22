@@ -1,8 +1,9 @@
 //! The task browser's page: navigation, history, viewport, screenshots, the screencast and the
 //! owner's input.
 
-use crate::browser::{Control, Subscribers};
+use crate::browser::{Control, Shared, Subscribers};
 use crate::dialogs::Dismissed;
+use crate::frames::Frames;
 use crate::input::OwnerInput;
 use crate::queue::{Queue, QueueGuard};
 use crate::screencast::{self, Frame, Relay};
@@ -80,6 +81,8 @@ pub struct Page {
     target: String,
     subscribers: Subscribers,
     dismissed: Arc<Mutex<Dismissed>>,
+    /// The frames' contexts, kept by the pump.
+    frames: Arc<Mutex<Frames>>,
     viewport: Mutex<Viewport>,
     /// Never receives: it closes when the browser does.
     closed: Receiver<()>,
@@ -97,17 +100,22 @@ impl Page {
         cdp: Arc<Cdp>,
         session: String,
         target: String,
-        subscribers: Subscribers,
-        dismissed: Arc<Mutex<Dismissed>>,
+        shared: Shared,
         viewport: Viewport,
         closed: Receiver<()>,
     ) -> Page {
+        let Shared {
+            subscribers,
+            dismissed,
+            frames,
+        } = shared;
         Page {
             cdp,
             session,
             target,
             subscribers,
             dismissed,
+            frames,
             viewport: Mutex::new(viewport),
             closed,
             queue: Queue::default(),
@@ -132,6 +140,12 @@ impl Page {
     /// The flat CDP session of the page.
     pub fn session(&self) -> &str {
         &self.session
+    }
+
+    /// The frames of the page and their contexts, as the pump last saw them. Held briefly:
+    /// the pump waits for it.
+    pub fn frames(&self) -> MutexGuard<'_, Frames> {
+        lock(&self.frames)
     }
 
     /// Navigates, retrying a refused connection every 250 ms for 30 s (or `timeout` if longer),

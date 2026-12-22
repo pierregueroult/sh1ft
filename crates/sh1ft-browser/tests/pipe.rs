@@ -1,5 +1,7 @@
 //! The CDP client against the real Chromium shipped with sh1ft.
 
+mod support;
+
 use serde_json::json;
 use sh1ft_browser::{BrowserError, Cdp};
 use std::os::unix::fs::PermissionsExt;
@@ -86,7 +88,8 @@ async fn within<T>(limit: Duration, future: impl Future<Output = T>) -> T {
 fn chromium_answers_on_the_pipe() {
     let profile = Profile::new("answers");
     smol::block_on(async {
-        let (cdp, _child) = Cdp::launch(&chromium(), &profile.0).expect("launch");
+        let (cdp, _child) =
+            Cdp::launch(&chromium(), &profile.0, support::no_record()).expect("launch");
         let version = within(
             Duration::from_secs(20),
             cdp.call(None, "Browser.getVersion", json!({})),
@@ -104,7 +107,8 @@ fn chromium_answers_on_the_pipe() {
 fn no_tcp_listener() {
     let profile = Profile::new("listener");
     smol::block_on(async {
-        let (cdp, child) = Cdp::launch(&chromium(), &profile.0).expect("launch");
+        let (cdp, child) =
+            Cdp::launch(&chromium(), &profile.0, support::no_record()).expect("launch");
         within(
             Duration::from_secs(20),
             cdp.call(None, "Browser.getVersion", json!({})),
@@ -139,7 +143,8 @@ fn no_tcp_listener() {
 fn dropping_cdp_ends_chromium() {
     let profile = Profile::new("drop");
     smol::block_on(async {
-        let (cdp, child) = Cdp::launch(&chromium(), &profile.0).expect("launch");
+        let (cdp, child) =
+            Cdp::launch(&chromium(), &profile.0, support::no_record()).expect("launch");
         within(
             Duration::from_secs(20),
             cdp.call(None, "Browser.getVersion", json!({})),
@@ -160,7 +165,8 @@ fn dropping_cdp_ends_chromium() {
 fn dropping_the_child_kills_chromium() {
     let profile = Profile::new("child");
     smol::block_on(async {
-        let (cdp, child) = Cdp::launch(&chromium(), &profile.0).expect("launch");
+        let (cdp, child) =
+            Cdp::launch(&chromium(), &profile.0, support::no_record()).expect("launch");
         within(
             Duration::from_secs(20),
             cdp.call(None, "Browser.getVersion", json!({})),
@@ -179,7 +185,8 @@ fn dropping_the_child_kills_chromium() {
 fn a_killed_chromium_fails_the_call_in_flight() {
     let profile = Profile::new("killed");
     smol::block_on(async {
-        let (cdp, child) = Cdp::launch(&chromium(), &profile.0).expect("launch");
+        let (cdp, child) =
+            Cdp::launch(&chromium(), &profile.0, support::no_record()).expect("launch");
         let limit = Duration::from_secs(20);
         let targets = within(limit, cdp.call(None, "Target.getTargets", json!({})))
             .await
