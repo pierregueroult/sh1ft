@@ -115,9 +115,9 @@ The spec's four "verified in task 1" points, and its "Cost" targets. The checks 
 - [ ] **Step 1: Write the failing tests**
   - `cdp.rs`: `record_events_reach_the_recorder_without_loss` (5,000 `Runtime.consoleAPICalled` with no noise reader: the recorder counts 5,000, a call still gets its reply); `a_main_frame_navigation_is_recorded_and_lifecycle`.
   - `frames.rs`: `contexts_fill_and_clear_the_registry` (created isolated `sh1ft` and default for one frame, destroyed, cleared per session, detached target drops its frames).
-  - `tests/sessions.rs`: `a_dedicated_worker_runs` (parity 9: `worker.html` posts to a worker and sets `document.title` from its answer within 2 s); `a_cross_origin_iframe_is_installed` (its session has the `sh1ft` world and `Network` events with its session id reach the recorder); `the_watcher_remembers_a_shown_password` (type in a `type=password` input through `Page::input`, flip it to `text` by script, then `__sh1ftSensitive.has(input)` is `true` in the `sh1ft` world); `the_page_cannot_see_the_watcher` (`typeof __sh1ftSensitive` is `undefined` in the default world).
+  - `tests/sessions.rs`: `a_dedicated_worker_runs` (parity 9: `worker.html` posts to a worker and sets `document.title` from its answer within 2 s); `a_cross_origin_iframe_is_installed` (its session has the `sh1ft` world and `Network` events with its session id reach the recorder); `the_watcher_remembers_a_shown_password` (type in a `type=password` input through `Page::input`, flip it to `text` by script, then `__sh1ftSensitive.has(input)` is `true` in the `sh1ft` world); `the_page_cannot_see_the_watcher` (`typeof __sh1ftSensitive` is `undefined` in the default world); `a_self_signed_local_iframe_loads_through_the_pump` (through `Browser::start`, not raw CDP: a page on `127.0.0.1` holding `https://localhost:<tls port>/` self-signed, the iframe's title is read; the same iframe on the machine's LAN address is refused).
 - [ ] **Step 2: Run** `cargo test -p sh1ft-browser` - Expected: FAIL.
-- [ ] **Step 3: Implement.** Step 1's callers of `Cdp::launch` pass a recorder that ignores everything until Task 4.
+- [ ] **Step 3: Implement.** Every caller of `Cdp::launch` passes a recorder: `src/browser.rs` (`Browser::start`) one that ignores everything until Task 4, and the tests `tests/pipe.rs`, `tests/launch.rs`, `tests/cdp_checks.rs` a no-op one from `tests/support/mod.rs`.
 - [ ] **Step 4: Run** - Expected: PASS, step 1's tests included.
 - [ ] **Step 5: Commit** `feat(runtime): attach iframes and workers and record page events`
 
@@ -125,7 +125,7 @@ The spec's four "verified in task 1" points, and its "Cost" targets. The checks 
 
 **Files:**
 - Create: `crates/sh1ft-browser/src/record.rs`, `src/logs.rs` (console and request rings)
-- Modify: `src/browser.rs` (`Browser::start` takes the record), `src/fleet.rs` (`counters_path`), `src/error.rs` (`UnknownRequest`), `src/lib.rs`
+- Modify: `src/browser.rs` (`Browser::start` takes the record), `src/fleet.rs` (`counters_path`), `src/error.rs` (`UnknownRequest`), `src/lib.rs`; the callers of `Browser::start`: `src/browser.rs` tests, `tests/fleet.rs`, `tests/support/mod.rs`, and `crates/sh1ft/src/window/browsers.rs` (`browser_for`: a record opened on `counters_path` for each start until Task 9 keeps one per task; `api_error_of` maps `UnknownRequest` to `Internal` until Task 9 gives it its code), so the workspace builds after this task
 - Test: unit tests in each; `tests/record.rs`
 
 **Interfaces:**
@@ -180,7 +180,7 @@ The spec's four "verified in task 1" points, and its "Cost" targets. The checks 
 
 **Files:**
 - Create: `crates/sh1ft-browser/src/snapshot.rs`, `src/find.rs`, `src/files.rs`, fixture `app.html` (parity 1: headings, links, labelled inputs, a filled password in a field, in a `cell`, in a `button`'s content, a controlled input whose `value` attribute holds a password, a "show" button, a hidden button, `aria-hidden` content, an open shadow root, a same-origin and a cross-origin iframe)
-- Modify: `src/page.rs`, `src/error.rs`, `src/lib.rs`
+- Modify: `src/page.rs`, `src/error.rs`, `src/lib.rs`, `crates/sh1ft/src/window/browsers.rs` (`api_error_of` maps the new variants to `Internal` until Task 9 gives them their codes: its `match` is exhaustive)
 - Test: unit tests in `find.rs`, `files.rs`; `tests/snapshot.rs`
 
 **Interfaces:**
@@ -263,7 +263,7 @@ The spec's four "verified in task 1" points, and its "Cost" targets. The checks 
 
 **Files:**
 - Create: `crates/sh1ft-api/src/text.rs`
-- Modify: `crates/sh1ft-api/src/wire.rs`, `crates/sh1ft-api/src/lib.rs`, `crates/sh1ft/src/window/browsers.rs` (records, routing, the control and use table), `crates/sh1ft-cli/src/args.rs`, `main.rs`, `output.rs`, `crates/sh1ft-cli/src/context.md`
+- Modify: `crates/sh1ft-api/src/wire.rs`, `crates/sh1ft-api/src/lib.rs`, `crates/sh1ft/src/api/handlers.rs` (`check_browser_call`: a `Snapshot.filename` must be absolute like `Screenshot`'s), `crates/sh1ft/src/window/browsers.rs` (records, routing, the control and use table), `crates/sh1ft-cli/src/args.rs`, `main.rs`, `output.rs`, `crates/sh1ft-cli/src/context.md`
 - Create: `crates/sh1ft/src/window/browser_commands.rs` (`run_command` and the file helpers move here from `browsers.rs`, which is past 1,400 lines)
 - Test: their test modules; `crates/sh1ft-cli/tests/command.rs`; `crates/sh1ft/tests/api.rs`
 
@@ -271,7 +271,7 @@ The spec's four "verified in task 1" points, and its "Cost" targets. The checks 
 - Consumes: everything of Phase B.
 - Produces (wire):
   - `BrowserCommand` gains `Snapshot { target: Option<String>, depth: Option<u32>, filename: Option<PathBuf> }`, `Find { text: String }`, `Console { level: Option<String>, all: bool, clear: bool }`, `Requests { filter: Option<String>, static_too: bool, all: bool, clear: bool }`, `Request { n: u64 }`, `Eval { js: String, target: Option<String> }`; `Screenshot` gains `target: Option<String>` (`#[serde(default)]`).
-  - `BrowserResult` gains `text: Option<String>` (the printed block, already cut) and `new: BugCounts` (`#[serde(default)]`), `BugCounts` the wire twin of `NewCounts` with the same fields (`sh1ft-browser` does not depend on `sh1ft-api`); `browser_commands.rs` converts with one `From<NewCounts>`, and the bug line's text is built once, by `BugCounts::line(&self) -> Option<String>` (`New since last command: 1 console error, 1 failed request (run sh1ft browser console, requests)`, plurals, `None` when zero): the CLI prints it from `new` after a success, the app puts it at the end of `detail` on a failure.
+  - `BrowserResult` gains `text: Option<String>` (the printed block, already cut) and `new: BugCounts` (`#[serde(default)]`), `BugCounts` (`Default`) the wire twin of `NewCounts` with the same fields (`sh1ft-browser` does not depend on `sh1ft-api`); `browser_commands.rs` converts with one `From<NewCounts>`, and the bug line's text is built once, by `BugCounts::line(&self) -> Option<String>` (`New since last command: 1 console error, 1 failed request (run sh1ft browser console, requests)`, plurals, `None` when zero): the CLI prints it from `new` after a success, the app puts it at the end of `detail` on a failure.
   - `text::clean(s: &str) -> Cow<'_, str>`, `text::escape_json(s: &str) -> String` (the same characters as `\uXXXX`, surrogate pairs for non-BMP Cf).
   - `ApiError` gains `detail: Option<String>` (`#[serde(default)]`); `ErrorCode` gains `StaleRef`, `NoMatch`, `StrictMode`, `EvalError`, `UnknownRequest`, `NoBrowser`.
   - `WorkspaceWindow.records: HashMap<String, Arc<TaskRecord>>`, made on a task's first browser start from `counters_path`, handed to every `Browser::start` of that task, removed with the task (folder deleted as step 1 does); `end_logs` on close, pane close, task close, quit, not on crash or idle stop.
@@ -286,11 +286,12 @@ The spec's four "verified in task 1" points, and its "Cost" targets. The checks 
 
 - [ ] **Step 1: Write the failing tests**
   - `text.rs`: `controls_and_format_characters_are_escaped` (`"a\u{202E}b\u{7}c\u{200B}\n\t"` -> `a\u{202e}b\u{7}c\u{200b}` with newline and tab kept); `json_escape_covers_the_same_set`.
+  - `handlers.rs`: `a_relative_snapshot_filename_is_refused`.
   - `wire.rs`: `the_bug_line_reads_as_the_spec_shows` (plurals, `None` when zero); one round trip per new command against fixed JSON; `screenshot` without `target` still parses (old JSON); the six codes in `snake_case`; `ApiError` without `detail` parses.
   - `args.rs`: `snapshot_takes_a_target_and_depth`; `console_level_and_flags`; `requests_flags`; `request_needs_a_number`; `eval_takes_js_then_a_target`; `screenshot_full_page_with_a_target_is_refused`.
   - `output.rs`: `the_bug_line_follows_the_answer`; `a_failure_prints_reason_then_detail`; `json_escapes_format_characters`; Review Focus 3, `a_title_with_a_bidi_override_is_cleaned`.
   - `browser_commands.rs`: `log_readers_never_start_a_browser` (`no_browser`); `eval_is_refused_under_control_snapshot_is_not`; `log_readers_do_not_count_as_use`.
-  - `tests/api.rs`: `a_pane_snapshots_its_page` (fixture title in the YAML, a `snapshot-r1.yml` under `<run>/browser/<key>/files/`); `a_500_shows_in_the_next_answers_bug_line`; `a_stale_ref_carries_the_snapshot`; `references_survive_a_close_and_open` (`e` numbers after `close` then `open` are above the previous ones, read from `counters.json`); `two_tasks_never_see_each_others_logs`.
+  - `tests/api.rs`: `a_pane_snapshots_its_page` (fixture title in the YAML, a `snapshot-r1.yml` under `<run>/browser/<key>/files/`); `a_500_shows_in_the_next_answers_bug_line`; `a_stale_ref_carries_the_snapshot`; `references_survive_a_close_and_open` (`e` numbers after `close` then `open` are above the previous ones, read from `counters.json`); `two_tasks_never_see_each_others_logs`; `page_text_is_cleaned_everywhere` (a fixture whose title, a button name, a console message and an `eval` value hold `\u{202E}` and `\u{7}`: the `Page:` line, the snapshot text and its `snapshot-r<n>.yml`, `console` and `eval` all show `\u{202e}`, and none holds a raw U+202E or U+0007 (BEL may arrive already escaped by JSON or YAML as `\u0007` or `\x07`)).
   - `command.rs`: `browser_help_lists_step_2` (no socket: lists `snapshot`, `find`, `console`, `requests`, `request`, `eval`); `context_prints_the_text_in_a_pane` still passes under 2000.
 - [ ] **Step 2: Run** `cargo test -p sh1ft-api -p sh1ft-cli -p sh1ft` - Expected: FAIL.
 - [ ] **Step 3: Implement.**
