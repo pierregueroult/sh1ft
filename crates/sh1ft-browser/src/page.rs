@@ -6,6 +6,7 @@ use crate::dialogs::Dismissed;
 use crate::frames::Frames;
 use crate::input::OwnerInput;
 use crate::queue::{Queue, QueueGuard};
+use crate::record::TaskRecord;
 use crate::screencast::{self, Frame, Relay};
 use crate::{BrowserError, Cdp, Event, base64, cert};
 use serde_json::{Value, json};
@@ -83,6 +84,8 @@ pub struct Page {
     dismissed: Arc<Mutex<Dismissed>>,
     /// The frames' contexts, kept by the pump.
     frames: Arc<Mutex<Frames>>,
+    /// The task's logs and counters, which outlive this page.
+    record: Arc<TaskRecord>,
     viewport: Mutex<Viewport>,
     /// Never receives: it closes when the browser does.
     closed: Receiver<()>,
@@ -101,6 +104,7 @@ impl Page {
         session: String,
         target: String,
         shared: Shared,
+        record: Arc<TaskRecord>,
         viewport: Viewport,
         closed: Receiver<()>,
     ) -> Page {
@@ -116,6 +120,7 @@ impl Page {
             subscribers,
             dismissed,
             frames,
+            record,
             viewport: Mutex::new(viewport),
             closed,
             queue: Queue::default(),
@@ -135,6 +140,11 @@ impl Page {
 
     pub(crate) fn set_control(&self, control: Control) {
         *lock(&self.control) = control;
+    }
+
+    /// The task's record: its console, requests, bug counts and counters.
+    pub fn record(&self) -> &TaskRecord {
+        &self.record
     }
 
     /// The flat CDP session of the page.

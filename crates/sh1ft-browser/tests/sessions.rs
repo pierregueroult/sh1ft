@@ -4,33 +4,16 @@
 mod support;
 
 use serde_json::{Value, json};
-use sh1ft_browser::{Browser, Event, FrameInfo, MouseButton, OwnerInput, Recorder};
+use sh1ft_browser::{Browser, FrameInfo, MouseButton, OwnerInput};
 use std::collections::HashSet;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
-use support::{Profile, Server, TlsServer, evaluate, start, start_recording};
+use support::{Profile, Server, TlsServer, evaluate, start};
 
 const TIMEOUT: Duration = Duration::from_secs(10);
 /// How long an iframe may take to load once its page has.
 const FRAME_LIMIT: Duration = Duration::from_secs(10);
 /// The title of `frames-child.html`.
 const CHILD_TITLE: &str = "Brumelonde - Cadre";
-
-/// Every recorded event, in the reader's order.
-#[derive(Default)]
-struct Seen(Mutex<Vec<Event>>);
-
-impl Seen {
-    fn events(&self) -> MutexGuard<'_, Vec<Event>> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-}
-
-impl Recorder for Seen {
-    fn record(&self, event: &Event) {
-        self.events().push(event.clone());
-    }
-}
 
 /// Polls `found` every 20 ms until it gives something, for up to `limit`.
 async fn until<T>(what: &str, limit: Duration, mut found: impl AsyncFnMut() -> Option<T>) -> T {
@@ -174,8 +157,7 @@ fn a_cross_origin_iframe_is_installed() {
     let profile = Profile::new("sessions-iframe");
     let server = Server::start();
     smol::block_on(async {
-        let seen = Arc::new(Seen::default());
-        let browser = start_recording(&profile, seen.clone()).await;
+        let browser = start(&profile).await;
         let cross = server.url_on("localhost", "/frames-child.html");
         let url = server.url(&format!("/frames.html?same=0&cross={cross}"));
         browser.page().goto(&url, TIMEOUT).await.expect("goto");
@@ -205,13 +187,10 @@ fn a_cross_origin_iframe_is_installed() {
         assert_eq!(fetched, Some(json!(200)));
         let index = server.url_on("localhost", "/index.html");
         until("the iframe's request", FRAME_LIMIT, async || {
-            seen.events()
+            let requests = browser.page().record().requests(true);
+            requests
                 .iter()
-                .any(|e| {
-                    e.method == "Network.requestWillBeSent"
-                        && e.session.as_deref() == Some(iframe.session.as_str())
-                        && e.params["request"]["url"] == index.as_str()
-                })
+                .any(|r| r.session == iframe.session && r.url == index)
                 .then_some(())
         })
         .await;
@@ -297,8 +276,7 @@ fn a_self_signed_local_iframe_loads_through_the_pump() {
     let server = Server::start();
     let tls = TlsServer::serving("sessions-tls", "frames-child.html");
     smol::block_on(async {
-        let seen = Arc::new(Seen::default());
-        let browser = start_recording(&profile, seen.clone()).await;
+        let browser = start(&profile).await;
         let cross = format!("https://localhost:{}/frames-child.html", tls.port());
         let url = server.url(&format!("/frames.html?same=0&cross={cross}"));
         browser.page().goto(&url, TIMEOUT).await.expect("goto");
@@ -313,16 +291,11 @@ fn a_self_signed_local_iframe_loads_through_the_pump() {
         let url = server.url(&format!("/frames.html?same=0&cross={lan}"));
         browser.page().goto(&url, TIMEOUT).await.expect("goto");
         let failure = until("the refused iframe", FRAME_LIMIT, async || {
-            let events = seen.events();
-            let request = events.iter().find_map(|e| {
-                (e.method == "Network.requestWillBeSent"
-                    && e.params["request"]["url"] == lan.as_str())
-                .then(|| e.params["requestId"].clone())
-            })?;
-            events.iter().find_map(|e| {
-                (e.method == "Network.loadingFailed" && e.params["requestId"] == request)
-                    .then(|| e.params["errorText"].clone())
-            })
+            let requests = browser.page().record().requests(true);
+            requests
+                .into_iter()
+                .find(|r| r.url == lan)
+                .and_then(|r| r.failure)
         })
         .await;
         // The pump's `cancel` aborts the request.
@@ -332,19 +305,19 @@ fn a_self_signed_local_iframe_loads_through_the_pump() {
     });
 }
 
-/// Tells `requests` each time a request for `url` starts, from the reader itself.
-struct Starts {
-    url: String,
-    requests: smol::channel::Sender<()>,
+/// The number of the newest request the task's log holds.
+fn newest_request(browser: &Browser) -> u64 {
+    let requests = browser.page().record().requests(true);
+    requests.last().map_or(0, |r| r.n)
 }
 
-impl Recorder for Starts {
-    fn record(&self, event: &Event) {
-        if event.method == "Network.requestWillBeSent" && event.params["request"]["url"] == self.url
-        {
-            let _ = self.requests.try_send(());
-        }
-    }
+/// How many requests for `url` numbered above `after` the task's log holds.
+fn starts_after(browser: &Browser, url: &str, after: u64) -> usize {
+    let requests = browser.page().record().requests(true);
+    requests
+        .iter()
+        .filter(|r| r.n > after && r.url == url)
+        .count()
 }
 
 /// The page commits while the cross-origin iframe's certificate error waits, and Chromium drops
@@ -360,25 +333,20 @@ fn a_dropped_certificate_error_is_recovered() {
     let tls = TlsServer::serving("sessions-dropped", "frames-child.html");
     smol::block_on(async {
         let cross = format!("https://localhost:{}/frames-child.html", tls.port());
-        let (requests, started) = smol::channel::unbounded();
-        let starts = Arc::new(Starts {
-            url: cross.clone(),
-            requests,
-        });
-        let browser = start_recording(&profile, starts).await;
+        let browser = start(&profile).await;
         let url = server.url(&format!("/frames.html?commits=1&cross={cross}"));
         let mut old = HashSet::new();
         let mut loads = 0;
         while browser.recovered_certificate_drops() == 0 && loads < 100 {
             loads += 1;
-            while started.try_recv().is_ok() {}
+            let before = newest_request(&browser);
             let load = async {
                 browser.page().goto(&url, TIMEOUT).await.expect("goto");
                 loaded_iframe(&browser, &cross, &old).await
             };
             let stop_at_replay = async {
-                for _ in 0..2 {
-                    let _ = started.recv().await;
+                while starts_after(&browser, &cross, before) < 2 {
+                    smol::Timer::after(Duration::from_millis(1)).await;
                 }
                 evaluate(&browser, "stopCommits()").await;
                 std::future::pending().await

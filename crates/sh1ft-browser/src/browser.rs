@@ -8,7 +8,8 @@ use crate::frames::{Frames, WORLD};
 use crate::group;
 use crate::page::{Page, Viewport};
 use crate::queue::Queue;
-use crate::{BrowserError, Cdp, Event, Recorder};
+use crate::record::TaskRecord;
+use crate::{BrowserError, Cdp, Event};
 use serde_json::{Value, json};
 use smol::channel::{Receiver, Sender};
 use smol::process::Child;
@@ -56,33 +57,18 @@ pub struct Browser {
     _pump: Task<()>,
 }
 
-/// Until the task's record exists, page events go nowhere.
-struct Unrecorded;
-
-impl Recorder for Unrecorded {
-    fn record(&self, _event: &Event) {}
-}
-
 impl Browser {
     /// Launches Chromium on `profile` (made private by `fleet::prepare`), opens one page with
-    /// the certificate rule installed and applies `viewport`.
+    /// the certificate rule installed and applies `viewport`. The page's console and requests
+    /// go to `record`, the task's, which the page keeps.
     pub async fn start(
         exe: &Path,
         profile: &Path,
         viewport: Viewport,
-    ) -> Result<Browser, BrowserError> {
-        Browser::start_recording(exe, profile, viewport, Arc::new(Unrecorded)).await
-    }
-
-    /// `start`, with the page's console and requests written to `recorder`.
-    pub async fn start_recording(
-        exe: &Path,
-        profile: &Path,
-        viewport: Viewport,
-        recorder: Arc<dyn Recorder>,
+        record: Arc<TaskRecord>,
     ) -> Result<Browser, BrowserError> {
         crate::fleet::prepare(profile)?;
-        let (cdp, child) = Cdp::launch(exe, profile, recorder)?;
+        let (cdp, child) = Cdp::launch(exe, profile, record.clone())?;
         let pid = child.id();
         let cdp = Arc::new(cdp);
         let (ready_tx, ready) = smol::channel::unbounded();
@@ -111,7 +97,16 @@ impl Browser {
             let (target, session) = open_page(&cdp, &ready).await?;
             // A page's main frame has its target's id.
             lock(&shared.frames).set_main(&target);
-            let page = Page::new(cdp.clone(), session, target, shared, viewport, closed);
+            record.set_main_session(&session);
+            let page = Page::new(
+                cdp.clone(),
+                session,
+                target,
+                shared,
+                record,
+                viewport,
+                closed,
+            );
             page.apply_viewport(viewport).await?;
             Ok(page)
         };
@@ -653,7 +648,8 @@ mod tests {
         let missing = dir.join("no-chromium");
         let new = dir.join("Hôtel Brumelonde/profile");
         let start = |profile: &Path| {
-            smol::block_on(Browser::start(&missing, profile, Viewport::DEFAULT)).err()
+            let record = Arc::new(TaskRecord::open(dir.join("counters.json")));
+            smol::block_on(Browser::start(&missing, profile, Viewport::DEFAULT, record)).err()
         };
 
         assert!(matches!(start(&new), Some(BrowserError::Launch(_))));

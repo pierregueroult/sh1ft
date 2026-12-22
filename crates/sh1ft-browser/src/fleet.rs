@@ -21,6 +21,12 @@ pub fn files_dir(run: &Path, task: &str) -> Result<PathBuf, BrowserError> {
     Ok(task_dir(run, task)?.join("files"))
 }
 
+/// `<run>/browser/<task>/counters.json`, for a valid task key only (see `is_task_key`): the
+/// task's frame and reference counters, kept past its browsers.
+pub fn counters_path(run: &Path, task: &str) -> Result<PathBuf, BrowserError> {
+    Ok(task_dir(run, task)?.join("counters.json"))
+}
+
 fn task_dir(run: &Path, task: &str) -> Result<PathBuf, BrowserError> {
     if !is_task_key(task) {
         return Err(BrowserError::Refused(format!("not a task key: {task:?}")));
@@ -36,11 +42,27 @@ pub fn is_task_key(task: &str) -> bool {
 /// Writes `bytes` to the file `path`, created or replaced, never through a symlink: a `path`
 /// that is one fails as `InvalidInput`, its target left as it was.
 pub fn write_no_follow(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    std::fs::OpenOptions::new()
+    open_no_follow(path, None)?.write_all(bytes)
+}
+
+/// `write_no_follow`, the file left with mode 0600 whether new or not.
+pub(crate) fn write_private_no_follow(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut file = open_no_follow(path, Some(0o600))?;
+    file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    file.write_all(bytes)
+}
+
+fn open_no_follow(path: &Path, mode: Option<u32>) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options
         .write(true)
         .create(true)
         .truncate(true)
-        .custom_flags(libc::O_NOFOLLOW)
+        .custom_flags(libc::O_NOFOLLOW);
+    if let Some(mode) = mode {
+        options.mode(mode);
+    }
+    options
         .open(path)
         .map_err(|error| match error.raw_os_error() {
             Some(libc::ELOOP) => std::io::Error::new(
@@ -48,8 +70,7 @@ pub fn write_no_follow(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
                 "is a symlink, never written through",
             ),
             _ => error,
-        })?
-        .write_all(bytes)
+        })
 }
 
 /// Creates `dir` and its missing parents with mode 0700, then refuses it unless it is a real

@@ -7,7 +7,7 @@
 )]
 
 use serde_json::{Value, json};
-use sh1ft_browser::{Browser, Event, Recorder, Viewport};
+use sh1ft_browser::{Browser, Event, Recorder, TaskRecord, Viewport};
 
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream, UdpSocket};
@@ -28,22 +28,13 @@ pub async fn within<T>(limit: Duration, future: impl Future<Output = T>) -> T {
     .await
 }
 
-/// A browser on the shipped Chromium, at the default viewport.
+/// A browser on the shipped Chromium, at the default viewport, with a record of its own whose
+/// counters live in the profile folder.
 pub async fn start(profile: &Profile) -> Browser {
+    let record = Arc::new(TaskRecord::open(profile.0.join("counters.json")));
     within(
         Duration::from_secs(30),
-        Browser::start(&chromium(), &profile.0, Viewport::DEFAULT),
-    )
-    .await
-    .expect("start")
-}
-
-/// A browser on the shipped Chromium, at the default viewport, whose page events go to
-/// `recorder`.
-pub async fn start_recording(profile: &Profile, recorder: Arc<dyn Recorder>) -> Browser {
-    within(
-        Duration::from_secs(30),
-        Browser::start_recording(&chromium(), &profile.0, Viewport::DEFAULT, recorder),
+        Browser::start(&chromium(), &profile.0, Viewport::DEFAULT, record),
     )
     .await
     .expect("start")

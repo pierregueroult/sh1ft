@@ -18,7 +18,9 @@ use futures::future::{self, Shared};
 use gpui::{AppContext, Context, Entity, Focusable, RenderImage, Task, Window};
 use sh1ft_api::{ApiError, BROWSER_TIMEOUT_MS, BrowserCommand, BrowserResult, Call, ErrorCode};
 use sh1ft_browser::fleet::{self, Ending, Use};
-use sh1ft_browser::{Browser, BrowserError, Control, Navigation, PageInfo, Viewport, launch};
+use sh1ft_browser::{
+    Browser, BrowserError, Control, Navigation, PageInfo, TaskRecord, Viewport, launch,
+};
 
 use super::WorkspaceWindow;
 use crate::browser::overlay::Overlay;
@@ -264,8 +266,10 @@ impl WorkspaceWindow {
                 "this window has no run folder".into(),
             )));
         };
-        let profile = match fleet::profile_dir(&run, task) {
-            Ok(profile) => profile,
+        let (profile, counters) = match fleet::profile_dir(&run, task)
+            .and_then(|profile| Ok((profile, fleet::counters_path(&run, task)?)))
+        {
+            Ok(paths) => paths,
             Err(error) => return Task::ready(Err(error)),
         };
         // An ended or stopping Chromium is reaped first; its profile stays for the new one.
@@ -303,7 +307,9 @@ impl WorkspaceWindow {
                     if let Some(task_dir) = profile.parent() {
                         fleet::prepare(task_dir)?;
                     }
-                    Browser::start(&exe, &profile, Viewport::DEFAULT).await
+                    // Until the window keeps one record per task, each start opens one.
+                    let record = Arc::new(TaskRecord::open(counters));
+                    Browser::start(&exe, &profile, Viewport::DEFAULT, record).await
                 })
                 .await
                 .map(Arc::new)?;
@@ -1247,6 +1253,7 @@ fn api_error_of(error: BrowserError) -> ApiError {
         BrowserError::Closed => ErrorCode::BrowserClosed,
         BrowserError::Refused(_) => ErrorCode::BadRequest,
         BrowserError::Protocol { .. }
+        | BrowserError::UnknownRequest { .. }
         | BrowserError::Timeout(_)
         | BrowserError::Launch(_)
         | BrowserError::Navigation { .. } => ErrorCode::Internal,

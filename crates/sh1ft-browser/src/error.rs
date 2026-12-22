@@ -17,6 +17,11 @@ pub enum BrowserError {
     Navigation { url: String, reason: String },
     /// The owner has taken control of the browser: agent commands that act on the page fail.
     OwnerHasControl,
+    /// `request <n>` named a request the task's log does not keep; `kept` is the range it does.
+    UnknownRequest {
+        asked: u64,
+        kept: Option<(u64, u64)>,
+    },
 }
 
 impl fmt::Display for BrowserError {
@@ -31,6 +36,13 @@ impl fmt::Display for BrowserError {
             Self::Refused(reason) => write!(f, "refused: {reason}"),
             Self::Navigation { url, reason } => write!(f, "could not load {url}: {reason}"),
             Self::OwnerHasControl => f.write_str("the owner has taken control of the browser"),
+            Self::UnknownRequest {
+                asked,
+                kept: Some((first, last)),
+            } => write!(f, "unknown request {asked} (kept: {first} to {last})"),
+            Self::UnknownRequest { asked, kept: None } => {
+                write!(f, "unknown request {asked} (no request is kept)")
+            }
         }
     }
 }

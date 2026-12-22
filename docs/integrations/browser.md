@@ -77,13 +77,25 @@ Under the window's run folder, one folder per task, named by the task's key (16 
 characters, nothing else is accepted as a path):
 
 ```
-<run>/browser/<key>/profile    Chromium's user data
-<run>/browser/<key>/files      screenshots, outside the repository
+<run>/browser/<key>/profile        Chromium's user data
+<run>/browser/<key>/files          screenshots, outside the repository
+<run>/browser/<key>/counters.json  the task's frame and reference counters
 ```
 
-Both are mode 0700; a folder that is a symlink, a file or another user's is refused, and one
-open to others is narrowed. At the next start, folders of tasks that no longer exist are
+Both folders are mode 0700; a folder that is a symlink, a file or another user's is refused, and
+one open to others is narrowed. At the next start, folders of tasks that no longer exist are
 deleted.
+
+`counters.json` (`fleet::counters_path`) holds the last frame sequence given and the highest
+reference number given in any frame: `{"frame_seq": 2, "highest": 40}`. It outlives the task's
+browsers and sh1ft itself, so a restarted browser never hands out a number an agent may still
+hold. While a record lives, each frame sequence has its own floor; a new record starts every
+frame above `highest`. Two numbers keep the file a few bytes however many frames a task meets,
+so it always rereads whole (a file over 4 KB is not ours). It is written whole, mode 0600, to a temp name of its own
+(`fleet::write_private_no_follow`) then renamed over the file, under the counters' own mutex,
+each time one of its two numbers rises; a symlink at its path is left as it is and never read through. A file
+missing, unreadable or not JSON reads as zeros. A browser's end keeps it, so a task folder that
+holds one stays until the next app start, like one holding files.
 
 ## Lifecycle
 
@@ -165,10 +177,49 @@ per page session with `Security.setOverrideCertificateErrors`, answered through
     `responseReceivedExtraInfo`, `loadingFinished`, `loadingFailed` go to the `Recorder` given to
     `Cdp::launch`, called by the reader itself, in order and without loss; it must return at
     once. `Page.frameNavigated` is recorded too (the navigation mark) and then sent on the
-    lifecycle route. `Browser::start` records nothing yet; `Browser::start_recording` takes the
-    recorder;
+    lifecycle route. `Browser::start` takes the task's `TaskRecord` as the recorder and the page
+    keeps it (`Page::record`);
   - **frame**: the newest screencast frame, a slot of one;
   - **noise**: everything else, at most 1,024 waiting, then dropped and counted.
+
+## The task record
+
+One `TaskRecord` per task (`record.rs`), handed to each `Browser::start` of the task. Until the
+window keeps one per task, each start opens a new one on `counters.json`, so
+the logs begin again with each browser.
+
+- **Logs** (`logs.rs`), appended by the CDP reader under the logs' mutex, held for one append,
+  never across I/O:
+  - **console**: `Runtime.consoleAPICalled`, `Runtime.exceptionThrown` and `Log.entryAdded` of
+    every page and iframe session, the last 1,000 (older ones dropped and counted). Levels:
+    `error` and `assert` are errors, `warning` a warning, `debug` debug, any other console type
+    info; `Log` levels by name, `verbose` debug; an uncaught exception is an error
+    (`Uncaught TypeError: ...`). Arguments as Chromium describes them. Text cut at 2,000
+    characters; an error keeps its first 5 stack frames under it, one a line
+    (`    at name (url:line:column)`, the name cut at 200 characters); the source is `url:line:column`, 1-based, URLs cut at
+    500 characters.
+  - **requests**: from `Network.requestWillBeSent`, `requestWillBeSentExtraInfo`,
+    `responseReceived`, `responseReceivedExtraInfo`, `loadingFinished`, `loadingFailed`, the last
+    500, numbered per task from 1 (numbers go on past a browser's end), keyed by `requestId`,
+    each redirect an entry of its own (the previous one gets the redirect's status and headers).
+    `data:`, `blob:` and WebSockets are left out. Each entry remembers the last session that
+    reported it. The `ExtraInfo` headers (with `Cookie` and `Set-Cookie`) win over the others; an
+    `ExtraInfo` event that comes before its request waits for it (500 at most); a redirect hop
+    keeps the headers of its own `responseReceivedExtraInfo` (`Set-Cookie` of a login's 302).
+    URL cut at 4,096 characters, the headers of one request each way at 16 KB (the rest
+    dropped), the method at 64 characters, the MIME type at 200.
+  - **navigation marks**: the main frame's `Page.frameNavigated` on the page's session (no
+    `parentId`) is a mark, kept in a ring of 500 of its own. "Since the last navigation" is the
+    console entries after the mark, and the requests of the mark's `loaderId` (its document
+    request, which comes before the mark) or started after it.
+- **Bug counts**, since the task's previous `take_new`: console errors, warnings, uncaught
+  exceptions, failed requests (a `loadingFailed` that is not a cancel, or a status of 400 or
+  more, counted once) and dialogs (`record_dialogs`). A `Log.entryAdded` whose source is
+  `network` is listed, not counted: its request already is. `page_bugs` counts the errors and
+  failed requests since the last navigation, `bug_requests` lists those requests.
+- **Counters**: `next_frame_seq` (1, 2, ...; 0 is the main frame), `ref_floor`, `raise`, kept in
+  `counters.json` (see "Profiles and files").
+- **`end_logs`** empties the logs and marks at the browser's end; the counters stay.
 
 ## Viewport and screencast
 
