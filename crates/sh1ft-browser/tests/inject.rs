@@ -113,27 +113,28 @@ fn every_script_call_works_on_the_pinned_script() {
             .expect("the heading's line");
         let reference = first_ref(heading_line).to_owned();
         let highest = inject::highest_ref(page, &injected).await.expect("highest");
+        let scope = page.scope();
         assert!(highest >= 1, "{highest}");
 
-        let by_ref = inject::ref_of(page, &injected, &reference)
+        let by_ref = inject::ref_of(page, &injected, &scope, &reference)
             .await
             .expect("ref_of")
             .expect("the reference resolves");
         assert_eq!(
-            inject::ref_of(page, &injected, "e999")
+            inject::ref_of(page, &injected, &scope, "e999")
                 .await
                 .expect("ref_of"),
             None
         );
 
-        let heading = match inject::resolve(page, &injected, "internal:role=heading", true)
+        let heading = match inject::resolve(page, &injected, &scope, "internal:role=heading", true)
             .await
             .expect("resolve")
         {
             Resolved::One(object) => object,
             other => panic!("one heading expected, got {other:?}"),
         };
-        match inject::resolve(page, &injected, "h1, p", true)
+        match inject::resolve(page, &injected, &scope, "h1, p", true)
             .await
             .expect("resolve")
         {
@@ -144,11 +145,11 @@ fn every_script_call_works_on_the_pinned_script() {
             other => panic!("a strict mode violation expected, got {other:?}"),
         }
         assert!(matches!(
-            inject::resolve(page, &injected, "h1, p", false).await,
+            inject::resolve(page, &injected, &scope, "h1, p", false).await,
             Ok(Resolved::One(_))
         ));
         assert_eq!(
-            inject::resolve(page, &injected, "#nothing", true)
+            inject::resolve(page, &injected, &scope, "#nothing", true)
                 .await
                 .expect("resolve"),
             Resolved::None
@@ -208,7 +209,7 @@ fn every_script_call_works_on_the_pinned_script() {
             "{renamed}"
         );
         assert_eq!(
-            inject::ref_of(page, &injected, &reference)
+            inject::ref_of(page, &injected, &scope, &reference)
                 .await
                 .expect("ref_of"),
             None
@@ -292,8 +293,9 @@ fn a_hostile_page_is_still_read() {
         assert!(yaml.contains("button \"Réserver une chambre\""), "{yaml}");
         let reference = first_ref(&yaml).to_owned();
         let page = browser.page();
+        let scope = page.scope();
         assert!(
-            inject::ref_of(page, &injected, &reference)
+            inject::ref_of(page, &injected, &scope, &reference)
                 .await
                 .expect("ref_of")
                 .is_some()

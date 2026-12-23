@@ -3,7 +3,9 @@
 //! frame's tree, then for each `iframe` node it rendered, the frame behind it with the remaining
 //! depth, grafted under that node. The merged tree is rendered by the first frame's instance.
 
-use crate::inject::{self, FrameTree, Injected, Resolved, RootSpec};
+use crate::inject::{self, FrameTree, Injected, RootSpec};
+use crate::scope::Scope;
+use crate::target::{self, left, reference_seq};
 use crate::{BrowserError, Page};
 use serde_json::{Value, json};
 use std::future::Future;
@@ -14,7 +16,7 @@ use std::time::{Duration, Instant};
 const NO_ROOT_PAUSE: Duration = Duration::from_millis(100);
 
 /// How long an answer saying the document is gone waits for the frame's events to say so too.
-const GONE_GRACE: Duration = Duration::from_millis(500);
+pub(crate) const GONE_GRACE: Duration = Duration::from_millis(500);
 
 /// What Chromium answers when a call reaches a document that is gone. `uniqueContextId not
 /// found` is Chromium 159's answer to an evaluation in a world destroyed since, in the same
@@ -73,7 +75,7 @@ fn generation(page: &Page, frame_id: &str) -> Option<u64> {
 }
 
 /// Whether `frame_id`'s contexts are no longer those of `started` by `until`.
-async fn new_document(
+pub(crate) async fn new_document(
     page: &Page,
     frame_id: &str,
     started: Option<u64>,
@@ -103,7 +105,8 @@ async fn new_document(
 }
 
 async fn whole(page: &Page, depth: Option<u32>, deadline: Instant) -> Result<String, BrowserError> {
-    let (injected, tree) = document_tree(page, depth, deadline).await?;
+    let scope = page.scope();
+    let (injected, tree) = document_tree(page, &scope, depth, deadline).await?;
     render(page, &injected, &tree).await
 }
 
@@ -113,12 +116,14 @@ async fn partial(
     depth: Option<u32>,
     deadline: Instant,
 ) -> Result<String, BrowserError> {
-    let (injected, element) = element(page, target, deadline).await?;
-    let tree = frame_tree(page, &injected, RootSpec::Element(element), depth, deadline)
+    let element = target::element(page, target, deadline).await?;
+    let (injected, scope) = (&element.injected, &element.scope);
+    let root = RootSpec::Element(element.object.clone());
+    let tree = frame_tree(page, injected, scope, root, depth, deadline)
         .await
-        .map_err(|error| in_document(page, &injected, error))?
+        .map_err(|error| in_document(page, injected, error))?
         .ok_or_else(|| missing(target))?;
-    render(page, &injected, &tree).await
+    render(page, injected, &tree).await
 }
 
 /// The answer for a target whose element is gone: a reference is stale, a selector matches
@@ -146,12 +151,13 @@ async fn render(page: &Page, injected: &Injected, tree: &Value) -> Result<String
 /// The main frame's tree from its root, looked for again while the document has none.
 async fn document_tree(
     page: &Page,
+    scope: &Scope,
     depth: Option<u32>,
     deadline: Instant,
 ) -> Result<(Injected, Value), BrowserError> {
     loop {
         let injected = inject::instance(page, page.main_frame_id(), left(deadline)).await?;
-        let tree = frame_tree(page, &injected, RootSpec::Body, depth, deadline)
+        let tree = frame_tree(page, &injected, scope, RootSpec::Body, depth, deadline)
             .await
             .map_err(|error| in_document(page, &injected, error))?;
         if let Some(tree) = tree {
@@ -161,66 +167,15 @@ async fn document_tree(
     }
 }
 
-/// The element `target` names, and the instance of its frame: a reference in its frame's
-/// table, else a selector of the main frame, which must match exactly one element.
-async fn element(
-    page: &Page,
-    target: &str,
-    deadline: Instant,
-) -> Result<(Injected, String), BrowserError> {
-    let Some(seq) = reference_seq(target) else {
-        let injected = inject::instance(page, page.main_frame_id(), left(deadline)).await?;
-        let resolved = inject::resolve(page, &injected, target, true)
-            .await
-            .map_err(|error| in_document(page, &injected, error))?;
-        return match resolved {
-            Resolved::One(element) => Ok((injected, element)),
-            Resolved::None => Err(BrowserError::NoMatch {
-                target: target.to_owned(),
-                hint: None,
-            }),
-            Resolved::Many { count, detail } => Err(BrowserError::StrictMode {
-                target: target.to_owned(),
-                count,
-                detail,
-            }),
-        };
-    };
-    let stale = || BrowserError::StaleRef {
-        reference: target.to_owned(),
-    };
-    let frame_id = inject::frame_of_seq(page, seq)
-        .filter(|frame_id| page.frame(frame_id).is_some())
-        .ok_or_else(stale)?;
-    let injected = inject::instance(page, &frame_id, left(deadline)).await?;
-    let element = inject::ref_of(page, &injected, target)
-        .await
-        .map_err(|error| in_document(page, &injected, error))?
-        .ok_or_else(stale)?;
-    Ok((injected, element))
-}
-
-/// The frame number of a reference (`e5` is 0, `f2e4` is 2), or `None` for anything else.
-fn reference_seq(target: &str) -> Option<u32> {
-    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
-    let (frame, number) = target.split_once('e')?;
-    if !digits(number) {
-        return None;
-    }
-    match frame.strip_prefix('f') {
-        None if frame.is_empty() => Some(0),
-        Some(seq) if digits(seq) => seq.parse().ok().filter(|&seq| seq > 0),
-        _ => None,
-    }
-}
-
 type Tree<'a> = Pin<Box<dyn Future<Output = Result<Option<Value>, BrowserError>> + 'a>>;
 
 /// The snapshot of one frame from `root`, its iframes merged; `None` while the document has no
 /// root. The task's counters are raised to the frame's highest reference once it is taken.
+/// The iframes' elements are objects of `scope`.
 fn frame_tree<'a>(
     page: &'a Page,
     injected: &'a Injected,
+    scope: &'a Scope,
     root: RootSpec,
     depth: Option<u32>,
     deadline: Instant,
@@ -249,7 +204,8 @@ fn frame_tree<'a>(
                 Below::Levels(levels) => (levels, false),
                 Below::Roots => (Some(1), true),
             };
-            if let Some(child) = child_tree(page, injected, &reference, levels, deadline).await {
+            let child = child_tree(page, injected, scope, &reference, levels, deadline).await;
+            if let Some(child) = child {
                 frames.push(FrameTree {
                     json: text(&child)?.to_owned(),
                     base_uri: child["baseURI"].clone(),
@@ -295,11 +251,14 @@ fn below(depth: Option<u32>, at: u64) -> Below {
 async fn child_tree(
     page: &Page,
     parent: &Injected,
+    scope: &Scope,
     reference: &str,
     depth: Option<u32>,
     deadline: Instant,
 ) -> Option<Value> {
-    let element = inject::ref_of(page, parent, reference).await.ok()??;
+    let element = inject::ref_of(page, parent, scope, reference)
+        .await
+        .ok()??;
     let node = page
         .queued(
             Some(&parent.session),
@@ -314,7 +273,7 @@ async fn child_tree(
     let injected = inject::instance(page, frame_id, left(deadline))
         .await
         .ok()?;
-    frame_tree(page, &injected, RootSpec::Body, depth, deadline)
+    frame_tree(page, &injected, scope, RootSpec::Body, depth, deadline)
         .await
         .ok()?
 }
@@ -330,7 +289,7 @@ fn text(snapshot: &Value) -> Result<&str, BrowserError> {
 }
 
 /// An error of a call into the instance's document: `Navigated` when that document is gone.
-fn in_document(page: &Page, injected: &Injected, error: BrowserError) -> BrowserError {
+pub(crate) fn in_document(page: &Page, injected: &Injected, error: BrowserError) -> BrowserError {
     let moved = page.frame(&injected.frame_id).map(|f| f.generation) != Some(injected.generation);
     if moved {
         BrowserError::Navigated
@@ -340,29 +299,14 @@ fn in_document(page: &Page, injected: &Injected, error: BrowserError) -> Browser
 }
 
 /// Whether Chromium answered that the context or the object is gone.
-fn is_gone(error: &BrowserError) -> bool {
+pub(crate) fn is_gone(error: &BrowserError) -> bool {
     matches!(error, BrowserError::Protocol { message, .. }
         if GONE.iter().any(|gone| message.contains(gone)))
-}
-
-fn left(deadline: Instant) -> Duration {
-    deadline.saturating_duration_since(Instant::now())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_reference_names_its_frame() {
-        assert_eq!(reference_seq("e5"), Some(0));
-        assert_eq!(reference_seq("f2e14"), Some(2));
-        for not_one in [
-            "", "e", "f2e", "fe5", "f0e5", "e5x", "x5", "button", "#e5", "f2x4",
-        ] {
-            assert_eq!(reference_seq(not_one), None, "{not_one}");
-        }
-    }
 
     #[test]
     fn a_missing_target_is_stale_only_for_a_reference() {

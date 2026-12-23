@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="fr">
+<head><meta charset="utf-8"><title>Brumelonde - Requêtes</title></head>
+<body>
+<h1>Hôtel Brumelonde &amp; Spa</h1>
+<script>
+  // In the cross-origin frame (?child): one request of its own. Else a 500, a refused port
+  // (?refused=<port>), a redirect, a POST, a cookie, and the frame from ?cross=.
+  const query = new URLSearchParams(location.search);
+  if (query.has("child")) {
+    fetch("/status/203");
+  } else {
+    fetch("/status/500");
+    const refused = query.get("refused");
+    if (/^\d+$/.test(refused || "")) fetch(`http://127.0.0.1:${refused}/sante`).catch(() => {});
+    fetch("/redirect?to=/status/200");
+    fetch("/echo", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ chambre: "Suite", nuits: 2 }),
+    });
+    fetch("/cookie");
+    const cross = query.get("cross");
+    if (cross && /^http:\/\/localhost:\d+\/requests\.html\?child$/.test(cross)) {
+      const frame = document.createElement("iframe");
+      frame.id = "cross";
+      frame.src = cross;
+      document.body.append(frame);
+    }
+  }
+</script>
+</body>
+</html>

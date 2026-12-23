@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="fr">
+<head><meta charset="utf-8"><title>Brumelonde - Console</title>
+<meta http-equiv="Content-Security-Policy" content="img-src 'none'">
+</head>
+<body>
+<h1>Hôtel Brumelonde &amp; Spa</h1>
+<script>
+  // In the cross-origin frame (?child): an uncaught error. Else a log, a warning, an error, an
+  // unhandled rejection and an image the policy blocks at load, and the frame from ?cross=.
+  const query = new URLSearchParams(location.search);
+  if (query.has("child")) {
+    throw new Error("Brumelonde: le cadre a échoué");
+  }
+  console.log("Brumelonde: page chargée");
+  console.warn("Brumelonde: plus que 2 chambres");
+  console.error("Brumelonde: aucune chambre libre le 24");
+  Promise.reject(new Error("Brumelonde: réservation refusée"));
+  const image = document.createElement("img");
+  image.alt = "Bloquée";
+  image.src = "/pixel.png";
+  document.body.append(image);
+  const cross = query.get("cross");
+  if (cross && /^http:\/\/localhost:\d+\/console\.html\?child$/.test(cross)) {
+    const frame = document.createElement("iframe");
+    frame.id = "cross";
+    frame.src = cross;
+    document.body.append(frame);
+  }
+</script>
+</body>
+</html>

@@ -8,9 +8,10 @@ use crate::inject::Instances;
 use crate::input::OwnerInput;
 use crate::queue::{Queue, QueueGuard};
 use crate::record::TaskRecord;
+use crate::scope::Scope;
 use crate::screencast::{self, Frame, Relay};
-use crate::snapshot;
-use crate::{BrowserError, Cdp, Event, base64, cert};
+use crate::target::{self, Element};
+use crate::{BrowserError, Cdp, Event, base64, cert, element_shot, eval, snapshot};
 use serde_json::{Value, json};
 use smol::Timer;
 use smol::channel::{Receiver, Sender};
@@ -175,6 +176,15 @@ impl Page {
         lock(&self.instances)
     }
 
+    pub(crate) fn cdp(&self) -> &Cdp {
+        &self.cdp
+    }
+
+    /// A new object group for the remote objects of one command, released when it drops.
+    pub fn scope(&self) -> Scope {
+        Scope::new(self.cdp.clone())
+    }
+
     /// A CDP call of a command that reads the page, sent in the queue's agent slot held only
     /// while it is sent: the owner's input keeps its place, the reply is awaited outside the
     /// slot. The owner's control is not checked: reading the page is always allowed.
@@ -237,8 +247,8 @@ impl Page {
     }
 
     /// Playwright's aria snapshot in its `ai` mode as YAML, iframes merged, within `timeout`:
-    /// of the page, waited for while the document has no root yet, or of `target`, a reference
-    /// (`e5`, `f2e4`) or a selector of the main frame. `depth` limits the levels shown.
+    /// of the page, waited for while the document has no root yet, or of `target`'s element
+    /// (`Page::resolve`). `depth` limits the levels shown.
     pub async fn snapshot(
         &self,
         target: Option<&str>,
@@ -248,6 +258,40 @@ impl Page {
         let deadline = Instant::now() + timeout;
         let take = snapshot::take(self, target, depth, deadline);
         self.guarded(before(deadline, take, || "the snapshot".to_owned()))
+            .await
+    }
+
+    /// The element `target` names (a reference, a locator or a CSS selector of the main frame),
+    /// a selector being looked for until `timeout` while it matches nothing.
+    pub async fn resolve(&self, target: &str, timeout: Duration) -> Result<Element, BrowserError> {
+        let deadline = Instant::now() + timeout;
+        let element = target::element(self, target, deadline);
+        self.guarded(before(deadline, element, || target.to_owned()))
+            .await
+    }
+
+    /// The value of `js`, an expression or a function, in the page's main world, as text; a
+    /// function is called with `target`'s element. Refused while the owner has control.
+    pub async fn eval(
+        &self,
+        js: &str,
+        target: Option<&str>,
+        timeout: Duration,
+    ) -> Result<String, BrowserError> {
+        let deadline = Instant::now() + timeout;
+        self.guarded(eval::run(self, js, target, deadline)).await
+    }
+
+    /// A PNG of `target`'s element once it is visible and stable, and the element's label
+    /// (`e5`, or `element` for a selector).
+    pub async fn element_screenshot(
+        &self,
+        target: &str,
+        timeout: Duration,
+    ) -> Result<(Vec<u8>, String), BrowserError> {
+        let deadline = Instant::now() + timeout;
+        let shot = element_shot::capture(self, target, deadline);
+        self.guarded(before(deadline, shot, || target.to_owned()))
             .await
     }
 
@@ -478,14 +522,14 @@ impl Page {
 
     /// The queue's slot for an agent command that acts on the page, unless the owner has
     /// control, before or while it waited.
-    async fn agent_slot(&self) -> Result<QueueGuard, BrowserError> {
+    pub(crate) async fn agent_slot(&self) -> Result<QueueGuard, BrowserError> {
         self.agents_may_act()?;
         let slot = self.queue.agent().await?;
         self.agents_may_act()?;
         Ok(slot)
     }
 
-    fn agents_may_act(&self) -> Result<(), BrowserError> {
+    pub(crate) fn agents_may_act(&self) -> Result<(), BrowserError> {
         match self.control() {
             Control::Shared => Ok(()),
             Control::Owner => Err(BrowserError::OwnerHasControl),
@@ -842,7 +886,7 @@ fn is_detached(error: &BrowserError) -> bool {
 }
 
 /// `work`, or `Timeout(what())` at `deadline`.
-async fn before<T>(
+pub(crate) async fn before<T>(
     deadline: Instant,
     work: impl Future<Output = Result<T, BrowserError>>,
     what: impl FnOnce() -> String,

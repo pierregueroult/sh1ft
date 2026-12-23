@@ -2,6 +2,7 @@
 //! API: every call sh1ft makes into it, every method and hook it names, is in this file and in
 //! `wrapper.js`, so a pin that renames one fails here (`tests/inject.rs`).
 
+use crate::scope::{self, Scope};
 use crate::{BrowserError, Page};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -239,7 +240,7 @@ pub async fn aria_snapshot_json(
         RootSpec::Element(object) => json!({"objectId": object}),
     };
     let arguments = vec![root, json!({"value": BODY}), json!({"value": depth})];
-    let result = call(page, injected, SNAPSHOT, arguments, true).await?;
+    let result = call(page, injected, SNAPSHOT, arguments, None).await?;
     let value = result["value"].clone();
     Ok((!value.is_null()).then_some(value))
 }
@@ -278,7 +279,7 @@ pub async fn merge_frames(
         return JSON.stringify(nodes);
     }";
     let arguments = vec![json!({"value": tree}), json!({"value": frames})];
-    let result = call(page, injected, MERGE, arguments, true).await?;
+    let result = call(page, injected, MERGE, arguments, None).await?;
     string(&result)
 }
 
@@ -304,14 +305,16 @@ pub async fn render_yaml(
     tree: &str,
 ) -> Result<String, BrowserError> {
     const RENDER: &str = "function(tree) { return this.render(JSON.parse(tree)); }";
-    let result = call(page, injected, RENDER, vec![json!({"value": tree})], true).await?;
+    let result = call(page, injected, RENDER, vec![json!({"value": tree})], None).await?;
     string(&result)
 }
 
-/// The element `selector` names in the frame's document; in strict mode, several are `Many`.
+/// The element `selector` names in the frame's document, an object of `scope`; in strict mode,
+/// several are `Many`.
 pub async fn resolve(
     page: &Page,
     injected: &Injected,
+    scope: &Scope,
     selector: &str,
     strict: bool,
 ) -> Result<Resolved, BrowserError> {
@@ -327,7 +330,7 @@ pub async fn resolve(
         }
     }";
     let arguments = vec![json!({"value": selector}), json!({"value": strict})];
-    let result = call(page, injected, RESOLVE, arguments, false).await?;
+    let result = call(page, injected, RESOLVE, arguments, Some(scope)).await?;
     if let Some(object) = result["objectId"].as_str() {
         return Ok(Resolved::One(object.to_owned()));
     }
@@ -358,7 +361,7 @@ pub async fn as_locator(
         injected,
         AS_LOCATOR,
         vec![json!({"value": selector})],
-        true,
+        None,
     )
     .await?;
     string(&result)
@@ -379,7 +382,7 @@ pub async fn parse_and_check(
         injected,
         PARSE,
         vec![json!({"value": selector})],
-        true,
+        None,
     )
     .await?;
     Ok(match result["value"].as_str() {
@@ -409,18 +412,19 @@ pub async fn element_states(
         json!({"value": states}),
         json!({"value": frame_visible}),
     ];
-    let result = call(page, injected, STATES, arguments, true).await?;
+    let result = call(page, injected, STATES, arguments, None).await?;
     Ok(match result["value"].as_str() {
         Some(missing) => Err(missing.to_owned()),
         None => Ok(()),
     })
 }
 
-/// The element a reference names in the frame's table (its `objectId`), while it is connected
-/// and still carries that reference.
+/// The element a reference names in the frame's table (its `objectId`, an object of `scope`),
+/// while it is connected and still carries that reference.
 pub async fn ref_of(
     page: &Page,
     injected: &Injected,
+    scope: &Scope,
     reference: &str,
 ) -> Result<Option<String>, BrowserError> {
     const REF_OF: &str = "function(reference) {
@@ -429,37 +433,44 @@ pub async fn ref_of(
         return carried ? element : null;
     }";
     let arguments = vec![json!({"value": reference})];
-    let result = call(page, injected, REF_OF, arguments, false).await?;
+    let result = call(page, injected, REF_OF, arguments, Some(scope)).await?;
     Ok(result["objectId"].as_str().map(str::to_owned))
 }
 
 /// The highest reference number given in the instance's world, or its floor.
 pub async fn highest_ref(page: &Page, injected: &Injected) -> Result<u64, BrowserError> {
     const HIGHEST: &str = "function() { return this.sync(); }";
-    let result = call(page, injected, HIGHEST, Vec::new(), true).await?;
+    let result = call(page, injected, HIGHEST, Vec::new(), None).await?;
     result["value"]
         .as_u64()
         .ok_or_else(|| script_error(format!("no reference number: {result}")))
 }
 
-/// `function` called with the wrapper's object as `this`; its result, a `RemoteObject`.
+/// `function` called with the wrapper's object as `this`; its result, a `RemoteObject`: an
+/// object of `scope` when one is given, else a value. A value's call can still make an object,
+/// the exception it throws, released as soon as it is read.
 async fn call(
     page: &Page,
     injected: &Injected,
     function: &str,
     arguments: Vec<Value>,
-    by_value: bool,
+    scope: Option<&Scope>,
 ) -> Result<Value, BrowserError> {
+    let group = scope.map_or(scope::THROWN, |scope| scope.group(&injected.session));
     let params = json!({
         "functionDeclaration": function,
         "objectId": injected.object,
         "arguments": arguments,
-        "returnByValue": by_value,
+        "returnByValue": scope.is_none(),
         "awaitPromise": true,
+        "objectGroup": group,
     });
     let reply = page
         .queued(Some(&injected.session), "Runtime.callFunctionOn", params)
         .await?;
+    if scope.is_none() && reply.get("exceptionDetails").is_some() {
+        scope::release(page.cdp(), &injected.session, scope::THROWN);
+    }
     answer(&reply).cloned()
 }
 

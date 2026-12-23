@@ -240,16 +240,17 @@ fn a_reference_survives_a_second_and_a_partial_snapshot() {
         // A selector names an element too.
         let by_selector = snapshot(&browser, Some("nav")).await;
         assert_eq!(by_selector, part);
+        // A selector that matches nothing is looked for until the timeout.
         let missing = browser
             .page()
-            .snapshot(Some("#nulle-part"), None, TIMEOUT)
+            .snapshot(Some("#nulle-part"), None, Duration::from_millis(500))
             .await;
-        assert_eq!(
-            missing,
-            Err(BrowserError::NoMatch {
-                target: "#nulle-part".into(),
-                hint: None
-            })
+        assert!(
+            matches!(
+                &missing,
+                Err(BrowserError::NoMatch { target, hint: Some(_) }) if target == "#nulle-part"
+            ),
+            "{missing:?}"
         );
         browser.close().await;
     });

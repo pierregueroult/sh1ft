@@ -621,7 +621,7 @@ fn location(url: &Value, line: &Value, column: &Value) -> Option<String> {
 }
 
 /// The first `limit` characters of `text`.
-fn cut(text: &str, limit: usize) -> String {
+pub(crate) fn cut(text: &str, limit: usize) -> String {
     match text.char_indices().nth(limit) {
         Some((end, _)) => text[..end].to_owned(),
         None => text.to_owned(),

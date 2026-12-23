@@ -20,6 +20,8 @@ pub struct FrameInfo {
     pub isolated_unique: Option<String>,
     /// The page's own context.
     pub default: Option<i64>,
+    /// Its `uniqueId`, set and cleared with `default`.
+    pub default_unique: Option<String>,
     /// Changes whenever a context of the frame comes or goes: whatever was made in an older
     /// generation is gone. Never reused, even by a frame that comes back.
     pub generation: u64,
@@ -92,6 +94,7 @@ impl Frames {
                 isolated: None,
                 isolated_unique: None,
                 default: None,
+                default_unique: None,
                 generation,
             });
         if frame.session != session {
@@ -100,12 +103,15 @@ impl Frames {
             frame.isolated = None;
             frame.isolated_unique = None;
             frame.default = None;
+            frame.default_unique = None;
         }
+        let unique = context["uniqueId"].as_str().map(str::to_owned);
         if default {
             frame.default = Some(id);
+            frame.default_unique = unique;
         } else {
             frame.isolated = Some(id);
-            frame.isolated_unique = context["uniqueId"].as_str().map(str::to_owned);
+            frame.isolated_unique = unique;
         }
         frame.generation = generation;
     }
@@ -118,6 +124,7 @@ impl Frames {
             }
             if frame.default == Some(id) {
                 frame.default = None;
+                frame.default_unique = None;
                 frame.generation = generation;
             }
             if frame.isolated == Some(id) {
@@ -134,6 +141,7 @@ impl Frames {
         for frame in self.frames.values_mut() {
             if frame.session == session {
                 frame.default = None;
+                frame.default_unique = None;
                 frame.isolated = None;
                 frame.isolated_unique = None;
                 frame.generation = generation;
@@ -232,6 +240,28 @@ mod tests {
             Some((None, None)),
             "moved to another renderer"
         );
+    }
+
+    /// The page's own context keeps its unique id the same way, for `eval`.
+    #[test]
+    fn the_default_context_keeps_its_unique_id() {
+        let mut frames = Frames::default();
+        let unique = |frames: &Frames| frames.by_frame("F1").map(|f| f.default_unique.clone());
+        frames.observe(&created("S1", 1, "F1", None));
+        frames.observe(&created("S1", 2, "F1", Some("sh1ft")));
+        assert_eq!(unique(&frames), Some(Some("S1-1".into())));
+        frames.observe(&destroyed("S1", 1));
+        assert_eq!(unique(&frames), Some(None));
+        frames.observe(&created("S1", 3, "F1", None));
+        frames.observe(&created("S2", 4, "F1", Some("sh1ft")));
+        assert_eq!(unique(&frames), Some(None), "moved to another renderer");
+        frames.observe(&created("S2", 5, "F1", None));
+        frames.observe(&event(
+            Some("S2"),
+            "Runtime.executionContextsCleared",
+            json!({}),
+        ));
+        assert_eq!(unique(&frames), None);
     }
 
     #[test]

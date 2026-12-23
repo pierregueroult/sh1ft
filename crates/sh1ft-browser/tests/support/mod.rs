@@ -173,8 +173,10 @@ pub fn lan_ipv4() -> Ipv4Addr {
 }
 
 /// Serves `tests/fixtures` over HTTP on 127.0.0.1, plus `/never.png` (headers, then nothing,
-/// until the server stops), `/hang` (no answer at all), `/redirect?to=<url>` (a 302) and
-/// `/late/<fixture>` (the connection accepted, the fixture served 2 s later).
+/// until the server stops), `/hang` (no answer at all), `/redirect?to=<url>` (a 302),
+/// `/late/<fixture>` (the connection accepted, the fixture served 2 s later), `/status/<n>`
+/// (that status, `status <n>` as text), `/cookie` (a `Set-Cookie` of `COOKIE`), `/echo` (the
+/// request's body sent back as JSON) and `/pixel.png` (the bytes of `PIXEL`).
 pub struct Server {
     port: u16,
     stop: Arc<AtomicBool>,
@@ -253,6 +255,46 @@ fn accept_loop(listener: &TcpListener, stop: &Arc<AtomicBool>) {
     }
 }
 
+/// What `/cookie` sets.
+pub const COOKIE: &str = "session=brumelonde-7f3a; Path=/; HttpOnly";
+
+/// What `/pixel.png` serves: not a whole PNG, bytes that are not UTF-8.
+pub const PIXEL: [u8; 8] = [0x89, b'P', b'N', b'G', 0, 1, 2, 0xff];
+
+/// A reply with `status`, the extra header lines (each ending with CRLF) and `body`.
+fn reply(status: &str, extra: &str, kind: &str, body: &[u8]) -> Vec<u8> {
+    let mut reply = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\n{extra}Connection: close\r\n\r\n",
+        body.len()
+    )
+    .into_bytes();
+    reply.extend_from_slice(body);
+    reply
+}
+
+/// The body after the head in `request`, read on to its `Content-Length`.
+fn request_body(stream: &mut TcpStream, request: &[u8]) -> Vec<u8> {
+    let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return Vec::new();
+    };
+    let head = String::from_utf8_lossy(&request[..end]).to_ascii_lowercase();
+    let length = head
+        .lines()
+        .find_map(|line| line.strip_prefix("content-length:"))
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .unwrap_or(0);
+    let mut body = request[end + 4..].to_vec();
+    let mut chunk = [0u8; 4096];
+    while body.len() < length {
+        match stream.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => body.extend_from_slice(&chunk[..n]),
+        }
+    }
+    body.truncate(length);
+    body
+}
+
 fn serve(mut stream: TcpStream, stop: &AtomicBool) {
     // An accepted socket inherits the listener's non-blocking mode on macOS.
     let _ = stream.set_nonblocking(false);
@@ -278,7 +320,30 @@ fn serve(mut stream: TcpStream, stop: &AtomicBool) {
         }
         None => path,
     };
+    if let Some(code) = path.strip_prefix("/status/") {
+        let code: u16 = code.parse().unwrap_or(500);
+        let body = format!("status {code}");
+        let status = format!("{code} Status");
+        let _ = stream.write_all(&reply(
+            &status,
+            "",
+            "text/plain; charset=utf-8",
+            body.as_bytes(),
+        ));
+        return;
+    }
     match path {
+        "/cookie" => {
+            let extra = format!("Set-Cookie: {COOKIE}\r\n");
+            let _ = stream.write_all(&reply("200 OK", &extra, "text/plain", b"ok"));
+        }
+        "/echo" => {
+            let body = request_body(&mut stream, &request);
+            let _ = stream.write_all(&reply("200 OK", "", "application/json", &body));
+        }
+        "/pixel.png" => {
+            let _ = stream.write_all(&reply("200 OK", "", "image/png", &PIXEL));
+        }
         "/never.png" => {
             let _ = stream.write_all(
                 b"HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: 100000\r\n\r\n",

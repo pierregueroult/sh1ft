@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="fr">
+<head><meta charset="utf-8"><title>Brumelonde - Cibles</title></head>
+<body>
+<nav id="nav" aria-label="Principale"><a id="lien-chambres" href="#chambres">Chambres</a> <a id="lien-spa" href="#spa">Spa</a></nav>
+<h1 id="titre">Hôtel Brumelonde &amp; Spa</h1>
+<h2 id="chambres">Nos chambres</h2>
+<ul id="liste">
+  <li id="double" class="chambre">Double</li>
+  <li id="suite" class="chambre">Suite</li>
+  <li id="familiale" class="chambre">Familiale</li>
+</ul>
+<label id="label-nom">Nom <input id="nom" placeholder="Votre nom"></label>
+<label for="arrivee">Date d'arrivée</label><input id="arrivee" type="date">
+<img id="logo" alt="Logo Brumelonde" width="10" height="10" src="data:image/gif;base64,R0lGODlhAQABAAAAACw=">
+<span id="fermer" title="Fermer la fenêtre">x</span>
+<input id="petit-dej" type="checkbox" aria-label="Petit-déjeuner" checked>
+<p id="horaires">Le spa ouvre à 9 h.</p>
+<button id="reserver" class="primary large" data-testid="book" type="button">Réserver</button>
+<button id="annuler" type="button">Annuler</button>
+<script>
+  // The cross-origin frame's URL comes from ?cross=, its port known at test time only.
+  const cross = new URLSearchParams(location.search).get("cross");
+  if (cross && /^http:\/\/localhost:\d+\/[\w.-]*$/.test(cross)) {
+    const frame = document.createElement("iframe");
+    frame.id = "cross";
+    frame.title = "Autre origine";
+    frame.src = cross;
+    document.body.append(frame);
+  }
+</script>
+</body>
+</html>

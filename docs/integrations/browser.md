@@ -236,6 +236,17 @@ makes the instance on the first command that needs the frame.
   input keeps its place; the owner's control is not checked, reading is always allowed. A
   snapshot settles the world's count (`sync`) in a `finally`, so numbers given before a throw
   are never given again.
+- **Remote objects.** Every object a call leaves in a world (an element, a list of matches, a
+  thrown exception, which Chromium gives an object even to a call by value) belongs to an
+  `objectGroup`. A command makes one `Scope` (`scope.rs`, group `sh1ft-<n>`), passes it to every
+  call that hands objects back, and its drop sends `Runtime.releaseObjectGroup` to each session
+  it used, on success, error or cancel alike. The release is fired without waiting and outside
+  the queue, since a drop cannot wait; the next call on the session orders it. A call by value
+  without a scope puts its exception in `sh1ft-thrown`, released at once.
+  `many_commands_leave_no_remote_object_behind` (`tests/targets.rs`) counts the page's live DOM
+  nodes after a garbage collection (`HeapProfiler.collectGarbage`, `Memory.getDOMCounters`)
+  around 60 rounds of resolve, eval and partial snapshot on an element then removed: without
+  the release each round keeps two nodes alive (120 more), with it none.
 
 ## Snapshots
 
@@ -265,12 +276,7 @@ aside. Everything sits under the command's deadline, the instances' waits includ
   `depth - at - 1`, which its script reads as "no limit" at 0 and below, so it prints the whole
   frame there; sh1ft keeps to the limit.
 - **Target.** None: the main frame from `body,frameset,:root:not(html)`, looked for again every
-  100 ms while the document has none. A reference (`e5`, `f2e4`): its frame (by number, while the
-  page knows it) and its table; anything else is `StaleRef`. Anything else is a selector of the
-  main frame (locator strings and the hint for iframes come with the target forms): none is
-  `NoMatch`, several are `StrictMode { target, count, detail }`, whose reason is one line
-  (`.controle matches 2 elements`) and whose `detail` is Playwright's message listing them,
-  values masked.
+  100 ms while the document has none. Any other target is resolved as in "Targets" below.
 - **A navigation during the command.** A call that meets a document that is gone is
   `Navigated` when the frame's generation moved. When Chromium answers that the context, the
   world (`uniqueContextId not found`, Chromium 159's words for a destroyed world) or the object
@@ -288,6 +294,105 @@ the matches past the limit. `files::cut_lines` keeps the first whole lines withi
 characters; `files::write_numbered` writes `snapshot-r<n>.yml` and the other numbered files with
 `create_new`, mode 0600, `O_NOFOLLOW`, at the first free number. The app prints and writes them
 (step 2's wiring).
+
+## Targets
+
+`target.rs` turns what an agent names into one element, for a partial snapshot, `eval` and an
+element screenshot (`Page::resolve` answers it alone).
+
+- **Forms** (`target::parse`). Empty is refused. `e<n>` or `f<n>e<m>` is a reference. A string
+  that starts with `getBy` or with a name and `(` is a locator, read by `locator::to_selector`;
+  anything else is a CSS selector, as written. `to_selector` ports Playwright's
+  `locatorParser.ts` for the forms an agent needs: `getByRole(role, { checked, disabled,
+  selected, expanded, includeHidden, level, name, pressed, exact })`, `getByText`, `getByLabel`,
+  `getByPlaceholder`, `getByAltText`, `getByTitle` (each with a string, `{ exact }` or a
+  `/regex/flags`), `getByTestId`, then `.first()`, `.last()`, `.nth(n)` and `.locator(css)`
+  chained. Strings take either quote and JavaScript's escapes; a regex keeps its source, a `/`
+  inside a class does not end it, its flags are checked and sorted. Each of the 33 forms of
+  `a_table_of_locators_gives_playwrights_selectors` gives the selector
+  `unsafeLocatorOrSelectorAsSelector` of Playwright 1.66.1 gives; `inject::as_locator` gives
+  each one back as written (a double-quoted string comes back single-quoted). Any other call
+  (`frameLocator`, `filter`, `and`, `getByRole` with `description`...) is refused with the list
+  of accepted forms; a selector the script refuses is `Refused("<target> is not a selector:
+  <reason>")`.
+- **A reference**: its frame (by number, while the page knows it) and its table (`ref_of`);
+  anything else is `StaleRef`.
+- **A selector** reads the main frame only, as Playwright's `page.locator` does: none is looked
+  for again every 100 ms until the deadline, then `NoMatch` with the hint "an element inside an
+  iframe is reached through its reference from snapshot", given 50 ms before the deadline when
+  a later look is still running, so a slow page gets `NoMatch` and not the command's timeout
+  (`a_slow_search_still_says_no_match`); several are `StrictMode { target,
+  count, detail }`, whose reason is one line (`getByRole('button') matches 2 elements`) and whose
+  `detail` is Playwright's message listing them word for word, values masked. A navigation
+  during the search starts it again on the new document.
+
+## Eval
+
+`Page::eval(js, target, timeout)` (`eval.rs`) runs the agent's code in the page's main world,
+or in the main world of the target's frame (a cross-origin frame's own, through its reference),
+never in sh1ft's world. It acts on the page: refused while the owner has control.
+
+- **The call.** `js` goes between two fixed parts, `async function (element) {\n  const v = (\n`
+  and `\n  );\n  return typeof v === 'function' ? await v(element) : await v;\n}` followed by
+  `//# sourceURL=sh1ft-eval` and a newline (callFunctionOn wraps the declaration in parentheses,
+  so a comment on the last line would swallow them otherwise). An expression, a promise, or a
+  function of the element (`el => el.textContent`; `undefined` without a target) all work. It
+  is a `Runtime.callFunctionOn` on the main world's `uniqueContextId`, or on the element
+  resolved into that world (`DOM.describeNode`, `DOM.resolveNode` with the frame's default
+  context), `awaitPromise`, the value left in the page. A second call turns it to text.
+- **The text.** JSON with two spaces, except what JSON cannot say: `undefined`, `NaN`,
+  `Infinity`, a BigInt's digits, `[Circular]`, `[Window]`, `<tag#id.class>` for an element
+  (the node name for another node), `[Function name]`, `[Error: message]`, `[Array]` and
+  `[Object]` past 64 levels. `toJSON` is used; a getter that throws is left out. Cut at
+  5,000,000 characters with a line saying so. Playwright 1.66.1's `page.evaluate` fails on a
+  cycle (`Converting circular structure to JSON`) and on a BigInt, and gives `ref: <Window>`
+  and `ref: <Node>`.
+- **A throw** is `Eval("<first line of its description> (line N)")`, `N` the line of the
+  agent's code (from the first stack frame of `sh1ft-eval`, or the syntax error's own line);
+  a thrown value that is not an error is said as it is.
+- **The timeout.** At the deadline, a probe (`Runtime.evaluate` of `0`) gets 250 ms: a page
+  still busy (an endless loop) gets `Runtime.terminateExecution`, which stops the script and
+  leaves the page usable, and the answer is `Timeout("eval")`. Playwright 1.66.1 leaves such a
+  page busy until it closes. A promise that never settles is left to the page.
+
+## Element screenshots
+
+`Page::element_screenshot(target, timeout)` (`element_shot.rs`) is Playwright's
+`screenshotElement` (`screenshotter.ts`, `dom.ts`): the element's box, at the page's scale, as
+PNG. Reading only: allowed while the owner has control.
+
+- **Each try**: the element (`target::element`), whether each owner iframe up the chain is
+  visible (`DOM.getFrameOwner` in the parent's session, its `visible` state), a scroll into
+  view, `checkElementStates(['visible', 'stable'])` (at most 1 s a try), a second scroll, then
+  `DOM.getContentQuads`. A state missing, or a node without layout, is tried again after
+  Playwright's pauses (0, 20, 100, 100 then 500 ms) until the deadline, then
+  `Timeout("<target>: not visible|not stable|not connected")`. sh1ft scrolls before the states,
+  Playwright after: a cross-origin frame out of view gets no animation frame, so its `stable`
+  never answers (Playwright 1.66.1 waits there until its 30 s timeout).
+- **The clip**: the quads' bounds plus, for each crossing into an out-of-process frame, the
+  owner iframe's content box (`DOM.getBoxModel`, read after the scroll) and the visual
+  viewport's `pageX`/`pageY`; quads of a same-process frame are already in the page's
+  coordinates. The rectangle is enclosed in whole CSS pixels (Playwright's `enclosingIntRect`,
+  1e-3 of tolerance), captured at scale 1 of the clip, so 2 image pixels per CSS pixel, with
+  `captureBeyondViewport` when it does not fit the viewport (an element taller than it comes
+  whole, the viewport is left alone). Playwright 1.66.1 adds the owner's border box instead of
+  its content box: in `slide.html` (border 6 px, padding 4 px) its shot of the frame's button is
+  10 px off right and down. `a_button_in_the_cross_origin_iframe` checks sh1ft's by its pixels.
+
+## Request detail
+
+`detail::request_detail(record, browser, n)` (`detail.rs`) answers request `n` of the task's
+record: the entry, its post data and its body, read from the session that last reported it,
+each call 10 s at most.
+
+- **Body**: `Text` when its MIME type is textual and its bytes UTF-8, else `Binary(bytes, ext)`,
+  `ext` from the MIME type only (never the URL). `Gone(reason)` for a redirect hop ("a redirect
+  has no body of its own"), a failure without a response (`no response: net::ERR_...`), a body
+  Chromium no longer holds (its own words, `No resource with given identifier found` after a
+  navigation, as Playwright 1.66.1 says) and a stopped browser ("the browser stopped since":
+  the record still answers the headers). `Pending` while the response has not ended, at once.
+- **Headers**: `Authorization`, `Proxy-Authorization`, `Cookie` and `Set-Cookie`, any case, are
+  `<hidden, N characters>`; every other value is cut at 2,000 characters.
 
 ## The task record
 
