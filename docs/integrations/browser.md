@@ -394,6 +394,24 @@ each call 10 s at most.
 - **Headers**: `Authorization`, `Proxy-Authorization`, `Cookie` and `Set-Cookie`, any case, are
   `<hidden, N characters>`; every other value is cut at 2,000 characters.
 
+## Console and request reports
+
+`report.rs` writes what `console`, `requests` and `request <n>` print (formats in the design,
+"Console" and "Requests"). The text is the page's, raw: whoever prints it escapes it.
+
+- `console` and `requests` answers hold 40,000 characters at most: the newest entries that fit,
+  then `N older entries: run with --filter or a level`. An empty log prints nothing.
+- `--clear` empties the whole log as it was read, the entries the level or the filter hid
+  included; one that arrives during the command stays, and so does a request still in flight.
+  Navigation marks and request numbers stay.
+- A page's text never starts a line of a report: its continuation lines are indented (bodies
+  whole), and `\r`, U+2028, U+2029 and the other line breaks count as newlines.
+- The dropped entries line counts only those the answer would have shown: after the last
+  navigation, unless `--all`.
+- A static resource that is still pending is hidden like a successful one.
+- `request` prints a request body over 20,000 characters cut, with a note; only a response body
+  goes to a file.
+
 ## The task record
 
 One `TaskRecord` per task (`record.rs`), handed to each `Browser::start` of the task. Until the

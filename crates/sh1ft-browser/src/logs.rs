@@ -190,6 +190,23 @@ impl Logs {
         self.new = new;
     }
 
+    /// `console --clear`: the entries numbered below `upto` go; the marks stay.
+    pub(crate) fn clear_console(&mut self, upto: u64) {
+        let first = self.console_total - self.console.len() as u64;
+        let read = usize::try_from(upto.saturating_sub(first)).unwrap_or(usize::MAX);
+        self.console.drain(..read.min(self.console.len()));
+        self.console_dropped = 0;
+    }
+
+    /// `requests --clear`: the ended requests up to number `last` go. One still in flight
+    /// stays, so that a later failure is listed and counted.
+    pub(crate) fn clear_requests(&mut self, last: u64) {
+        self.requests
+            .retain(|kept| kept.entry.n > last || kept.entry.ended.is_none());
+        let requests = &self.requests;
+        self.by_id.retain(|_, n| position(requests, *n).is_some());
+    }
+
     pub(crate) fn console(&self) -> ConsoleLog {
         ConsoleLog {
             entries: self.console.iter().cloned().collect(),
@@ -215,8 +232,7 @@ impl Logs {
     }
 
     pub(crate) fn request_entry(&self, n: u64) -> Option<RequestEntry> {
-        let first = self.requests.front()?.entry.n;
-        let index = usize::try_from(n.checked_sub(first)?).ok()?;
+        let index = position(&self.requests, n)?;
         self.requests.get(index).map(|kept| kept.entry.clone())
     }
 
@@ -480,10 +496,14 @@ impl Logs {
 
     fn kept_mut(&mut self, p: &Value) -> Option<&mut Kept> {
         let n = *self.by_id.get(p["requestId"].as_str()?)?;
-        let first = self.requests.front()?.entry.n;
-        self.requests
-            .get_mut(usize::try_from(n.checked_sub(first)?).ok()?)
+        let index = position(&self.requests, n)?;
+        self.requests.get_mut(index)
     }
+}
+
+/// Where request `n` is: the numbers rise, with gaps after a `--clear`.
+fn position(requests: &VecDeque<Kept>, n: u64) -> Option<usize> {
+    requests.binary_search_by_key(&n, |kept| kept.entry.n).ok()
 }
 
 /// Spec "Console": `error` and `assert` are errors, `warning` a warning, `debug` debug, any

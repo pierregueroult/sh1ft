@@ -22,6 +22,7 @@ mod logs;
 mod page;
 mod queue;
 mod record;
+pub mod report;
 mod scope;
 mod screencast;
 mod snapshot;

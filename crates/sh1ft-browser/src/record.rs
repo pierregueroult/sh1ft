@@ -147,6 +147,16 @@ impl TaskRecord {
             })
     }
 
+    /// Empties the console log of the entries numbered below `upto`, the ones a command read.
+    pub(crate) fn clear_console(&self, upto: u64) {
+        lock(&self.logs).clear_console(upto);
+    }
+
+    /// Empties the request log up to request `last`.
+    pub(crate) fn clear_requests(&self, last: u64) {
+        lock(&self.logs).clear_requests(last);
+    }
+
     /// The browser's end (close, pane close, task close, quit): the logs and marks go, the
     /// counters stay.
     pub fn end_logs(&self) {
