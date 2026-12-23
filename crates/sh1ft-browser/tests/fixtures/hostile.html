@@ -1,0 +1,16 @@
+<!doctype html>
+<html lang="fr">
+<head><meta charset="utf-8"><title>Brumelonde - hostile</title>
+<script>
+  // Everything a page could do to break a script evaluated in its own world.
+  window.module = { exports: { InjectedScript: () => { throw new Error("hostile module"); } } };
+  window.exports = window.module.exports;
+  Array.prototype.map = function () { throw new Error("hostile map"); };
+  JSON.stringify = () => "\"hostile\"";
+  JSON.parse = () => ({ hostile: true });
+  Map.prototype.set = function () { throw new Error("hostile Map"); };
+  Element.prototype.getAttribute = () => "hostile";
+  Object.defineProperty(Node.prototype, "isConnected", { get: () => false });
+</script></head>
+<body><button type="button">Réserver une chambre</button></body>
+</html>

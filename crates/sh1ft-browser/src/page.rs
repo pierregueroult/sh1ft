@@ -3,7 +3,8 @@
 
 use crate::browser::{Control, Shared, Subscribers};
 use crate::dialogs::Dismissed;
-use crate::frames::Frames;
+use crate::frames::{FrameInfo, Frames};
+use crate::inject::Instances;
 use crate::input::OwnerInput;
 use crate::queue::{Queue, QueueGuard};
 use crate::record::TaskRecord;
@@ -84,6 +85,8 @@ pub struct Page {
     dismissed: Arc<Mutex<Dismissed>>,
     /// The frames' contexts, kept by the pump.
     frames: Arc<Mutex<Frames>>,
+    /// The injected script's instances and the frames' numbers; never locked by the pump.
+    instances: Mutex<Instances>,
     /// The task's logs and counters, which outlive this page.
     record: Arc<TaskRecord>,
     viewport: Mutex<Viewport>,
@@ -120,6 +123,7 @@ impl Page {
             subscribers,
             dismissed,
             frames,
+            instances: Mutex::default(),
             record,
             viewport: Mutex::new(viewport),
             closed,
@@ -152,10 +156,32 @@ impl Page {
         &self.session
     }
 
-    /// The frames of the page and their contexts, as the pump last saw them. Held briefly:
-    /// the pump waits for it.
-    pub fn frames(&self) -> MutexGuard<'_, Frames> {
-        lock(&self.frames)
+    /// The id of the page's main frame, its target's.
+    pub fn main_frame_id(&self) -> &str {
+        &self.target
+    }
+
+    /// A frame of the page and its contexts, as the pump last saw them.
+    pub fn frame(&self, frame_id: &str) -> Option<FrameInfo> {
+        lock(&self.frames).by_frame(frame_id).cloned()
+    }
+
+    pub fn main_frame(&self) -> Option<FrameInfo> {
+        lock(&self.frames).main().cloned()
+    }
+
+    pub(crate) fn instances(&self) -> MutexGuard<'_, Instances> {
+        lock(&self.instances)
+    }
+
+    pub(crate) fn cdp(&self) -> &Cdp {
+        &self.cdp
+    }
+
+    /// The events of every session of the page from now on, once the pump has applied them to
+    /// the frames; closed with the browser.
+    pub(crate) fn subscribe(&self) -> Receiver<Event> {
+        self.subscribers.subscribe()
     }
 
     /// Navigates, retrying a refused connection every 250 ms for 30 s (or `timeout` if longer),

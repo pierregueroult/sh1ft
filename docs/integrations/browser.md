@@ -67,9 +67,11 @@ Moving it is its own change:
 3. Run `cargo xtask playwright`, then `cargo xtask playwright --check`.
 4. Move `repos/playwright` to the tag of the same version (`AGENTS.md`, "Playwright is a
    partial snapshot, not a subtree").
-5. Run the browser tests until green, the parity suite included: the script is internal API,
-   and every call sh1ft makes into it lives in one file, `crates/sh1ft-browser/src/inject.rs`
-   (from the step 2 engine work onward).
+5. Run the browser tests until green, the parity suite included (from the step 2 snapshot work
+   onward): the script is internal API, and every call sh1ft makes into it lives in
+   `crates/sh1ft-browser/src/inject.rs` and its `wrapper.js`, whose test
+   (`tests/inject.rs`, `every_script_call_works_on_the_pinned_script`) calls each of them on
+   the committed script.
 
 ## Profiles and files
 
@@ -165,7 +167,8 @@ per page session with `Security.setOverrideCertificateErrors`, answered through
   default context and its `sh1ft` world, from `Runtime.executionContextCreated`,
   `executionContextDestroyed`, `executionContextsCleared` (per session) and
   `Target.detachedFromTarget`. Each change gives the frame a new generation, never reused.
-  `Page::frames()` reads it; the main frame's id is its target's.
+  `Page::frame` and `Page::main_frame` read a copy of it, never holding the pump's lock; the
+  main frame's id is its target's (`Page::main_frame_id`).
 - **Routes in the CDP reader**, which never waits:
   - **lifecycle**, unbounded, read by the pump: page load and lifecycle, navigations
     (`frameNavigated`, `navigatedWithinDocument`),
@@ -179,6 +182,52 @@ per page session with `Security.setOverrideCertificateErrors`, answered through
     keeps it (`Page::record`);
   - **frame**: the newest screencast frame, a slot of one;
   - **noise**: everything else, at most 1,024 waiting, then dropped and counted.
+
+## The script in each frame
+
+`inject.rs` runs Playwright's injected script (`inject::SOURCE`) in the `sh1ft` world of a frame
+and holds every call sh1ft makes into it. Nothing is injected at page load: `inject::instance`
+makes the instance on the first command that needs the frame.
+
+- **Instance.** One `Runtime.evaluate` in the frame's `sh1ft` world (the watcher's, never
+  `Page.createIsolatedWorld`), `returnByValue: false`, of the wrapper
+  `(() => { const module = {};\n<source>\n;\n<wrapper.js>\n})()`. `wrapper.js` gets the
+  options (Playwright's for Chromium: `stableRafCount: 1`, `isUtilityWorld: true`,
+  `frameSeq`, `customEngines: []`...) and the floor by substitution; the source is never
+  edited. It returns the instance, sh1ft's reference table and the hooks
+  (`renderAriaSnapshotAsYaml`, `lastRef`). The page keeps the instance per frame while the
+  frame's generation holds; a new document, or a context destroyed or cleared, makes the next
+  call inject again. A frame whose world is not there yet is waited for until the command's
+  timeout; a document replaced during the evaluation is retried on its successor.
+- **Frame numbers.** 0 for the main frame; any other takes `TaskRecord::next_frame_seq` on its
+  first use and keeps it, by frame id, for the browser's life. Its references read `f<n>e<m>`.
+- **References.** `lastRef` starts at `TaskRecord::ref_floor(seq)`, so a new document, a new
+  browser or a relaunched sh1ft never hands out a number the task gave before. Every snapshot
+  of the frame, full or partial, puts its references in the table and drops the entries whose
+  element left the document; `ref_of` answers an element still connected and still carrying
+  that reference (a new role or name gives a new one). Elements carry their reference in the
+  world, so every instance of one world shares a count (`__sh1ftWorld.highest`): each snapshot
+  starts above it and raises it, and two instances made at once never give the same number.
+- **Passwords.** Once per world, the wrapper redefines `HTMLInputElement.prototype.value`,
+  `Attr.prototype.value` (for a `value` attribute) and `Element.prototype.getAttribute('value')`
+  to answer `<hidden, N characters>` (code points) for a sensitive input: one in the watcher's
+  set, or sensitive now (its `type` is `password` or its `autocomplete` names
+  `current-password`, `new-password` or `one-time-code`, read with the native getters). An empty
+  value stays empty. The page and its own scripts read the real values.
+- **Named access.** An element's `id`, or the `name` of a form, image or embed, names a window
+  property in every world, the `sh1ft` world included (checked in Chromium 159: `<a
+  id="__sh1ftMasked">` made `typeof __sh1ftMasked` `"object"` there). sh1ft's own globals
+  (`__sh1ftWorld`, `__sh1ftSensitive`) are therefore read only as own data properties of the
+  world's global, which only `defineProperty` makes; a global is never trusted by its value.
+- **The page cannot reach it**: the world shares the DOM, not the globals or prototypes, so a
+  page that defines `module`, patches builtins or sets a strict `Content-Security-Policy` is
+  read as any other (`tests/inject.rs`).
+- **Calls**, each a `Runtime.callFunctionOn` on the wrapper's object, without a timeout of
+  their own (the command's applies): `aria_snapshot_json` (`ai` mode, from
+  `body,frameset,:root:not(html)` or an element, with an optional depth; `None` while the
+  document has no root), `render_yaml`, `resolve` (one element, none, or Playwright's strict
+  mode message), `as_locator`, `parse_and_check`, `element_states` (`checkElementStates`),
+  `ref_of`, `highest_ref`. An exception in the script is a `Protocol` error naming it.
 
 ## The task record
 

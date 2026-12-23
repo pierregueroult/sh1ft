@@ -13,8 +13,6 @@ pub(crate) const WORLD: &str = "sh1ft";
 pub struct FrameInfo {
     pub frame_id: String,
     pub session: String,
-    /// The frame's number in references, once a command has used it.
-    pub seq: Option<u32>,
     /// The `sh1ft` world.
     pub isolated: Option<i64>,
     /// The page's own context.
@@ -88,7 +86,6 @@ impl Frames {
             .or_insert_with(|| FrameInfo {
                 frame_id: frame_id.to_owned(),
                 session: session.to_owned(),
-                seq: None,
                 isolated: None,
                 default: None,
                 generation,
@@ -135,11 +132,10 @@ impl Frames {
         self.forget_empty();
     }
 
-    /// A frame with no context left and no number is forgotten; one with a number keeps it.
+    /// A frame with no context left is forgotten (its number, if any, is kept by the page).
     fn forget_empty(&mut self) {
-        self.frames.retain(|_, frame| {
-            frame.default.is_some() || frame.isolated.is_some() || frame.seq.is_some()
-        });
+        self.frames
+            .retain(|_, frame| frame.default.is_some() || frame.isolated.is_some());
     }
 
     fn next_generation(&mut self) -> u64 {
@@ -210,7 +206,6 @@ mod tests {
         );
         let main = frames.main().expect("the main frame");
         assert_eq!(main.frame_id, "F1");
-        assert_eq!(main.seq, None);
         let before = main.generation;
 
         // Another world's end, or another session's, changes nothing.

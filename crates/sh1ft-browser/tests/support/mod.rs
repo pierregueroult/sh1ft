@@ -317,8 +317,9 @@ fn serve(mut stream: TcpStream, stop: &AtomicBool) {
                     } else {
                         "text/html"
                     };
+                    let extra = fixture_headers(name);
                     let mut reply = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: {kind}; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        "HTTP/1.1 200 OK\r\nContent-Type: {kind}; charset=utf-8\r\nContent-Length: {}\r\n{extra}Connection: close\r\n\r\n",
                         body.len()
                     )
                     .into_bytes();
@@ -330,6 +331,14 @@ fn serve(mut stream: TcpStream, stop: &AtomicBool) {
             };
             let _ = stream.write_all(&reply);
         }
+    }
+}
+
+/// The headers a fixture is served with besides the usual ones, each ending with CRLF.
+fn fixture_headers(name: &str) -> &'static str {
+    match name {
+        "csp.html" => "Content-Security-Policy: script-src 'self'\r\n",
+        _ => "",
     }
 }
 

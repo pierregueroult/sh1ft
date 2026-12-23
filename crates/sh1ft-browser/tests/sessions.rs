@@ -53,7 +53,7 @@ async fn try_evaluate(
 /// The value of `expression` in the main frame's `sh1ft` world.
 async fn in_world(browser: &Browser, expression: &str) -> Value {
     let page = browser.page();
-    let world = page.frames().main().and_then(|main| main.isolated);
+    let world = page.main_frame().and_then(|main| main.isolated);
     let world = world.expect("the main frame's sh1ft world");
     try_evaluate(browser, page.session(), Some(world), expression)
         .await
@@ -62,7 +62,7 @@ async fn in_world(browser: &Browser, expression: &str) -> Value {
 
 /// The frame the registry holds for `frame`.
 fn frame(browser: &Browser, frame: &str) -> Option<FrameInfo> {
-    browser.page().frames().by_frame(frame).cloned()
+    browser.page().frame(frame)
 }
 
 /// The ids of the iframe targets showing `url`.
