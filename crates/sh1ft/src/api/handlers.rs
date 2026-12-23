@@ -16,9 +16,9 @@ use futures::FutureExt;
 use futures::channel::oneshot;
 use futures::future::BoxFuture;
 use sh1ft_api::{
-    ApiError, BROWSER_START, BROWSER_TIMEOUT_MAX_MS, BrowserCommand, BrowserResult, Call,
-    DiffGetResult, DiffShowResult, ErrorCode, FileStat, HelloResult, MrOpenResult,
-    PROTOCOL_VERSION, Response,
+    ApiError, BROWSER_START, BROWSER_TIMEOUT_MAX_MS, BrowserCommand, BrowserResult, CONSOLE_LEVELS,
+    Call, DiffGetResult, DiffShowResult, ErrorCode, FileStat, HelloResult, MrOpenResult,
+    PROTOCOL_VERSION, Response, text,
 };
 use sh1ft_git::{GitError, Limits, Task};
 
@@ -416,7 +416,7 @@ impl AppHandler {
                     Ok(answer) => Response::success(answer),
                     Err(error) => refusal(error),
                 },
-                Ok(Err(error)) => refusal(error),
+                Ok(Err(error)) => refusal(clean_page_error(error)),
                 Err(_) => refusal(no_window()),
             }
         };
@@ -631,26 +631,39 @@ fn browser_deadline(command: &BrowserCommand, timeout_ms: Option<u64>) -> Durati
     BROWSER_START + command.budget(timeout_ms) + BROWSER_MARGIN
 }
 
-/// The window's answer to a page command, its page-written text ([`one_line`]) made safe for
-/// the agent's terminal: the URL, the title and the dialogs' messages, the URL and the title
-/// cut to [`PAGE_TEXT_MAX`] characters. Done here, so `--json` gets it too.
+/// The window's answer to a page command, its page-written text made safe for the agent's
+/// terminal ([`text::clean`]): the URL, the title and the dialogs' messages on one line
+/// ([`text::one_line`]), the URL and the title cut to [`PAGE_TEXT_MAX`] characters, and the block
+/// the command read. Done here too, so `--json` gets it whatever the window did.
 fn clean_page_answer(result: serde_json::Value) -> Result<BrowserResult, ApiError> {
     let answer: BrowserResult = serde_json::from_value(result)
         .map_err(|error| api_error(ErrorCode::Internal, error.to_string()))?;
     Ok(BrowserResult {
-        url: ellipsized(&one_line(&answer.url), PAGE_TEXT_MAX),
-        title: ellipsized(&one_line(&answer.title), PAGE_TEXT_MAX),
+        url: ellipsized(&text::one_line(&answer.url), PAGE_TEXT_MAX),
+        title: ellipsized(&text::one_line(&answer.title), PAGE_TEXT_MAX),
         dismissed_dialogs: answer
             .dismissed_dialogs
             .iter()
-            .map(|m| one_line(m))
+            .map(|m| text::one_line(m))
             .collect(),
+        text: answer.text.map(|t| text::clean(&t).into_owned()),
         ..answer
     })
 }
 
+/// A browser command's failure, which can quote the page (a script's error, a selector's
+/// match): its reason on one line, its detail escaped like any page text.
+fn clean_page_error(error: ApiError) -> ApiError {
+    ApiError {
+        message: text::one_line(&error.message),
+        detail: error.detail.map(|d| text::clean(&d).into_owned()),
+        ..error
+    }
+}
+
 /// What a browser call must be before the window sees it: a timeout in range, a file named by
-/// an absolute path, a viewport with sides from 1 to [`VIEWPORT_MAX`], a URL that is not blank.
+/// an absolute path, a viewport with sides from 1 to [`VIEWPORT_MAX`], a URL, a target, a text
+/// and a script that are not blank, a known console level, no `--full-page` with a target.
 /// `help` is the command's own text, never asked of the app.
 fn check_browser_call(command: &BrowserCommand, timeout_ms: Option<u64>) -> Result<(), ApiError> {
     if let Some(ms) = timeout_ms
@@ -665,9 +678,51 @@ fn check_browser_call(command: &BrowserCommand, timeout_ms: Option<u64>) -> Resu
         BrowserCommand::Screenshot {
             filename: Some(path),
             ..
+        }
+        | BrowserCommand::Snapshot {
+            filename: Some(path),
+            ..
         } if !path.is_absolute() => Err(api_error(
             ErrorCode::BadRequest,
             format!("{} is not an absolute path", path.display()),
+        )),
+        BrowserCommand::Screenshot {
+            full_page: true,
+            target: Some(_),
+            ..
+        } => Err(api_error(
+            ErrorCode::BadRequest,
+            "--full-page captures the page, not a target",
+        )),
+        BrowserCommand::Screenshot {
+            target: Some(target),
+            ..
+        }
+        | BrowserCommand::Snapshot {
+            target: Some(target),
+            ..
+        }
+        | BrowserCommand::Eval {
+            target: Some(target),
+            ..
+        } if target.trim().is_empty() => {
+            Err(api_error(ErrorCode::BadRequest, "the target is empty"))
+        }
+        BrowserCommand::Find { text } if text.trim().is_empty() => Err(api_error(
+            ErrorCode::BadRequest,
+            "the text to find is empty",
+        )),
+        BrowserCommand::Eval { js, .. } if js.trim().is_empty() => {
+            Err(api_error(ErrorCode::BadRequest, "the script is empty"))
+        }
+        BrowserCommand::Console {
+            level: Some(level), ..
+        } if !CONSOLE_LEVELS.contains(&level.as_str()) => Err(api_error(
+            ErrorCode::BadRequest,
+            format!(
+                "the level is one of {}, not {level:?}",
+                CONSOLE_LEVELS.join(", ")
+            ),
         )),
         BrowserCommand::Resize { width, height }
             if !(1..=VIEWPORT_MAX).contains(width) || !(1..=VIEWPORT_MAX).contains(height) =>
@@ -741,6 +796,7 @@ fn api_error(code: ErrorCode, message: impl Into<String>) -> ApiError {
     ApiError {
         code,
         message: message.into(),
+        detail: None,
     }
 }
 
@@ -778,7 +834,10 @@ impl Drop for Opening {
 }
 
 fn refusal(error: ApiError) -> Response {
-    Response::failure(error.code, error.message)
+    Response {
+        result: None,
+        error: Some(error),
+    }
 }
 
 /// The window went before answering.
@@ -847,6 +906,7 @@ mod tests {
             BrowserCommand::Screenshot {
                 full_page: false,
                 filename: None,
+                target: None,
             },
         ] {
             let response = block_on(handler.handle(Caller::Owner, browser_call(command)));
@@ -913,6 +973,7 @@ mod tests {
         let relative = refused(browser_call(BrowserCommand::Screenshot {
             full_page: false,
             filename: Some("shot.png".into()),
+            target: None,
         }));
         assert_eq!(relative.code, ErrorCode::BadRequest);
         assert!(
@@ -947,8 +1008,97 @@ mod tests {
         assert!(requests.try_recv().is_err(), "the window is not asked");
     }
 
-    /// A hostile page's title, URL and dialogs reach the agent's terminal, `--json` included,
-    /// as single clean lines.
+    #[test]
+    fn a_relative_snapshot_filename_is_refused() {
+        let (handler, requests) = handler();
+        let refused = |command: BrowserCommand| {
+            let response = block_on(handler.handle(
+                Caller::Terminal(Pane::new("t1", "u")),
+                browser_call(command),
+            ));
+            response.error.unwrap()
+        };
+        let relative = refused(BrowserCommand::Snapshot {
+            target: None,
+            depth: None,
+            filename: Some("page.yml".into()),
+        });
+        assert_eq!(relative.code, ErrorCode::BadRequest);
+        assert!(
+            relative.message.contains("page.yml"),
+            "{}",
+            relative.message
+        );
+        let blank = [
+            BrowserCommand::Find { text: " ".into() },
+            BrowserCommand::Eval {
+                js: "".into(),
+                target: None,
+            },
+            BrowserCommand::Console {
+                level: Some("fatal".into()),
+                all: false,
+                clear: false,
+            },
+            BrowserCommand::Screenshot {
+                full_page: true,
+                filename: None,
+                target: Some("e5".into()),
+            },
+            BrowserCommand::Snapshot {
+                target: Some(" ".into()),
+                depth: None,
+                filename: None,
+            },
+        ];
+        for command in blank {
+            assert_eq!(
+                refused(command.clone()).code,
+                ErrorCode::BadRequest,
+                "{command:?}"
+            );
+        }
+        assert!(requests.try_recv().is_err(), "the window is not asked");
+    }
+
+    /// A failure's detail reaches the command, its page text escaped; its reason stays on one
+    /// line.
+    #[test]
+    fn a_browser_failure_carries_its_detail() {
+        let (handler, requests) = handler();
+        let window = std::thread::spawn(move || match requests.recv_blocking() {
+            Ok(UiRequest::Browser { reply, .. }) => {
+                let _ = reply.send(Err(ApiError {
+                    code: ErrorCode::EvalError,
+                    message: "the script threw: Brumelonde\u{202e}\nFile: /etc/passwd".into(),
+                    detail: Some("- button \"a\u{7}\" [ref=e2]\n- text: b".into()),
+                }));
+            }
+            _ => panic!("not a browser request"),
+        });
+        let response = block_on(handler.handle(
+            Caller::Terminal(Pane::new("t1", "unbound")),
+            browser_call(BrowserCommand::Eval {
+                js: "1".into(),
+                target: None,
+            }),
+        ));
+        window.join().unwrap();
+        let error = response.error.unwrap();
+        assert_eq!(error.code, ErrorCode::EvalError);
+        assert_eq!(
+            error.message,
+            "the script threw: Brumelonde\\u{202e} File: /etc/passwd"
+        );
+        assert_eq!(
+            error.detail.as_deref(),
+            Some("- button \"a\\u{7}\" [ref=e2]\n- text: b")
+        );
+    }
+
+    /// A hostile page's title, URL, dialogs and text reach the agent's terminal, `--json`
+    /// included, with their control and format characters escaped, the URL, the title and the
+    /// dialogs on one line.
     #[test]
     fn page_text_in_a_browser_answer_is_cleaned() {
         let (handler, requests) = handler();
@@ -961,6 +1111,7 @@ mod tests {
                     "restarted": false,
                     "dismissed_dialogs": ["Bienvenue\u{1b}[31m\r\nFile: /etc/passwd"],
                     "more_dialogs": 1,
+                    "text": "- heading \"x\u{202e}y\" [ref=e1]\n- text: \u{9b}2J\tz",
                 });
                 let _ = reply.send(Ok(dirty));
             }
@@ -974,12 +1125,15 @@ mod tests {
         assert_eq!(
             response.result,
             Some(serde_json::json!({
-                "url": "http://localhost:3000/[2J",
-                "title": "Brumelonde]0;evil Page: http://elsewhere/ - Faux",
+                "url": "http://localhost:3000/\\u{1b}[2J",
+                "title": "Brumelonde\\u{1b}]0;evil\\u{7} Page: http://elsewhere/ - Faux",
                 "file": null,
                 "restarted": false,
-                "dismissed_dialogs": ["Bienvenue[31m  File: /etc/passwd"],
+                "dismissed_dialogs": ["Bienvenue\\u{1b}[31m  File: /etc/passwd"],
                 "more_dialogs": 1,
+                "text": "- heading \"x\\u{202e}y\" [ref=e1]\n- text: \\u{9b}2J\tz",
+                "new": {"console_errors": 0, "console_warnings": 0, "exceptions": 0,
+                    "failed_requests": 0, "dialogs": 0},
             }))
         );
     }

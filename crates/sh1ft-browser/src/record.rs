@@ -5,7 +5,7 @@ use crate::logs::{ConsoleLog, Logs, RequestEntry};
 use crate::{BrowserError, Event, Recorder, fleet};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::io::Read;
+use std::io::{self, Read};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -56,6 +56,8 @@ pub struct TaskRecord {
     path: PathBuf,
     logs: Mutex<Logs>,
     counters: Mutex<Counters>,
+    /// Why the counters' file could not be written last, until someone takes it.
+    unsaved: Mutex<Option<String>>,
 }
 
 impl TaskRecord {
@@ -71,6 +73,7 @@ impl TaskRecord {
                 base: saved.highest,
                 refs: BTreeMap::new(),
             }),
+            unsaved: Mutex::default(),
         }
     }
 
@@ -83,7 +86,7 @@ impl TaskRecord {
     pub fn next_frame_seq(&self) -> u32 {
         let mut counters = lock(&self.counters);
         counters.saved.frame_seq += 1;
-        write_counters(&self.path, counters.saved);
+        self.save(counters.saved);
         counters.saved.frame_seq
     }
 
@@ -103,8 +106,23 @@ impl TaskRecord {
         counters.refs.insert(seq, highest);
         if highest > counters.saved.highest {
             counters.saved.highest = highest;
-            write_counters(&self.path, counters.saved);
+            self.save(counters.saved);
         }
+    }
+
+    /// Writes `saved`, keeping why it failed for [`TaskRecord::take_unsaved`]. Called under the
+    /// counters' mutex, so the file follows the numbers in order.
+    fn save(&self, saved: Saved) {
+        if let Err(error) = write_counters(&self.path, saved) {
+            *lock(&self.unsaved) = Some(format!("{}: {error}", self.path.display()));
+        }
+    }
+
+    /// Why the counters' file could not be written since the previous call, if it could not:
+    /// the numbers stay raised for this run, but a run after a crash of sh1ft could hand out a
+    /// reference an agent still holds.
+    pub fn take_unsaved(&self) -> Option<String> {
+        lock(&self.unsaved).take()
     }
 
     /// Bug counts since the previous call.
@@ -162,6 +180,12 @@ impl TaskRecord {
     pub fn end_logs(&self) {
         lock(&self.logs).end();
     }
+
+    /// Whether no browser writes to the logs: none started on this record yet, or its end
+    /// came (`end_logs`). A crash or an idle stop leaves them as they were.
+    pub fn logs_ended(&self) -> bool {
+        !lock(&self.logs).live()
+    }
 }
 
 impl Counters {
@@ -192,19 +216,21 @@ fn read_counters(path: &Path) -> Option<Saved> {
 }
 
 /// Writes the whole file to a temp name of its own, then renames it over `path`: a reader sees
-/// the old file or the new one, never a part. A symlink at `path` is left as it is.
-fn write_counters(path: &Path, counters: Saved) {
+/// the old file or the new one, never a part. A symlink at `path` is left as it is, and said.
+fn write_counters(path: &Path, counters: Saved) -> io::Result<()> {
     static TEMP: AtomicU64 = AtomicU64::new(0);
-    let Some(dir) = path.parent() else {
-        return;
-    };
+    let dir = path
+        .parent()
+        .ok_or_else(|| io::Error::other("no parent folder"))?;
     let is_link = std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink());
-    if is_link || fleet::prepare(dir).is_err() {
-        return;
+    if is_link {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "is a symlink, never written through",
+        ));
     }
-    let Ok(bytes) = serde_json::to_vec(&counters) else {
-        return;
-    };
+    fleet::prepare(dir).map_err(|error| io::Error::other(error.to_string()))?;
+    let bytes = serde_json::to_vec(&counters)?;
     let temp = dir.join(format!(
         ".counters-{}-{}.tmp",
         std::process::id(),
@@ -215,6 +241,7 @@ fn write_counters(path: &Path, counters: Saved) {
     if written.is_err() {
         let _ = std::fs::remove_file(&temp);
     }
+    written
 }
 
 #[cfg(test)]
@@ -425,9 +452,44 @@ mod tests {
         let link = std::fs::symlink_metadata(&path).expect("link");
         assert!(link.file_type().is_symlink(), "the link is left as it is");
         assert_eq!(record.ref_floor(0), 9, "still raised for this run");
+        let unsaved = record.take_unsaved().expect("the failed write is said");
+        assert!(unsaved.contains("symlink"), "{unsaved}");
+        assert_eq!(record.take_unsaved(), None, "said once");
         // Nor is it read through.
         std::fs::write(&target, r#"{"frame_seq": 4, "highest": 99}"#).expect("target");
         assert_eq!(TaskRecord::open(path).ref_floor(0), 0);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A counters file that cannot be written is said, once, and the numbers still rise.
+    #[test]
+    fn a_failed_counters_write_is_said() {
+        let (record, dir) = record("unsaved");
+        record.raise(0, 3);
+        assert_eq!(record.take_unsaved(), None, "written");
+        // The task's folder becomes a file: nothing can be written under it.
+        let blocked = dir.join("blocked");
+        std::fs::write(&blocked, "Brumelonde").expect("file");
+        let record = TaskRecord::open(blocked.join("counters.json"));
+        assert_eq!(record.next_frame_seq(), 1);
+        record.raise(1, 8);
+        assert_eq!(record.ref_floor(1), 8);
+        let unsaved = record.take_unsaved().expect("said");
+        assert!(unsaved.contains("counters.json"), "{unsaved}");
+        assert_eq!(record.take_unsaved(), None);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The logs are live from a browser's start to its end; a new record has none.
+    #[test]
+    fn logs_end_with_the_browser() {
+        let dir = scratch("live");
+        let record = TaskRecord::open(dir.join("counters.json"));
+        assert!(record.logs_ended(), "no browser started yet");
+        record.set_main_session(PAGE);
+        assert!(!record.logs_ended());
+        record.end_logs();
+        assert!(record.logs_ended());
         let _ = std::fs::remove_dir_all(dir);
     }
 

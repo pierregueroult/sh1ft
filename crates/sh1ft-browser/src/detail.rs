@@ -19,9 +19,6 @@ const SECRETS: [&str; 4] = [
 /// A header value is cut at this many characters.
 const HEADER_LIMIT: usize = 2_000;
 
-/// Each call to Chromium waits at most this long.
-const CALL_TIMEOUT: Duration = Duration::from_secs(10);
-
 /// What a stopped browser leaves of a body.
 const STOPPED: &str = "the browser stopped since";
 
@@ -46,13 +43,16 @@ pub enum Body {
     Pending,
 }
 
-/// The request numbered `n` in the task's record, its bodies from `browser` when one lives.
-/// Without one (an idle stop, a crash) the request is still answered, its body gone.
+/// The request numbered `n` in the task's record, its bodies from `browser` when one lives,
+/// both read within `timeout`, the command's: a body not read by then is said gone. Without a
+/// browser (an idle stop, a crash) the request is still answered, its body gone.
 pub async fn request_detail(
     record: &TaskRecord,
     browser: Option<&Browser>,
     n: u64,
+    timeout: Duration,
 ) -> Result<RequestDetail, BrowserError> {
+    let deadline = Instant::now() + timeout;
     let mut entry = record.request_entry(n)?;
     let redirected = record
         .requests(true)
@@ -61,8 +61,8 @@ pub async fn request_detail(
     let (post_data, body) = match browser {
         None => (None, Body::Gone(STOPPED.to_owned())),
         Some(browser) => {
-            let post_data = post_data(browser, &entry).await;
-            let body = body(browser, &entry, redirected).await;
+            let post_data = post_data(browser, &entry, deadline).await;
+            let body = body(browser, &entry, redirected, deadline).await;
             (post_data, body)
         }
     };
@@ -126,13 +126,25 @@ fn textual(mime: &str) -> bool {
     ) || mime.trim_start().to_ascii_lowercase().starts_with("text/")
 }
 
-async fn post_data(browser: &Browser, entry: &RequestEntry) -> Option<String> {
+async fn post_data(browser: &Browser, entry: &RequestEntry, deadline: Instant) -> Option<String> {
     let params = json!({"requestId": entry.request_id});
-    let reply = call(browser, entry, "Network.getRequestPostData", params).await;
+    let reply = call(
+        browser,
+        entry,
+        "Network.getRequestPostData",
+        params,
+        deadline,
+    )
+    .await;
     reply.ok()?["postData"].as_str().map(str::to_owned)
 }
 
-async fn body(browser: &Browser, entry: &RequestEntry, redirected: bool) -> Body {
+async fn body(
+    browser: &Browser,
+    entry: &RequestEntry,
+    redirected: bool,
+    deadline: Instant,
+) -> Body {
     if redirected {
         return Body::Gone("a redirect has no body of its own".to_owned());
     }
@@ -143,7 +155,7 @@ async fn body(browser: &Browser, entry: &RequestEntry, redirected: bool) -> Body
         return Body::Pending;
     }
     let params = json!({"requestId": entry.request_id});
-    match call(browser, entry, "Network.getResponseBody", params).await {
+    match call(browser, entry, "Network.getResponseBody", params, deadline).await {
         Ok(reply) => decode(&reply, entry.mime.as_deref().unwrap_or_default()),
         Err(BrowserError::Closed) => Body::Gone(STOPPED.to_owned()),
         Err(BrowserError::Protocol { message, .. }) => Body::Gone(message),
@@ -173,15 +185,17 @@ fn decode(reply: &Value, mime: &str) -> Body {
     }
 }
 
-/// A read of the session that last reported the request, in the queue's slot while sent.
+/// A read of the session that last reported the request, in the queue's slot while sent,
+/// answered before `deadline`.
 async fn call(
     browser: &Browser,
     entry: &RequestEntry,
     method: &str,
     params: Value,
+    deadline: Instant,
 ) -> Result<Value, BrowserError> {
     let read = browser.page().queued(Some(&entry.session), method, params);
-    before(Instant::now() + CALL_TIMEOUT, read, || method.to_owned()).await
+    before(deadline, read, || method.to_owned()).await
 }
 
 #[cfg(test)]

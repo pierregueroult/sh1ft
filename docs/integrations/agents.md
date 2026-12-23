@@ -88,8 +88,9 @@ Checked end to end on 2026-12-16 with Claude Code on a throwaway gitlab.com proj
 request), `m` in the diff pane finding the same merge request, a closed pane's token refused.
 
 An agent can also drive its task's browser with `sh1ft browser open|goto|reload|go-back|go-forward|
-screenshot|resize|close` and `--intent`, which the owner sees over the page
-([browser](browser.md)).
+screenshot|resize|close`, see it with `snapshot` (elements get refs like `e5`), `find`, `eval`,
+and read its logs with `console`, `requests` and `request <n>`, each with `--intent`, which the
+owner sees over the page ([browser](browser.md)).
 
 ## Agents can start child terminals
 

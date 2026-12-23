@@ -76,6 +76,7 @@ impl Browser {
             dismissed: Arc::default(),
             frames: Arc::default(),
             ready: ready_tx,
+            record: record.clone(),
         };
         let shared = Shared {
             subscribers: pump.subscribers.clone(),
@@ -316,6 +317,8 @@ struct Pump {
     dismissed: Arc<Mutex<Dismissed>>,
     frames: Arc<Mutex<Frames>>,
     ready: Sender<Ready>,
+    /// Counts each dismissed dialog in the bug line.
+    record: Arc<TaskRecord>,
 }
 
 impl Pump {
@@ -397,6 +400,7 @@ impl Pump {
     fn dismiss_dialog(&self, event: &Event) {
         let message = event.params["message"].as_str().unwrap_or_default();
         lock(&self.dismissed).record(message);
+        self.record.record_dialogs(1);
         self.cdp.fire(
             event.session.as_deref(),
             "Page.handleJavaScriptDialog",

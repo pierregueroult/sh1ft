@@ -36,6 +36,7 @@ impl WorkspaceWindow {
             let refused = MrRefused::from(ApiError {
                 code: ErrorCode::Internal,
                 message: "the local API is not running: no merge request can be opened".into(),
+                detail: None,
             });
             self.mr_answered(&terminal, Err(refused), cx);
             return;

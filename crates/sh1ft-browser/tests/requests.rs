@@ -46,7 +46,7 @@ async fn entry(record: &TaskRecord, suffix: &str) -> RequestEntry {
 async fn detail(browser: &Browser, suffix: &str) -> RequestDetail {
     let record = browser.page().record();
     let n = entry(record, suffix).await.n;
-    request_detail(record, Some(browser), n)
+    request_detail(record, Some(browser), n, TIMEOUT)
         .await
         .expect("the detail")
 }
@@ -128,14 +128,14 @@ fn a_redirect_is_two_requests() {
         assert_eq!(hops[0].status, Some(302));
         assert_eq!(hops[1].n, landed.n);
         assert!(hops[0].n < hops[1].n);
-        let first = request_detail(record, Some(&browser), hops[0].n)
+        let first = request_detail(record, Some(&browser), hops[0].n, TIMEOUT)
             .await
             .expect("the redirect");
         assert_eq!(
             first.body,
             Body::Gone("a redirect has no body of its own".into())
         );
-        let second = request_detail(record, Some(&browser), landed.n)
+        let second = request_detail(record, Some(&browser), landed.n, TIMEOUT)
             .await
             .expect("the landing");
         assert_eq!(second.entry.status, Some(200));
@@ -232,7 +232,7 @@ fn a_body_after_a_navigation_is_said_gone() {
         let n = entry(record, "/echo").await.n;
         let url = server.url("/targets.html");
         browser.page().goto(&url, TIMEOUT).await.expect("goto");
-        let detail = request_detail(record, Some(&browser), n)
+        let detail = request_detail(record, Some(&browser), n, TIMEOUT)
             .await
             .expect("still kept");
         // Playwright 1.66.1: "Protocol error (Network.getResponseBody): No resource with given
@@ -269,12 +269,41 @@ fn a_pending_request_answers_without_waiting() {
         };
         let detail = within(
             Duration::from_secs(1),
-            request_detail(record, Some(&browser), n),
+            request_detail(record, Some(&browser), n, TIMEOUT),
         )
         .await
         .expect("the detail");
         assert_eq!(detail.body, Body::Pending);
         assert_eq!(detail.entry.status, Some(200));
+        browser.close().await;
+    });
+}
+
+/// The detail's two reads share the command's deadline: once it has passed, the request is
+/// still answered, its body said gone, at once.
+#[test]
+fn the_detail_keeps_to_the_command_timeout() {
+    let profile = Profile::new("requests-deadline");
+    let server = Server::start();
+    smol::block_on(async {
+        let browser = start(&profile).await;
+        open_requests(&browser, &server).await;
+        let record = browser.page().record();
+        let n = entry(record, "/echo").await.n;
+        let started = Instant::now();
+        let detail = request_detail(record, Some(&browser), n, Duration::ZERO)
+            .await
+            .expect("still answered");
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "{:?}",
+            started.elapsed()
+        );
+        assert_eq!(detail.post_data, None);
+        let Body::Gone(why) = &detail.body else {
+            panic!("{:?}", detail.body);
+        };
+        assert!(why.contains("Network.getResponseBody"), "{why}");
         browser.close().await;
     });
 }
@@ -309,7 +338,9 @@ fn a_request_is_read_after_the_browser_stopped() {
         let n = entry(&record, "/cookie").await.n;
         browser.close().await;
         drop(browser);
-        let detail = request_detail(&record, None, n).await.expect("still kept");
+        let detail = request_detail(&record, None, n, TIMEOUT)
+            .await
+            .expect("still kept");
         assert_eq!(detail.body, Body::Gone("the browser stopped since".into()));
         assert_eq!(detail.post_data, None);
         assert_eq!(detail.entry.status, Some(200));

@@ -80,7 +80,7 @@ characters, nothing else is accepted as a path):
 
 ```
 <run>/browser/<key>/profile        Chromium's user data
-<run>/browser/<key>/files          screenshots, outside the repository
+<run>/browser/<key>/files          screenshots, snapshots, eval values and response bodies, outside the repository
 <run>/browser/<key>/counters.json  the task's frame and reference counters
 ```
 
@@ -96,8 +96,9 @@ frame above `highest`. Two numbers keep the file a few bytes however many frames
 so it always rereads whole (a file over 4 KB is not ours). It is written whole, mode 0600, to a temp name of its own
 (`fleet::write_private_no_follow`) then renamed over the file, under the counters' own mutex,
 each time one of its two numbers rises; a symlink at its path is left as it is and never read through. A file
-missing, unreadable or not JSON reads as zeros. A browser's end keeps it, so a task folder that
-holds one stays until the next app start, like one holding files.
+missing, unreadable or not JSON reads as zeros. A browser's end keeps it; the task's close deletes
+it with the whole folder. A write that fails never stops the command: the record keeps its error
+(`take_unsaved`) and the window says it to the owner in a banner after the next answer.
 
 ## Lifecycle
 
@@ -107,11 +108,14 @@ holds one stays until the next app start, like one holding files.
   stopped, checked every minute. Its profile stays.
 - **Restart**: after a crash or a stop, the next command starts Chromium again on the kept
   profile. The answer says so once (`Browser restarted (cookies kept, tabs lost)`).
-- **Closing the task ends its browser and deletes its profile.** A task closes with its last
-  terminal, even with its browser pane open. A `files` folder holding files stays until the next
-  app start, which deletes the folders of tasks that no longer exist; with no files, the task's
-  folder goes at once. Closing the browser pane (`cmd-w`) asks first, then ends the browser the
-  same way.
+- **Closing the task ends its browser and deletes its whole folder** (profile, files, counters),
+  once its start in progress and its end are over (`fleet::remove_task`, never through a
+  symlink). A task closes with its last terminal, even with its browser pane open. A quit keeps
+  the folders; the next app start deletes those of tasks that no longer exist. Closing the
+  browser pane (`cmd-w`) asks first, then ends the browser, its files kept.
+- **Logs end with a normal end**: a close (`sh1ft browser close`, the pane, the task) and a quit
+  end the task's logs, and `console`, `requests` and `request` then answer `no_browser`. A crash
+  or an idle stop keeps them for the restart.
 - **Quitting sh1ft ends every browser** (a quit waits up to 12 s).
 - **Cookies reach the disk about every 30 s** (measured once, 2026-12-21). A browser that crashes sooner can lose the newest
   ones. A stop or a close writes them out first.
@@ -381,9 +385,9 @@ PNG. Reading only: allowed while the owner has control.
 
 ## Request detail
 
-`detail::request_detail(record, browser, n)` (`detail.rs`) answers request `n` of the task's
-record: the entry, its post data and its body, read from the session that last reported it,
-each call 10 s at most.
+`detail::request_detail(record, browser, n, timeout)` (`detail.rs`) answers request `n` of the
+task's record: the entry, its post data and its body, read from the session that last reported
+it, all within the command's timeout (`--timeout`, 10 s by default): a read past it is `Gone`.
 
 - **Body**: `Text` when its MIME type is textual and its bytes UTF-8, else `Binary(bytes, ext)`,
   `ext` from the MIME type only (never the URL). `Gone(reason)` for a redirect hop ("a redirect
@@ -414,9 +418,10 @@ each call 10 s at most.
 
 ## The task record
 
-One `TaskRecord` per task (`record.rs`), handed to each `Browser::start` of the task. Until the
-window keeps one per task, each start opens a new one on `counters.json`, so
-the logs begin again with each browser.
+One `TaskRecord` per task (`record.rs`), handed to each `Browser::start` of the task. The window
+keeps it (`WorkspaceWindow::records`, its only owner): the task's first browser start opens it,
+every later start gets the same one, and the task's close drops it. So a crash or an idle stop
+keeps the logs, the bug counts and the request numbers; a normal end empties the logs.
 
 - **Logs** (`logs.rs`), appended by the CDP reader under the logs' mutex, held for one append,
   never across I/O:
@@ -475,13 +480,41 @@ the logs begin again with each browser.
 - `cmd-alt-enter` (`toggle_control`) takes the page from the agents or gives it back
   (`cmd-shift-enter` is zoom). While the owner has control, agent commands that act on the page
   fail with `owner_has_control`; screenshots still work.
-- Page dialogs are dismissed at once and reported in the answer.
+- `eval` is refused the same way; `snapshot`, `find`, screenshots and the log readers still work.
+- Page dialogs are dismissed at once, reported in the answer and counted in the bug line.
 - Page content is untrusted: see [risks](../risks.md).
 
 ## Commands
 
 `sh1ft browser help` is the list, printed without the app (`crates/sh1ft-cli/src/args.rs`):
-`open [url]`, `goto <url>`, `reload`, `go-back`, `go-forward`, `screenshot [--full-page]
-[--filename F]`, `resize <width> <height>`, `close`. Every one takes `--intent`, `--timeout` and
-`--json`. The intent is shown to the owner over the page. A `goto` retries a refused connection
+`open [url]`, `goto <url>`, `reload`, `go-back`, `go-forward`, `snapshot [target] [--depth N]
+[--filename F]`, `find <text>`, `screenshot [target] [--full-page] [--filename F]`, `eval <js>
+[target]`, `console [level] [--all] [--clear]`, `requests [--filter TEXT] [--static] [--all]
+[--clear]`, `request <n>`, `resize <width> <height>`, `close`. Every one takes `--intent`,
+`--timeout` and `--json`. The intent is shown to the owner over the page. A `goto` retries a refused connection
 for 30 s, so a dev server still starting is waited for.
+
+How the window runs them (`crates/sh1ft/src/window/browser_commands.rs`, `rules`):
+
+- `snapshot`, `find`, `screenshot` and `eval` start the browser if needed and count as use (idle
+  stop); a thumbnail is taken after them. `console`, `requests` and `request` never start one,
+  answer `no_browser` while the task has no logs, leave the idle clock alone and take no
+  thumbnail.
+- Every answer, a failure's and a `close`'s too, carries the bug counts since the task's previous command
+  (`new`); the CLI prints them as the last line (`New since last command: 1 console error, 1
+  failed request (run sh1ft browser console, requests)`), a failure's after its detail on
+  stderr.
+- Output order: `Page: <url> - <title>`, the command's text, `File: <path>`, the restart line,
+  the dismissed dialogs, the bug line. A failure prints its reason, then the detail.
+- Files go to the task's files folder unless `--filename`: `snapshot-r<n>.yml` (`-part` for a
+  target), `screenshot-<n>-<target>.png`, `eval-<n>.json` for a value over 20,000 characters,
+  `response-<n>.<ext>` for a response body. A snapshot over 40,000 characters is cut with a note
+  naming its file; `find` prints 50 matches at most and writes the snapshot only when it cuts
+  (`N more matches in <path>`).
+- A `stale_ref` failure carries the page's current snapshot (cut like any) in its detail, with
+  its `File:` line.
+- Every page-chosen string goes through `sh1ft_api::text::clean` (C0 and C1 controls but `\n` and
+  `\t`, and the Unicode format characters, bidi overrides included, written `\u{..}`) in the
+  answer and in each file; the `Page:` line and dialogs are one line (`text::one_line`: `\n`,
+  `\r`, tabs, U+2028 and U+2029 as spaces), in the app and in the CLI alike. `--json` goes through
+  `text::escape_json`, which writes the same set as `\uXXXX`.

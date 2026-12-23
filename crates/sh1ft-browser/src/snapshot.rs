@@ -167,7 +167,7 @@ async fn document_tree(
     }
 }
 
-type Tree<'a> = Pin<Box<dyn Future<Output = Result<Option<Value>, BrowserError>> + 'a>>;
+type Tree<'a> = Pin<Box<dyn Future<Output = Result<Option<Value>, BrowserError>> + Send + 'a>>;
 
 /// The snapshot of one frame from `root`, its iframes merged; `None` while the document has no
 /// root. The task's counters are raised to the frame's highest reference once it is taken.

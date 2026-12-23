@@ -131,6 +131,16 @@ pub fn sweep(run: &Path, live_tasks: &HashSet<String>) -> Vec<PathBuf> {
         .collect()
 }
 
+/// Deletes the whole folder of `task`, which closed: its profile, files, counters and any temp
+/// file a crash left. A symlink is unlinked, never followed. True once it is gone or was never
+/// there; false for a name that is not a task key.
+pub fn remove_task(run: &Path, task: &str) -> bool {
+    let Ok(dir) = task_dir(run, task) else {
+        return false;
+    };
+    std::fs::symlink_metadata(&dir).is_err() || remove(&dir)
+}
+
 /// Removes `path` without following it if it is a symlink. True once it is gone.
 fn remove(path: &Path) -> bool {
     let removed = match std::fs::symlink_metadata(path) {
@@ -427,6 +437,33 @@ mod tests {
         );
         assert!(!profile_dir(&run, ALSO_GONE).expect("key").exists());
         let _ = std::fs::remove_dir_all(&run);
+    }
+
+    /// A closed task's folder goes whole, files and a crash's temp file included; a symlinked
+    /// one is unlinked, its target kept.
+    #[test]
+    fn a_closed_task_folder_goes_whole() {
+        let run = scratch("remove-task");
+        let task = "0123456789abcdef";
+        let dir = run.join("browser").join(task);
+        std::fs::create_dir_all(dir.join("files")).expect("files");
+        std::fs::create_dir_all(dir.join("profile/Default")).expect("profile");
+        std::fs::write(dir.join("files/screenshot-1.png"), "png").expect("shot");
+        std::fs::write(dir.join("counters.json"), "{}").expect("counters");
+        std::fs::write(dir.join(".counters-1-0.tmp"), "{}").expect("temp");
+        assert!(remove_task(&run, task));
+        assert!(!dir.exists());
+        assert!(remove_task(&run, task), "already gone");
+        assert!(!remove_task(&run, "../escape"));
+
+        let target = run.join("elsewhere");
+        std::fs::create_dir_all(&target).expect("target");
+        std::fs::write(target.join("kept"), "Brumelonde").expect("kept");
+        std::os::unix::fs::symlink(&target, &dir).expect("symlink");
+        assert!(remove_task(&run, task));
+        assert!(std::fs::symlink_metadata(&dir).is_err(), "the link went");
+        assert!(target.join("kept").exists(), "its target stays");
+        let _ = std::fs::remove_dir_all(run);
     }
 
     #[test]

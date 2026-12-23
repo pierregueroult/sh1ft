@@ -7,8 +7,7 @@
 //! dropped halfway: it runs on a detached task until done, and only a receiver waits on it.
 
 use std::collections::{HashMap, HashSet, VecDeque, hash_map};
-use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -16,17 +15,21 @@ use futures::FutureExt;
 use futures::channel::oneshot;
 use futures::future::{self, Shared};
 use gpui::{AppContext, Context, Entity, Focusable, RenderImage, Task, Window};
-use sh1ft_api::{ApiError, BROWSER_TIMEOUT_MS, BrowserCommand, BrowserResult, Call, ErrorCode};
-use sh1ft_browser::fleet::{self, Ending, Use};
-use sh1ft_browser::{
-    Browser, BrowserError, Control, Navigation, PageInfo, TaskRecord, Viewport, launch,
+use sh1ft_api::{
+    ApiError, BROWSER_TIMEOUT_MS, BrowserCommand, BrowserResult, BugCounts, Call, ErrorCode,
 };
+use sh1ft_browser::fleet::{self, Ending, Use};
+use sh1ft_browser::{Browser, BrowserError, Control, Navigation, TaskRecord, Viewport, launch};
 
 use super::WorkspaceWindow;
+use super::browser_commands::{
+    Answer, api_error_of, bug_counts, no_browser, read_logs, rules, run_command, with_bug_line,
+};
 use crate::browser::overlay::Overlay;
 use crate::browser::view::{BrowserView, BrowserViewEvent};
 use crate::browser::{browser_leaf, browser_target};
 use crate::core::run_dir;
+use crate::diff::mr::Banner;
 use crate::diff::review::sanitize;
 use crate::sections::{self, task_title};
 use crate::sidebar::{BrowserMark, browser_mark};
@@ -296,25 +299,30 @@ impl WorkspaceWindow {
         .flatten()
         .collect();
         let chromium = self.browser_work.chromium.clone();
+        // The task's one record: each of its browsers gets it, so its logs, bug counts and
+        // reference numbers go on across them. Its first start opens it, off the UI thread.
+        let record = self.records.get(task).cloned();
         let task = task.to_owned();
         let key = task.clone();
         let start = cx.spawn(async move |this, cx| {
             future::join_all(waits).await;
-            let started = cx
+            let (started, record) = cx
                 .background_spawn(async move {
                     let exe = chromium.map_or_else(launch::locate, Ok)?;
                     fleet::prepare(&run.join("browser"))?;
                     if let Some(task_dir) = profile.parent() {
                         fleet::prepare(task_dir)?;
                     }
-                    // Until the window keeps one record per task, each start opens one.
-                    let record = Arc::new(TaskRecord::open(counters));
-                    Browser::start(&exe, &profile, Viewport::DEFAULT, record).await
+                    let record = record.unwrap_or_else(|| Arc::new(TaskRecord::open(counters)));
+                    let browser =
+                        Browser::start(&exe, &profile, Viewport::DEFAULT, record.clone()).await?;
+                    Ok::<_, BrowserError>((Arc::new(browser), record))
                 })
-                .await
-                .map(Arc::new)?;
-            this.update(cx, |w, cx| w.adopt_browser(&task, started, restarted, cx))
-                .unwrap_or(Err(BrowserError::Closed))
+                .await?;
+            this.update(cx, |w, cx| {
+                w.adopt_browser(&task, started, record, restarted, cx)
+            })
+            .unwrap_or(Err(BrowserError::Closed))
         });
         let start = start.shared();
         self.browser_work.starting.insert(key, start.clone());
@@ -327,13 +335,18 @@ impl WorkspaceWindow {
         &mut self,
         task: &str,
         browser: Arc<Browser>,
+        record: Arc<TaskRecord>,
         restarted: bool,
         cx: &mut Context<Self>,
     ) -> Result<Arc<Browser>, BrowserError> {
         if self.quitting || self.workspace.tab_by_key(task).is_none() {
             self.end_browser(task, browser, Ending::Normal, cx);
+            self.remove_task_folder(task, cx);
             return Err(BrowserError::Closed);
         }
+        // Only one start of a task runs at a time: the record is the one it was given, or the
+        // first one, opened by this start.
+        self.records.entry(task.to_owned()).or_insert(record);
         self.browsers.insert(
             task.to_owned(),
             BrowserSlot {
@@ -416,6 +429,12 @@ impl WorkspaceWindow {
                 Some(profile) => fleet::end(&browser, ending, &profile).await,
                 None => browser.close().await,
             }
+            // A normal end (a close, the task's, a quit) ends the task's logs: `console`,
+            // `requests` and `request` then answer `no_browser`. A crash or an idle stop keeps
+            // them for the restart.
+            if ending == Ending::Normal {
+                browser.page().record().end_logs();
+            }
             drop(done);
         })
         .detach();
@@ -433,17 +452,47 @@ impl WorkspaceWindow {
         self.browser_work.ending.get(task).cloned()
     }
 
-    /// Ends the browsers of the tasks that closed.
+    /// Ends the browsers of the tasks that closed, forgets their records and deletes their
+    /// folders once those ends are over.
     pub(super) fn end_closed_tasks_browsers(&mut self, cx: &mut Context<Self>) {
-        let closed: Vec<String> = self
+        let closed: HashSet<String> = self
             .browsers
             .keys()
+            .chain(self.records.keys())
             .filter(|task| self.workspace.tab_by_key(task).is_none())
             .cloned()
             .collect();
         for task in closed {
+            self.records.remove(&task);
             self.end_task_browser(&task, cx);
+            self.remove_task_folder(&task, cx);
         }
+    }
+
+    /// Deletes the whole folder of `task`, which closed, once its start in progress and its
+    /// last end are over: its files and counters go with it. A quit keeps them for the next
+    /// launch's sweep.
+    fn remove_task_folder(&mut self, task: &str, cx: &mut Context<Self>) {
+        let Some(run) = self.browser_run().filter(|_| !self.quitting) else {
+            return;
+        };
+        let start = self.browser_work.starting.get(task).cloned();
+        let task = task.to_owned();
+        cx.spawn(async move |this, cx| {
+            if let Some(start) = start {
+                let _ = start.await;
+            }
+            let ending = this
+                .update(cx, |w, _| w.browser_work.ending.get(&task).cloned())
+                .ok()
+                .flatten();
+            if let Some(ending) = ending {
+                let _ = ending.await;
+            }
+            cx.background_spawn(async move { fleet::remove_task(&run, &task) })
+                .await;
+        })
+        .detach();
     }
 
     /// Starts every browser's normal end, and returns what to wait for: those ends, the ones
@@ -515,6 +564,7 @@ impl WorkspaceWindow {
             let _ = reply.send(Err(ApiError {
                 code: ErrorCode::Internal,
                 message: "this pane's task could not be resolved: try again".into(),
+                detail: None,
             }));
             return;
         };
@@ -528,15 +578,22 @@ impl WorkspaceWindow {
             let _ = reply.send(Err(ApiError {
                 code: ErrorCode::BadRequest,
                 message: "not a browser call".into(),
+                detail: None,
             }));
             return;
         };
         match command {
             BrowserCommand::Close => {
+                // Answered like every command: with the bug counts since the previous one.
                 let closed = self.close_browser(&task, cx);
-                cx.background_spawn(async move {
+                cx.spawn(async move |this, cx| {
                     let _ = closed.await;
-                    let _ = reply.send(Ok(serde_json::json!({})));
+                    let answer = this
+                        .update(cx, |w, cx| {
+                            w.browser_answer(&task, Ok(Answer::default()), false, cx)
+                        })
+                        .unwrap_or_else(|_| Err(api_error_of(BrowserError::Closed)));
+                    let _ = reply.send(answer);
                 })
                 .detach();
             }
@@ -544,6 +601,7 @@ impl WorkspaceWindow {
                 let _ = reply.send(Err(ApiError {
                     code: ErrorCode::BadRequest,
                     message: "'sh1ft browser help' is printed by the command".into(),
+                    detail: None,
                 }));
             }
             command => {
@@ -560,7 +618,11 @@ impl WorkspaceWindow {
                     at: Instant::now(),
                     result: GestureResult::Running,
                 };
-                self.drive_browser(task.clone(), gesture, command, timeout, reply, cx);
+                if rules(&command).starts_browser {
+                    self.drive_browser(task.clone(), gesture, command, timeout, reply, cx);
+                } else {
+                    self.read_browser_logs(task.clone(), gesture, command, timeout, reply, cx);
+                }
                 if first {
                     self.show_browser_pane(&task, &caller_leaf, false, window, cx);
                 }
@@ -580,6 +642,7 @@ impl WorkspaceWindow {
         reply: Reply,
         cx: &mut Context<Self>,
     ) {
+        let rules = rules(&command);
         let start = self.browser_for(&task, cx);
         let files = self
             .browser_run()
@@ -588,8 +651,13 @@ impl WorkspaceWindow {
             let browser = match start.await {
                 Ok(browser) => browser,
                 Err(error) => {
-                    let _ = reply.send(Err(api_error_of(error)));
-                    let _ = this.update(cx, |w, cx| w.browsers_changed(cx));
+                    let answer = this
+                        .update(cx, |w, cx| {
+                            w.browsers_changed(cx);
+                            w.browser_answer(&task, Err(api_error_of(error)), false, cx)
+                        })
+                        .unwrap_or_else(|_| Err(api_error_of(BrowserError::Closed)));
+                    let _ = reply.send(answer);
                     return;
                 }
             };
@@ -603,24 +671,122 @@ impl WorkspaceWindow {
                     async move { run_command(&driven, command, timeout, files).await },
                 )
                 .await;
-            let restarted = this
+            let answer = this
                 .update(cx, |w, cx| {
-                    w.end_gesture(&task, &browser, entry, &outcome, cx)
+                    let restarted =
+                        w.end_gesture(&task, &browser, entry, &outcome, rules.counts_as_use, cx);
+                    w.browser_answer(&task, outcome, restarted, cx)
                 })
-                .unwrap_or(false);
-            let answer = outcome.and_then(|(info, file)| {
-                serde_json::to_value(browser_result(info, file, restarted)).map_err(|error| {
-                    ApiError {
-                        code: ErrorCode::Internal,
-                        message: error.to_string(),
-                    }
-                })
-            });
+                .unwrap_or_else(|_| Err(api_error_of(BrowserError::Closed)));
             let _ = reply.send(answer);
             // Once answered: the agent never waits on its thumbnail.
-            let _ = this.update(cx, |w, cx| w.take_thumbnail(&task, &browser, cx));
+            if rules.thumbnail {
+                let _ = this.update(cx, |w, cx| w.take_thumbnail(&task, &browser, cx));
+            }
         })
         .detach();
+    }
+
+    /// Runs a log reader (`console`, `requests`, `request`) on `task`'s record, off the UI
+    /// thread: it never starts a browser, answers `no_browser` while the task has no logs, and
+    /// leaves the idle stop's clock as it is.
+    fn read_browser_logs(
+        &mut self,
+        task: String,
+        gesture: Gesture,
+        command: BrowserCommand,
+        timeout: Duration,
+        reply: Reply,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(record) = self
+            .records
+            .get(&task)
+            .filter(|record| !record.logs_ended())
+            .cloned()
+        else {
+            let _ = reply.send(self.browser_answer(&task, Err(no_browser()), false, cx));
+            return;
+        };
+        // The slot's browser, even ended, holds the history; a live one names the page.
+        let slot_browser = self.browsers.get(&task).map(|slot| slot.browser.clone());
+        let live = self
+            .browsers
+            .get(&task)
+            .filter(|slot| !slot.stopping && !slot.browser.exited())
+            .map(|slot| slot.browser.clone());
+        let entry = slot_browser
+            .as_ref()
+            .and_then(|browser| self.begin_gesture(&task, browser, gesture, cx));
+        let files = self
+            .browser_run()
+            .and_then(|run| fleet::files_dir(&run, &task).ok());
+        cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_spawn(read_logs(record, live, command, timeout, files))
+                .await;
+            let answer = this
+                .update(cx, |w, cx| {
+                    let restarted = slot_browser.as_ref().is_some_and(|browser| {
+                        w.end_gesture(&task, browser, entry, &outcome, false, cx)
+                    });
+                    w.browser_answer(&task, outcome, restarted, cx)
+                })
+                .unwrap_or_else(|_| Err(api_error_of(BrowserError::Closed)));
+            let _ = reply.send(answer);
+        })
+        .detach();
+    }
+
+    /// The reply to an agent's browser command: what it gave, with what the page did wrong
+    /// since the task's previous command (the bug line), on a success as on a failure. A
+    /// counters file that could not be written is said to the owner.
+    fn browser_answer(
+        &mut self,
+        task: &str,
+        outcome: Result<Answer, ApiError>,
+        restarted: bool,
+        cx: &mut Context<Self>,
+    ) -> Result<serde_json::Value, ApiError> {
+        let record = self.records.get(task).cloned();
+        let new = record
+            .as_ref()
+            .map_or_else(BugCounts::default, |record| bug_counts(record.take_new()));
+        if let Some(unsaved) = record.as_ref().and_then(|record| record.take_unsaved()) {
+            self.show_banner(
+                Banner::note(format!(
+                    "The browser's reference counters could not be saved ({unsaved}): after a \
+                     crash of sh1ft, an agent's old reference could name another element"
+                )),
+                cx,
+            );
+        }
+        let answer = outcome.map_err(|error| with_bug_line(error, new))?;
+        // A log reader of a browser that no longer runs names no page.
+        let (url, title, dismissed_dialogs, more_dialogs) = match answer.info {
+            Some(info) => (
+                info.url,
+                info.title,
+                info.dismissed_dialogs,
+                info.more_dialogs,
+            ),
+            None => (String::new(), String::new(), Vec::new(), 0),
+        };
+        let result = BrowserResult {
+            url,
+            title,
+            file: answer.file,
+            restarted,
+            dismissed_dialogs,
+            more_dialogs,
+            text: answer.text,
+            new,
+        };
+        serde_json::to_value(result).map_err(|error| ApiError {
+            code: ErrorCode::Internal,
+            message: error.to_string(),
+            detail: None,
+        })
     }
 
     /// Appends `gesture` to the history of `task`'s browser, if `browser` is still the one it
@@ -640,18 +806,22 @@ impl WorkspaceWindow {
 
     /// Records how the gesture at `entry` ended, and whether the browser was restarted since
     /// the previous answer: said once, on the first command that succeeds after the restart.
-    fn end_gesture(
+    /// A command that `counts_as_use` holds off the idle stop.
+    fn end_gesture<T>(
         &mut self,
         task: &str,
         browser: &Arc<Browser>,
         entry: Option<u64>,
-        outcome: &Result<(PageInfo, Option<PathBuf>), ApiError>,
+        outcome: &Result<T, ApiError>,
+        counts_as_use: bool,
         cx: &mut Context<Self>,
     ) -> bool {
         let Some(slot) = self.browser_slot(task, browser) else {
             return false;
         };
-        slot.last_used = Instant::now();
+        if counts_as_use {
+            slot.last_used = Instant::now();
+        }
         if let Some(gesture) = entry.and_then(|entry| slot.history.get_mut(entry)) {
             gesture.result = match outcome {
                 Ok(_) => GestureResult::Done,
@@ -924,10 +1094,9 @@ impl WorkspaceWindow {
                         .await
                 })
                 .await
-                .map(|info| (info, None))
                 .map_err(api_error_of);
             let _ = this.update(cx, |w, cx| {
-                w.end_gesture(&task, &browser, entry, &outcome, cx)
+                w.end_gesture(&task, &browser, entry, &outcome, true, cx)
             });
         })
         .detach();
@@ -1095,18 +1264,6 @@ fn owner_words(navigation: &Navigation) -> String {
     }
 }
 
-/// The answer to an agent's command, as the page gave it: the handler cleans its text.
-fn browser_result(info: PageInfo, file: Option<PathBuf>, restarted: bool) -> BrowserResult {
-    BrowserResult {
-        url: info.url,
-        title: info.title,
-        file,
-        restarted,
-        dismissed_dialogs: info.dismissed_dialogs,
-        more_dialogs: info.more_dialogs,
-    }
-}
-
 /// What an agent's command does, in a few words, for the history: `goto <url>`.
 fn words_of(command: &BrowserCommand) -> String {
     match command {
@@ -1119,155 +1276,35 @@ fn words_of(command: &BrowserCommand) -> String {
         BrowserCommand::Screenshot {
             full_page: true, ..
         } => "screenshot --full-page".into(),
+        BrowserCommand::Screenshot {
+            target: Some(target),
+            ..
+        } => format!("screenshot {target}"),
         BrowserCommand::Screenshot { .. } => "screenshot".into(),
+        BrowserCommand::Snapshot {
+            target: Some(target),
+            ..
+        } => format!("snapshot {target}"),
+        BrowserCommand::Snapshot { .. } => "snapshot".into(),
+        BrowserCommand::Find { text } => format!("find {text}"),
+        BrowserCommand::Console {
+            level: Some(level), ..
+        } => format!("console {level}"),
+        BrowserCommand::Console { .. } => "console".into(),
+        BrowserCommand::Requests {
+            filter: Some(filter),
+            ..
+        } => format!("requests --filter {filter}"),
+        BrowserCommand::Requests { .. } => "requests".into(),
+        BrowserCommand::Request { n } => format!("request {n}"),
+        BrowserCommand::Eval {
+            js,
+            target: Some(target),
+        } => format!("eval {js} {target}"),
+        BrowserCommand::Eval { js, target: None } => format!("eval {js}"),
         BrowserCommand::Resize { width, height } => format!("resize {width} {height}"),
         BrowserCommand::Close => "close".into(),
         BrowserCommand::Help => "help".into(),
-    }
-}
-
-/// Runs `command` on the page, then reads where the page is; a screenshot is written to its
-/// `filename`, else to a new file in `files` (the task's files folder).
-async fn run_command(
-    browser: &Browser,
-    command: BrowserCommand,
-    timeout: Duration,
-    files: Option<PathBuf>,
-) -> Result<(PageInfo, Option<PathBuf>), ApiError> {
-    let page = browser.page();
-    let mut file = None;
-    let info = match command {
-        BrowserCommand::Open { url: Some(url) } | BrowserCommand::Goto { url } => {
-            page.goto(&url, timeout).await
-        }
-        BrowserCommand::Open { url: None } => page.info().await,
-        BrowserCommand::Reload => page.reload(timeout).await,
-        BrowserCommand::GoBack => page.go_back(timeout).await,
-        BrowserCommand::GoForward => page.go_forward(timeout).await,
-        BrowserCommand::Resize { width, height } => match page.resize(width, height).await {
-            Ok(()) => page.info().await,
-            Err(error) => Err(error),
-        },
-        BrowserCommand::Screenshot {
-            full_page,
-            filename,
-        } => {
-            // A file that cannot be written is refused before the capture.
-            if let Some(path) = &filename {
-                writable_parent(path)?;
-            }
-            let png = page.screenshot(full_page).await.map_err(api_error_of)?;
-            file = Some(match filename {
-                Some(path) => write_file(&path, &png)?,
-                None => write_new_screenshot(files.as_deref(), full_page, &png)?,
-            });
-            page.info().await
-        }
-        // Answered before any browser is asked for.
-        BrowserCommand::Close | BrowserCommand::Help => {
-            Err(BrowserError::Refused("not a page command".into()))
-        }
-    };
-    Ok((info.map_err(api_error_of)?, file))
-}
-
-/// Refuses `path` unless its parent folder exists: no folder is ever created for it.
-fn writable_parent(path: &Path) -> Result<(), ApiError> {
-    match path.parent() {
-        Some(parent) if parent.is_dir() => Ok(()),
-        _ => Err(ApiError {
-            code: ErrorCode::BadRequest,
-            message: format!(
-                "{}: its folder does not exist, and sh1ft creates none",
-                path.display()
-            ),
-        }),
-    }
-}
-
-/// Writes `bytes` to `path`, replacing a file there; a symlink is refused, never followed.
-fn write_file(path: &Path, bytes: &[u8]) -> Result<PathBuf, ApiError> {
-    fleet::write_no_follow(path, bytes).map_err(|error| match error.kind() {
-        std::io::ErrorKind::InvalidInput => ApiError {
-            code: ErrorCode::BadRequest,
-            message: format!("{}: {error}", path.display()),
-        },
-        _ => file_error(path, &error),
-    })?;
-    Ok(path.to_path_buf())
-}
-
-/// Writes `png` as `screenshot-<n>[-full].png` in `files`, `n` the first number no screenshot
-/// of the task has: an existing file is never replaced.
-fn write_new_screenshot(
-    files: Option<&Path>,
-    full_page: bool,
-    png: &[u8],
-) -> Result<PathBuf, ApiError> {
-    let Some(files) = files else {
-        return Err(ApiError {
-            code: ErrorCode::Internal,
-            message: "this window has no run folder".into(),
-        });
-    };
-    fleet::prepare(files).map_err(api_error_of)?;
-    let suffix = if full_page { "-full" } else { "" };
-    let name = |n: u64, suffix: &str| files.join(format!("screenshot-{n}{suffix}.png"));
-    let mut n = 1;
-    loop {
-        let taken = name(n, "").exists() || name(n, "-full").exists();
-        if !taken {
-            let path = name(n, suffix);
-            match std::fs::File::options()
-                .write(true)
-                .create_new(true)
-                .open(&path)
-            {
-                Ok(mut out) => {
-                    out.write_all(png)
-                        .map_err(|error| file_error(&path, &error))?;
-                    return Ok(path);
-                }
-                // Taken meanwhile by another command of the task: the next number.
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-                Err(error) => return Err(file_error(&path, &error)),
-            }
-        }
-        n += 1;
-    }
-}
-
-fn file_error(path: &Path, error: &std::io::Error) -> ApiError {
-    ApiError {
-        code: ErrorCode::Internal,
-        message: format!("could not write {}: {error}", path.display()),
-    }
-}
-
-/// A browser error as the API reports it, its message kept: the owner's control and a closed
-/// browser have codes of their own, a refusal (a navigation replaced by a later one, no
-/// previous page) is a bad request, anything else is internal.
-fn api_error_of(error: BrowserError) -> ApiError {
-    let code = match &error {
-        BrowserError::OwnerHasControl => ErrorCode::OwnerHasControl,
-        BrowserError::Closed => ErrorCode::BrowserClosed,
-        BrowserError::Refused(_) => ErrorCode::BadRequest,
-        // Their own codes come with the step 2 commands.
-        BrowserError::Protocol { .. }
-        | BrowserError::UnknownRequest { .. }
-        | BrowserError::StaleRef { .. }
-        | BrowserError::NoMatch { .. }
-        | BrowserError::StrictMode { .. }
-        | BrowserError::Eval(_)
-        | BrowserError::NoBrowser
-        | BrowserError::Navigated
-        | BrowserError::Timeout(_)
-        | BrowserError::Launch(_)
-        | BrowserError::Navigation { .. } => ErrorCode::Internal,
-    };
-    ApiError {
-        code,
-        message: error.to_string(),
     }
 }
 
@@ -1335,24 +1372,6 @@ mod tests {
         assert_eq!(to_evict(&three, 1, CAP).as_deref(), Some("a"));
         assert_eq!(to_evict(&three[..2], 2, CAP).as_deref(), Some("a"));
         assert_eq!(to_evict(&[], CAP, CAP), None, "nothing live to stop");
-    }
-
-    /// A `--filename` that is a symlink is refused, its target left as it was: an agent
-    /// cannot have a screenshot land on a file it points at.
-    #[test]
-    fn a_screenshot_never_follows_a_symlink() {
-        let dir = tempfile::tempdir().unwrap();
-        let target = dir.path().join("zshrc");
-        std::fs::write(&target, "export PATH").unwrap();
-        let shot = dir.path().join("shot.png");
-        std::os::unix::fs::symlink(&target, &shot).unwrap();
-        let error = write_file(&shot, b"png").unwrap_err();
-        assert_eq!(error.code, ErrorCode::BadRequest, "{}", error.message);
-        assert_eq!(std::fs::read_to_string(&target).unwrap(), "export PATH");
-        let plain = dir.path().join("plain.png");
-        std::fs::write(&plain, "old").unwrap();
-        assert_eq!(write_file(&plain, b"png").unwrap(), plain);
-        assert_eq!(std::fs::read(&plain).unwrap(), b"png");
     }
 
     #[test]

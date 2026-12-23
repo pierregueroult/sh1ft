@@ -158,6 +158,7 @@ impl WorkspaceWindow {
                 let _ = reply.send(Err(ApiError {
                     code: ErrorCode::BadRequest,
                     message: "not a child call".into(),
+                    detail: None,
                 }));
             }
         }
@@ -183,6 +184,7 @@ impl WorkspaceWindow {
                 let _ = reply.send(Err(ApiError {
                     code,
                     message: format!("{child} is not a child of this pane"),
+                    detail: None,
                 }));
                 return;
             }
@@ -194,6 +196,7 @@ impl WorkspaceWindow {
                     let _ = reply.send(Err(ApiError {
                         code: ErrorCode::BadRequest,
                         message: format!("{child} has finished"),
+                        detail: None,
                     }));
                     return;
                 }
@@ -225,6 +228,7 @@ impl WorkspaceWindow {
             let _ = reply.send(Err(ApiError {
                 code: ErrorCode::Internal,
                 message: "sh1ft is quitting".into(),
+                detail: None,
             }));
             return;
         }
@@ -341,6 +345,7 @@ fn core_error(error: HcError) -> ApiError {
     ApiError {
         code,
         message: error.to_string(),
+        detail: None,
     }
 }
 
@@ -348,6 +353,7 @@ fn to_json(result: impl Serialize) -> Result<serde_json::Value, ApiError> {
     serde_json::to_value(result).map_err(|error| ApiError {
         code: ErrorCode::Internal,
         message: error.to_string(),
+        detail: None,
     })
 }
 

@@ -153,6 +153,11 @@ impl Logs {
         self.main_session = Some(session.to_owned());
     }
 
+    /// Whether a browser writes to them: from its start to its end.
+    pub(crate) fn live(&self) -> bool {
+        self.main_session.is_some()
+    }
+
     pub(crate) fn observe(&mut self, event: &Event) {
         let session = event.session.as_deref().unwrap_or_default();
         let p = &event.params;

@@ -27,6 +27,9 @@ fn an_alert_during_load_is_dismissed_and_reported() {
         assert_eq!(info.title, "Brumelonde - alerte");
         let again = browser.page().info().await.expect("info");
         assert!(again.dismissed_dialogs.is_empty(), "reported once");
+        let new = browser.page().record().take_new();
+        assert_eq!(new.dialogs, 1, "counted in the bug line");
+        assert_eq!(browser.page().record().take_new().dialogs, 0);
         browser.close().await;
     });
 }
