@@ -15,6 +15,9 @@ pub struct FrameInfo {
     pub session: String,
     /// The `sh1ft` world.
     pub isolated: Option<i64>,
+    /// The world's `uniqueId`: what a call names it by, since a numeric id can name another
+    /// context after a cross-process navigation. Set and cleared with `isolated`.
+    pub isolated_unique: Option<String>,
     /// The page's own context.
     pub default: Option<i64>,
     /// Changes whenever a context of the frame comes or goes: whatever was made in an older
@@ -87,6 +90,7 @@ impl Frames {
                 frame_id: frame_id.to_owned(),
                 session: session.to_owned(),
                 isolated: None,
+                isolated_unique: None,
                 default: None,
                 generation,
             });
@@ -94,12 +98,14 @@ impl Frames {
             // The frame moved to another renderer: its old contexts are gone with it.
             frame.session = session.to_owned();
             frame.isolated = None;
+            frame.isolated_unique = None;
             frame.default = None;
         }
         if default {
             frame.default = Some(id);
         } else {
             frame.isolated = Some(id);
+            frame.isolated_unique = context["uniqueId"].as_str().map(str::to_owned);
         }
         frame.generation = generation;
     }
@@ -110,11 +116,14 @@ impl Frames {
             if frame.session != session {
                 continue;
             }
-            for context in [&mut frame.default, &mut frame.isolated] {
-                if *context == Some(id) {
-                    *context = None;
-                    frame.generation = generation;
-                }
+            if frame.default == Some(id) {
+                frame.default = None;
+                frame.generation = generation;
+            }
+            if frame.isolated == Some(id) {
+                frame.isolated = None;
+                frame.isolated_unique = None;
+                frame.generation = generation;
             }
         }
         self.forget_empty();
@@ -126,6 +135,7 @@ impl Frames {
             if frame.session == session {
                 frame.default = None;
                 frame.isolated = None;
+                frame.isolated_unique = None;
                 frame.generation = generation;
             }
         }
@@ -161,6 +171,7 @@ mod tests {
         let (kind, name) = world.map_or(("default", ""), |name| ("isolated", name));
         let context = json!({
             "id": id,
+            "uniqueId": format!("{session}-{id}"),
             "name": name,
             "origin": "http://127.0.0.1:8000",
             "auxData": {"frameId": frame, "isDefault": world.is_none(), "type": kind},
@@ -184,6 +195,43 @@ mod tests {
         frames
             .by_frame(frame)
             .map(|f| (f.session.clone(), f.default, f.isolated))
+    }
+
+    fn world(frames: &Frames, frame: &str) -> Option<(Option<i64>, Option<String>)> {
+        frames
+            .by_frame(frame)
+            .map(|f| (f.isolated, f.isolated_unique.clone()))
+    }
+
+    /// The world's unique id comes and goes with its numeric one, and only the world's.
+    #[test]
+    fn the_world_keeps_its_unique_id() {
+        let mut frames = Frames::default();
+        frames.observe(&created("S1", 1, "F1", None));
+        assert_eq!(
+            world(&frames, "F1"),
+            Some((None, None)),
+            "not the page's own"
+        );
+        frames.observe(&created("S1", 2, "F1", Some("sh1ft")));
+        frames.observe(&created("S1", 3, "F1", Some("another extension")));
+        assert_eq!(world(&frames, "F1"), Some((Some(2), Some("S1-2".into()))));
+        frames.observe(&destroyed("S1", 2));
+        assert_eq!(world(&frames, "F1"), Some((None, None)));
+        frames.observe(&created("S1", 4, "F1", Some("sh1ft")));
+        frames.observe(&event(
+            Some("S1"),
+            "Runtime.executionContextsCleared",
+            json!({}),
+        ));
+        assert_eq!(world(&frames, "F1"), None);
+        frames.observe(&created("S1", 5, "F2", Some("sh1ft")));
+        frames.observe(&created("S2", 5, "F2", None));
+        assert_eq!(
+            world(&frames, "F2"),
+            Some((None, None)),
+            "moved to another renderer"
+        );
     }
 
     #[test]

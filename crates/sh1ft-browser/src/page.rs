@@ -9,6 +9,7 @@ use crate::input::OwnerInput;
 use crate::queue::{Queue, QueueGuard};
 use crate::record::TaskRecord;
 use crate::screencast::{self, Frame, Relay};
+use crate::snapshot;
 use crate::{BrowserError, Cdp, Event, base64, cert};
 use serde_json::{Value, json};
 use smol::Timer;
@@ -174,8 +175,20 @@ impl Page {
         lock(&self.instances)
     }
 
-    pub(crate) fn cdp(&self) -> &Cdp {
-        &self.cdp
+    /// A CDP call of a command that reads the page, sent in the queue's agent slot held only
+    /// while it is sent: the owner's input keeps its place, the reply is awaited outside the
+    /// slot. The owner's control is not checked: reading the page is always allowed.
+    pub(crate) async fn queued(
+        &self,
+        session: Option<&str>,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, BrowserError> {
+        let sent = {
+            let _slot = self.queue.agent().await?;
+            self.cdp.call(session, method, params)
+        };
+        sent.await
     }
 
     /// The events of every session of the page from now on, once the pump has applied them to
@@ -221,6 +234,21 @@ impl Page {
             Navigation::Back => self.guarded(self.step(-1, timeout, owner)).await,
             Navigation::Forward => self.guarded(self.step(1, timeout, owner)).await,
         }
+    }
+
+    /// Playwright's aria snapshot in its `ai` mode as YAML, iframes merged, within `timeout`:
+    /// of the page, waited for while the document has no root yet, or of `target`, a reference
+    /// (`e5`, `f2e4`) or a selector of the main frame. `depth` limits the levels shown.
+    pub async fn snapshot(
+        &self,
+        target: Option<&str>,
+        depth: Option<u32>,
+        timeout: Duration,
+    ) -> Result<String, BrowserError> {
+        let deadline = Instant::now() + timeout;
+        let take = snapshot::take(self, target, depth, deadline);
+        self.guarded(before(deadline, take, || "the snapshot".to_owned()))
+            .await
     }
 
     /// The text selected in the page, for the owner's copy: Chromium's own clipboard is not

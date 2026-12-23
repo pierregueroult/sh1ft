@@ -1252,8 +1252,15 @@ fn api_error_of(error: BrowserError) -> ApiError {
         BrowserError::OwnerHasControl => ErrorCode::OwnerHasControl,
         BrowserError::Closed => ErrorCode::BrowserClosed,
         BrowserError::Refused(_) => ErrorCode::BadRequest,
+        // Their own codes come with the step 2 commands.
         BrowserError::Protocol { .. }
         | BrowserError::UnknownRequest { .. }
+        | BrowserError::StaleRef { .. }
+        | BrowserError::NoMatch { .. }
+        | BrowserError::StrictMode { .. }
+        | BrowserError::Eval(_)
+        | BrowserError::NoBrowser
+        | BrowserError::Navigated
         | BrowserError::Timeout(_)
         | BrowserError::Launch(_)
         | BrowserError::Navigation { .. } => ErrorCode::Internal,

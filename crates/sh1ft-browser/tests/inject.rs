@@ -33,9 +33,13 @@ async fn snapshot(browser: &Browser, injected: &Injected) -> String {
         .await
         .expect("aria_snapshot_json")
         .expect("a root");
-    inject::render_yaml(page, injected, &json["json"])
-        .await
-        .expect("render_yaml")
+    inject::render_yaml(
+        page,
+        injected,
+        json["json"].as_str().expect("the tree as text"),
+    )
+    .await
+    .expect("render_yaml")
 }
 
 /// The first `[ref=...]` of `yaml`.
@@ -97,7 +101,7 @@ fn every_script_call_works_on_the_pinned_script() {
             .await
             .expect("depth 1")
             .expect("a root");
-        let shallow = inject::render_yaml(page, &injected, &shallow["json"])
+        let shallow = inject::render_yaml(page, &injected, shallow["json"].as_str().expect("text"))
             .await
             .expect("render");
         assert!(shallow.contains("- list"), "{shallow}");
@@ -133,8 +137,9 @@ fn every_script_call_works_on_the_pinned_script() {
             .await
             .expect("resolve")
         {
-            Resolved::Many(message) => {
-                assert!(message.contains("strict mode violation"), "{message}");
+            Resolved::Many { count, detail } => {
+                assert_eq!(count, 2);
+                assert!(detail.contains("strict mode violation"), "{detail}");
             }
             other => panic!("a strict mode violation expected, got {other:?}"),
         }
@@ -154,7 +159,7 @@ fn every_script_call_works_on_the_pinned_script() {
             .await
             .expect("partial")
             .expect("a root");
-        let part = inject::render_yaml(page, &injected, &part["json"])
+        let part = inject::render_yaml(page, &injected, part["json"].as_str().expect("text"))
             .await
             .expect("render");
         assert!(
@@ -558,6 +563,124 @@ fn two_instances_in_one_world_never_share_a_reference() {
             .parse()
             .expect("a number");
         assert!(number > highest, "e{number} again after e{highest}: {yaml}");
+        browser.close().await;
+    });
+}
+
+/// A snapshot that throws once it has numbered elements still settles the world's count: an
+/// instance made after it never gives those numbers again. The throw is forced by wrapping the
+/// instance's `ariaSnapshotJSON`; no page can make the script throw there.
+#[test]
+fn a_snapshot_that_throws_still_settles_the_count() {
+    let profile = Profile::new("inject-throws");
+    let server = Server::start();
+    smol::block_on(async {
+        let browser = start(&profile).await;
+        open(&browser, &server, "/index.html").await;
+        let page = browser.page();
+        let injected = main_instance(&browser).await;
+        in_world(
+            &browser,
+            &injected,
+            "function() { const injected = this.injected; \
+             const original = injected.ariaSnapshotJSON.bind(injected); \
+             injected.ariaSnapshotJSON = (...args) => { original(...args); \
+             throw new Error('after numbering'); }; return true; }",
+        )
+        .await;
+        let failed = inject::aria_snapshot_json(page, &injected, RootSpec::Body, None).await;
+        assert!(
+            matches!(&failed, Err(BrowserError::Protocol { message, .. }) if message.contains("after numbering")),
+            "{failed:?}"
+        );
+        // Read from the world itself: asking the instance would settle the count.
+        let world = in_world(
+            &browser,
+            &injected,
+            "function() { return Object.getOwnPropertyDescriptor(globalThis, '__sh1ftWorld')\
+             .value.highest; }",
+        )
+        .await;
+        assert!(world.as_u64().expect("a number") >= 1, "{world}");
+        browser.close().await;
+    });
+}
+
+/// A main frame that moves to another site, so to another renderer process, gets its world
+/// named by the new `uniqueId`, and the instance made there still hides the password.
+#[test]
+fn a_cross_process_navigation_names_the_new_world() {
+    let profile = Profile::new("inject-cross-process");
+    let server = Server::start();
+    smol::block_on(async {
+        let browser = start(&profile).await;
+        let page = browser.page();
+        open(&browser, &server, "/password.html").await;
+        let first = main_instance(&browser).await;
+        let world = || {
+            page.frame(page.main_frame_id())
+                .and_then(|f| f.isolated_unique)
+        };
+        let before = world().expect("the world's unique id");
+        page.goto(&server.url_on("localhost", "/password.html"), TIMEOUT)
+            .await
+            .expect("goto localhost");
+        evaluate(
+            &browser,
+            "document.querySelector('#secret').value = 'motdepasse'; true",
+        )
+        .await;
+        let second = main_instance(&browser).await;
+        assert!(second.generation > first.generation);
+        let after = world().expect("the new world's unique id");
+        assert_ne!(after, before);
+        let read = "function() { return [location.hostname, \
+                    document.querySelector('#secret').value]; }";
+        assert_eq!(
+            in_world(&browser, &second, read).await,
+            json!(["localhost", "<hidden, 10 characters>"])
+        );
+        browser.close().await;
+    });
+}
+
+/// Chromium 159's answer to an evaluation in a world destroyed since, in the same process and
+/// after a cross-process navigation: `snapshot.rs` counts it among the answers saying the
+/// document is gone.
+#[test]
+fn a_destroyed_world_is_not_found() {
+    let profile = Profile::new("inject-world-not-found");
+    let server = Server::start();
+    smol::block_on(async {
+        let browser = start(&profile).await;
+        let page = browser.page();
+        open(&browser, &server, "/password.html").await;
+        main_instance(&browser).await;
+        let main = page.frame(page.main_frame_id()).expect("the main frame");
+        let old = main.isolated_unique.expect("the world's unique id");
+        let in_old_world = || {
+            browser.cdp().call(
+                Some(&main.session),
+                "Runtime.evaluate",
+                json!({"expression": "1", "uniqueContextId": old}),
+            )
+        };
+        assert!(in_old_world().await.is_ok(), "the world is there");
+        open(&browser, &server, "/button.html").await;
+        let same_process = in_old_world().await;
+        page.goto(&server.url_on("localhost", "/button.html"), TIMEOUT)
+            .await
+            .expect("goto localhost");
+        let cross_process = in_old_world().await;
+        for answer in [same_process, cross_process] {
+            assert_eq!(
+                answer,
+                Err(BrowserError::Protocol {
+                    code: -32602,
+                    message: "uniqueContextId not found".into(),
+                })
+            );
+        }
         browser.close().await;
     });
 }

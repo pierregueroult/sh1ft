@@ -353,6 +353,38 @@ fn route(method: &str) -> Route {
     }
 }
 
+/// The `id` of a message, read without parsing the rest: the number after the key `id` of the
+/// top-level object, whatever its depth below.
+fn reply_id(bytes: &[u8]) -> Option<u64> {
+    let mut depth = 0usize;
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => {
+                let start = i + 1;
+                i = start;
+                while *bytes.get(i)? != b'"' {
+                    i += if bytes[i] == b'\\' { 2 } else { 1 };
+                }
+                let key = &bytes[start..i];
+                i += 1;
+                let after = bytes[i..].trim_ascii_start();
+                if let (1, b"id", Some(value)) = (depth, key, after.strip_prefix(b":")) {
+                    let value = value.trim_ascii_start();
+                    let end = value.iter().position(|b| !b.is_ascii_digit())?;
+                    return std::str::from_utf8(&value[..end]).ok()?.parse().ok();
+                }
+                continue;
+            }
+            b'{' | b'[' => depth += 1,
+            b'}' | b']' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
 /// The reader's side: delivers replies and events and never waits on anyone.
 struct Router {
     shared: Arc<Shared>,
@@ -366,8 +398,17 @@ struct Router {
 
 impl Router {
     fn dispatch(&self, bytes: &[u8]) {
-        let Ok(message) = serde_json::from_slice::<Incoming>(bytes) else {
-            return;
+        let message = match serde_json::from_slice::<Incoming>(bytes) {
+            Ok(message) => message,
+            Err(error) => {
+                // A reply serde_json cannot read (deeper than its 128 levels) still ends its
+                // call, which would otherwise wait for its whole timeout.
+                if let Some(id) = reply_id(bytes) {
+                    let message = format!("the browser's reply could not be read: {error}");
+                    self.reply(id, None, Some(ProtocolError { code: 0, message }));
+                }
+                return;
+            }
         };
         if let Some(id) = message.id {
             self.reply(id, message.result, message.error);
@@ -719,6 +760,38 @@ mod tests {
                 })
             );
         }));
+    }
+
+    #[test]
+    fn a_reply_too_deep_to_read_still_ends_its_call() {
+        smol::block_on(within(async {
+            let (cdp, mut peer) = connected();
+            let call = smol::spawn(cdp.call(None, "Runtime.evaluate", json!({})));
+            let command = peer.command().await;
+            let mut deep = json!("Niveau 200");
+            for _ in 0..200 {
+                deep = json!({"children": [deep]});
+            }
+            peer.send(json!({"id": command["id"], "result": {"result": {"value": deep}}}))
+                .await;
+            let Err(BrowserError::Protocol { message, .. }) = call.await else {
+                panic!("an error expected");
+            };
+            assert!(message.contains("recursion limit"), "{message}");
+        }));
+    }
+
+    #[test]
+    fn the_id_is_read_at_the_top_level_only() {
+        assert_eq!(reply_id(br#"{"id":42,"result":{}}"#), Some(42));
+        assert_eq!(
+            reply_id(br#"{ "result": {"id": 7, "a": "\"id\":9"}, "id" : 12 }"#),
+            Some(12)
+        );
+        assert_eq!(reply_id(br#"{"method":"A.b","params":{"id":3}}"#), None);
+        assert_eq!(reply_id(br#"{"sessionId":"id","id":5}"#), Some(5));
+        assert_eq!(reply_id(br#"{"id":"#), None);
+        assert_eq!(reply_id(br#"{"unterminated"#), None);
     }
 
     #[test]

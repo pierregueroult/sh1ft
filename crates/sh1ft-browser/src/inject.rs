@@ -19,6 +19,7 @@ const BODY: &str = "body,frameset,:root:not(html)";
 /// The script's instance in one frame's `sh1ft` world, valid while the frame's generation holds.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Injected {
+    pub frame_id: String,
     pub session: String,
     pub context: i64,
     /// The object the wrapper returns: the instance, sh1ft's reference table and the hooks.
@@ -51,8 +52,11 @@ pub enum Resolved {
     /// The element's `objectId` in the instance's world.
     One(String),
     None,
-    /// Several, in strict mode: Playwright's message, which lists them as locators.
-    Many(String),
+    /// Several, in strict mode: how many, and Playwright's message, which lists them.
+    Many {
+        count: u64,
+        detail: String,
+    },
 }
 
 /// The instance of `frame_id`'s current document: the one already made while the frame's
@@ -69,7 +73,8 @@ pub async fn instance(
     let late = || BrowserError::Timeout(format!("the sh1ft world of frame {frame_id}"));
     loop {
         let frame = page.frame(frame_id);
-        if let Some((frame, context)) = frame.and_then(|f| f.isolated.map(|c| (f, c))) {
+        let world = frame.and_then(|f| Some((f.isolated?, f.isolated_unique.clone()?, f)));
+        if let Some((context, unique, frame)) = world {
             let cached = page.instances().live.get(frame_id).cloned();
             if let Some(cached) = cached.filter(|c| c.generation == frame.generation) {
                 return Ok(cached);
@@ -77,15 +82,23 @@ pub async fn instance(
             let seq = frame_seq(page, frame_id);
             let floor = page.record().ref_floor(seq);
             let evaluated = smol::future::or(
-                evaluate_wrapper(page, &frame.session, context, seq, floor),
+                evaluate_wrapper(page, &frame.session, &unique, seq, floor),
                 async {
                     smol::Timer::at(deadline).await;
                     Err(late())
                 },
             );
             match evaluated.await {
+                // Made in a document that has gone meanwhile: its successor is tried.
+                Ok(_) if moved(page, frame_id, frame.generation) => {
+                    if Instant::now() >= deadline {
+                        return Err(late());
+                    }
+                    continue;
+                }
                 Ok(object) => {
                     let injected = Injected {
+                        frame_id: frame_id.to_owned(),
                         session: frame.session,
                         context,
                         object,
@@ -134,6 +147,16 @@ fn frame_seq(page: &Page, frame_id: &str) -> u32 {
         .or_insert_with(|| page.record().next_frame_seq())
 }
 
+/// The frame that took `seq`, while the page knows it; 0 is the main frame.
+pub(crate) fn frame_of_seq(page: &Page, seq: u32) -> Option<String> {
+    if seq == 0 {
+        return Some(page.main_frame_id().to_owned());
+    }
+    let instances = page.instances();
+    let (frame_id, _) = instances.seqs.iter().find(|&(_, &taken)| taken == seq)?;
+    Some(frame_id.clone())
+}
+
 fn moved(page: &Page, frame_id: &str, generation: u64) -> bool {
     page.frame(frame_id).map(|f| f.generation) != Some(generation)
 }
@@ -160,21 +183,13 @@ fn wrapper(seq: u32, floor: u64) -> String {
 async fn evaluate_wrapper(
     page: &Page,
     session: &str,
-    context: i64,
+    unique: &str,
     seq: u32,
     floor: u64,
 ) -> Result<String, BrowserError> {
+    let params = evaluate_params(wrapper(seq, floor), unique);
     let reply = page
-        .cdp()
-        .call(
-            Some(session),
-            "Runtime.evaluate",
-            json!({
-                "expression": wrapper(seq, floor),
-                "contextId": context,
-                "returnByValue": false,
-            }),
-        )
+        .queued(Some(session), "Runtime.evaluate", params)
         .await?;
     let result = answer(&reply)?;
     result["objectId"]
@@ -183,9 +198,21 @@ async fn evaluate_wrapper(
         .ok_or_else(|| script_error(format!("the wrapper gave no object: {result}")))
 }
 
+/// The world is named by its `uniqueContextId`, never its numeric id: after a cross-process
+/// navigation a numeric id can name another context, the page's own world included.
+fn evaluate_params(expression: String, unique: &str) -> Value {
+    json!({
+        "expression": expression,
+        "uniqueContextId": unique,
+        "returnByValue": false,
+    })
+}
+
 /// The tree of a snapshot in Playwright's `ai` mode, as `ariaSnapshotJSON` gives it
 /// (`json`, `iframeRefs`, `iframeDepths`, `baseURI`); `None` while the document has no root.
-/// Every reference it gives goes into the frame's table, whose disconnected elements leave.
+/// `json` comes as JSON text: a tree has no depth limit, while a value Chromium sends is cut at
+/// 300 levels and serde_json reads 128. Every reference it gives goes into the frame's table,
+/// whose disconnected elements leave.
 pub async fn aria_snapshot_json(
     page: &Page,
     injected: &Injected,
@@ -199,12 +226,13 @@ pub async fn aria_snapshot_json(
         if (!element) return null;
         const options = depth === null ? { mode: 'ai' } : { mode: 'ai', depth };
         this.sync();
-        const snapshot = injected.ariaSnapshotJSON(element, options);
-        this.sync();
+        let snapshot;
+        // Numbers given before a throw are settled all the same.
+        try { snapshot = injected.ariaSnapshotJSON(element, options); } finally { this.sync(); }
         for (const [ref, info] of injected._lastAriaSnapshotForQuery.info)
             this.refs.set(ref, info.element);
         for (const [ref, element] of this.refs) if (!element.isConnected) this.refs.delete(ref);
-        return snapshot;
+        return { ...snapshot, json: JSON.stringify(snapshot.json) };
     }";
     let root = match root {
         RootSpec::Body => json!({"value": null}),
@@ -216,13 +244,66 @@ pub async fn aria_snapshot_json(
     Ok((!value.is_null()).then_some(value))
 }
 
-/// The YAML of a snapshot's tree (its `json`, merged from several frames or not).
+/// `tree` (a snapshot's `json` text) with each child frame's tree under its `iframe` node, as
+/// Playwright's server merges them in `ai` mode: the node takes the frame's `baseURI`, and the
+/// frame's nodes in place of its text unless the frame is empty. Done in the world, so a tree
+/// of any depth stays text on the way.
+pub async fn merge_frames(
+    page: &Page,
+    injected: &Injected,
+    tree: &str,
+    frames: &[FrameTree],
+) -> Result<String, BrowserError> {
+    const MERGE: &str = "function(tree, frames) {
+        const nodes = JSON.parse(tree);
+        const byRef = new Map(frames.map((frame) => [frame.ref, frame]));
+        const merge = (node) => {
+            if (typeof node === 'string') return;
+            if (node.role === 'iframe' && typeof node.ref === 'string') {
+                const frame = byRef.get(node.ref);
+                if (!frame) return;
+                node.baseURI = frame.baseURI;
+                const json = JSON.parse(frame.json);
+                if (frame.rootsOnly)
+                    for (const root of json) if (typeof root !== 'string') delete root.children;
+                if (json.length) {
+                    delete node.text;
+                    node.children = json;
+                }
+                return;
+            }
+            (node.children || []).forEach(merge);
+        };
+        nodes.forEach(merge);
+        return JSON.stringify(nodes);
+    }";
+    let arguments = vec![json!({"value": tree}), json!({"value": frames})];
+    let result = call(page, injected, MERGE, arguments, true).await?;
+    string(&result)
+}
+
+/// A child frame's tree, for `merge_frames`.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct FrameTree {
+    /// The `iframe` node's reference in the parent frame.
+    #[serde(rename = "ref")]
+    pub reference: String,
+    /// The frame's `json`, as text.
+    pub json: String,
+    #[serde(rename = "baseURI")]
+    pub base_uri: Value,
+    /// Only the frame's roots, without their children: the iframe sits just above the depth.
+    #[serde(rename = "rootsOnly")]
+    pub roots_only: bool,
+}
+
+/// The YAML of a snapshot's tree (its `json` text, merged from several frames or not).
 pub async fn render_yaml(
     page: &Page,
     injected: &Injected,
-    tree: &Value,
+    tree: &str,
 ) -> Result<String, BrowserError> {
-    const RENDER: &str = "function(tree) { return this.render(tree); }";
+    const RENDER: &str = "function(tree) { return this.render(JSON.parse(tree)); }";
     let result = call(page, injected, RENDER, vec![json!({"value": tree})], true).await?;
     string(&result)
 }
@@ -240,8 +321,8 @@ pub async fn resolve(
         try {
             return injected.querySelector(parsed, document, strict) ?? null;
         } catch (error) {
-            if (strict && injected.querySelectorAll(parsed, document).length > 1)
-                return String(error.message);
+            const count = strict ? injected.querySelectorAll(parsed, document).length : 0;
+            if (count > 1) return JSON.stringify({ count, detail: String(error.message) });
             throw error;
         }
     }";
@@ -250,9 +331,17 @@ pub async fn resolve(
     if let Some(object) = result["objectId"].as_str() {
         return Ok(Resolved::One(object.to_owned()));
     }
-    match result["value"].as_str() {
-        Some(message) => Ok(Resolved::Many(message.to_owned())),
-        None => Ok(Resolved::None),
+    let Some(many) = result["value"].as_str() else {
+        return Ok(Resolved::None);
+    };
+    let many: Value = serde_json::from_str(many)
+        .map_err(|error| script_error(format!("no strict mode count: {error}")))?;
+    match (many["count"].as_u64(), many["detail"].as_str()) {
+        (Some(count), Some(detail)) => Ok(Resolved::Many {
+            count,
+            detail: detail.to_owned(),
+        }),
+        _ => Err(script_error(format!("no strict mode count: {many}"))),
     }
 }
 
@@ -361,19 +450,15 @@ async fn call(
     arguments: Vec<Value>,
     by_value: bool,
 ) -> Result<Value, BrowserError> {
+    let params = json!({
+        "functionDeclaration": function,
+        "objectId": injected.object,
+        "arguments": arguments,
+        "returnByValue": by_value,
+        "awaitPromise": true,
+    });
     let reply = page
-        .cdp()
-        .call(
-            Some(&injected.session),
-            "Runtime.callFunctionOn",
-            json!({
-                "functionDeclaration": function,
-                "objectId": injected.object,
-                "arguments": arguments,
-                "returnByValue": by_value,
-                "awaitPromise": true,
-            }),
-        )
+        .queued(Some(&injected.session), "Runtime.callFunctionOn", params)
         .await?;
     answer(&reply).cloned()
 }
@@ -407,6 +492,16 @@ fn script_error(message: String) -> BrowserError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_wrapper_names_its_world_by_unique_id() {
+        let params = evaluate_params("1".into(), "-4157-77");
+        assert_eq!(params["uniqueContextId"], "-4157-77");
+        assert!(
+            params.get("contextId").is_none(),
+            "the two are mutually exclusive"
+        );
+    }
 
     #[test]
     fn the_wrapper_fills_only_its_own_code() {

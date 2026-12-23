@@ -1,0 +1,18 @@
+<!doctype html>
+<html lang="fr">
+<head><meta charset="utf-8"><title>Brumelonde - Départ</title></head>
+<body>
+<h1>Avant le départ de l'Hôtel Vaulnaire</h1>
+<ul id="lignes"></ul>
+<script>
+  // Enough lines for a snapshot to take a while, then a navigation 50 ms after load.
+  const list = document.getElementById("lignes");
+  for (let i = 1; i <= 2000; i++) {
+    const item = document.createElement("li");
+    item.innerHTML = `<button type="button">Chambre ${i}</button>`;
+    list.append(item);
+  }
+  addEventListener("load", () => setTimeout(() => { location.href = "index.html"; }, 50));
+</script>
+</body>
+</html>

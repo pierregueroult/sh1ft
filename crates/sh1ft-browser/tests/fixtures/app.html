@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="fr">
+<head><meta charset="utf-8"><title>Brumelonde - Espace client</title>
+<style>
+  .replie { display: none; }
+</style></head>
+<body>
+<header>
+  <h1>Hôtel Brumelonde &amp; Spa</h1>
+  <nav aria-label="Principale">
+    <a href="chambres.html">Chambres</a>
+    <a href="/spa/soins.html?jour=lundi">Soins du spa</a>
+    <a href="https://plan.brumelonde.invalid/acces">Plan d'accès</a>
+  </nav>
+</header>
+<main>
+  <h2>Connexion</h2>
+  <form>
+    <label for="courriel">Adresse e-mail</label>
+    <input id="courriel" type="email" value="leonie@brumelonde.invalid">
+    <label for="secret">Mot de passe</label>
+    <input id="secret" type="password">
+    <button id="afficher" type="button">Afficher</button>
+    <label><input type="checkbox" checked> Se souvenir de moi</label>
+    <input class="controle" type="password" aria-label="Code du coffre" value="Vaulnaire-88">
+  </form>
+  <button hidden>Supprimer le compte</button>
+  <button class="replie">Exporter les données</button>
+  <div aria-hidden="true"><p>Décor de la page d'accueil</p></div>
+  <h2>Accès</h2>
+  <table>
+    <tr><th>Porte</th><th>Code</th></tr>
+    <tr><td>Spa</td><td><input class="controle" type="password" value="4729-Marnegrise"></td></tr>
+    <tr><th scope="row">Casier <input type="password" value="Ombre-5521"></th><td>Vestiaire</td></tr>
+  </table>
+  <button type="button">Ouvrir le casier <input type="password" value="Casier-31"></button>
+  <div id="hote"></div>
+</main>
+<script>
+  document.getElementById("afficher").addEventListener("click", () => {
+    document.getElementById("secret").type = "text";
+  });
+  document.getElementById("hote").attachShadow({ mode: "open" }).innerHTML =
+    "<p>Offre du spa : -20 % le lundi.</p><button type=\"button\">Profiter de l'offre</button>";
+  // A same-origin iframe, and the same page on `localhost`, another site, in its own target.
+  const same = document.createElement("iframe");
+  same.title = "Même origine";
+  same.src = "frames-child.html";
+  document.body.append(same);
+  const cross = document.createElement("iframe");
+  cross.title = "Autre origine";
+  cross.src = `http://localhost:${location.port}/frames-child.html`;
+  document.body.append(cross);
+</script>
+</body>
+</html>

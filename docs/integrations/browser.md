@@ -190,7 +190,10 @@ and holds every call sh1ft makes into it. Nothing is injected at page load: `inj
 makes the instance on the first command that needs the frame.
 
 - **Instance.** One `Runtime.evaluate` in the frame's `sh1ft` world (the watcher's, never
-  `Page.createIsolatedWorld`), `returnByValue: false`, of the wrapper
+  `Page.createIsolatedWorld`), named by its `uniqueContextId` (the `uniqueId` of its
+  `Runtime.executionContextCreated`, kept in the frame registry), never by its numeric id, which
+  after a cross-process navigation can name another context, the page's own included;
+  `returnByValue: false`, of the wrapper
   `(() => { const module = {};\n<source>\n;\n<wrapper.js>\n})()`. `wrapper.js` gets the
   options (Playwright's for Chromium: `stableRafCount: 1`, `isUtilityWorld: true`,
   `frameSeq`, `customEngines: []`...) and the floor by substitution; the source is never
@@ -198,7 +201,8 @@ makes the instance on the first command that needs the frame.
   (`renderAriaSnapshotAsYaml`, `lastRef`). The page keeps the instance per frame while the
   frame's generation holds; a new document, or a context destroyed or cleared, makes the next
   call inject again. A frame whose world is not there yet is waited for until the command's
-  timeout; a document replaced during the evaluation is retried on its successor.
+  timeout; a document replaced during the evaluation, even one that answered, is retried on its
+  successor. Every later call goes to the instance's object, so it stays in that world.
 - **Frame numbers.** 0 for the main frame; any other takes `TaskRecord::next_frame_seq` on its
   first use and keeps it, by frame id, for the browser's life. Its references read `f<n>e<m>`.
 - **References.** `lastRef` starts at `TaskRecord::ref_floor(seq)`, so a new document, a new
@@ -225,9 +229,65 @@ makes the instance on the first command that needs the frame.
 - **Calls**, each a `Runtime.callFunctionOn` on the wrapper's object, without a timeout of
   their own (the command's applies): `aria_snapshot_json` (`ai` mode, from
   `body,frameset,:root:not(html)` or an element, with an optional depth; `None` while the
-  document has no root), `render_yaml`, `resolve` (one element, none, or Playwright's strict
-  mode message), `as_locator`, `parse_and_check`, `element_states` (`checkElementStates`),
-  `ref_of`, `highest_ref`. An exception in the script is a `Protocol` error naming it.
+  document has no root; its `json` as text), `merge_frames`, `render_yaml`, `resolve` (one
+  element, none, or several: their count and Playwright's strict mode message), `as_locator`, `parse_and_check`, `element_states` (`checkElementStates`),
+  `ref_of`, `highest_ref`. An exception in the script is a `Protocol` error naming it. Each is
+  sent in the queue's agent slot, held only while it is sent (`Page::queued`), so the owner's
+  input keeps its place; the owner's control is not checked, reading is always allowed. A
+  snapshot settles the world's count (`sync`) in a `finally`, so numbers given before a throw
+  are never given again.
+
+## Snapshots
+
+`Page::snapshot(target, depth, timeout)` (`snapshot.rs`) answers Playwright's `ai` YAML,
+checked line for line against what `page.ariaSnapshot({ mode: 'ai' })` of Playwright 1.66.1
+prints for `tests/fixtures/app.html` (`app.snapshot.yml`, `tests/snapshot.rs`), passwords
+aside. Everything sits under the command's deadline, the instances' waits included.
+
+- **Frames merged** as `ariaSnapshotWithBaseURIForFrame` does in Playwright's server: the
+  frame's `aria_snapshot_json`, then for each `iframe` node it rendered (`iframeRefs` that are in
+  `iframeDepths`), the element (`ref_of`), its `DOM.describeNode` `frameId` (in-process or in
+  its own target), that frame's instance and snapshot, grafted under the node by
+  `inject::merge_frames` in the parent's world: the node takes the frame's `baseURI` (printed
+  `- /baseURI:`) and, unless the frame is empty, its nodes in place of its text. A frame that
+  cannot be read (detached, crashed, its world not there yet: never waited for) leaves the
+  iframe a leaf. The merged tree is rendered by the first frame's instance. After each frame's
+  snapshot, `TaskRecord::raise(seq, highest_ref)`.
+- **Trees travel as text.** A tree sent by value fails past Chromium's 300 levels (`CBOR: stack
+  limit exceeded`) and serde_json reads 128, so each frame's
+  `json` leaves its world as `JSON.stringify` text, is merged and rendered in a world with
+  `JSON.parse`, and is never parsed by sh1ft (`a_very_deep_page_is_read`: 200 nested lists and
+  150 more in a frame). Playwright 1.66.1 times out on that page. A reply serde_json still
+  cannot read ends its call with a `Protocol` error, its `id` read without the rest
+  (`cdp::reply_id`), instead of leaving the call to its timeout.
+- **Depth.** A frame's nodes sit one level below their iframe: an iframe at the limit stays a
+  leaf, one just above it shows its frame's roots without their children. Playwright passes
+  `depth - at - 1`, which its script reads as "no limit" at 0 and below, so it prints the whole
+  frame there; sh1ft keeps to the limit.
+- **Target.** None: the main frame from `body,frameset,:root:not(html)`, looked for again every
+  100 ms while the document has none. A reference (`e5`, `f2e4`): its frame (by number, while the
+  page knows it) and its table; anything else is `StaleRef`. Anything else is a selector of the
+  main frame (locator strings and the hint for iframes come with the target forms): none is
+  `NoMatch`, several are `StrictMode { target, count, detail }`, whose reason is one line
+  (`.controle matches 2 elements`) and whose `detail` is Playwright's message listing them,
+  values masked.
+- **A navigation during the command.** A call that meets a document that is gone is
+  `Navigated` when the frame's generation moved. When Chromium answers that the context, the
+  world (`uniqueContextId not found`, Chromium 159's words for a destroyed world) or the object
+  is not found but the generation of the frame the command reads (a reference's own frame, else
+  the main frame) has not moved, it is given 500 ms to move (Chromium
+  can say a context is gone before its events arrive); if it does not, Chromium's error is the
+  answer at once (`an_object_gone_without_a_navigation_is_said_at_once`). After a navigation, a
+  whole snapshot runs once more, on the new document, under the same deadline; a partial one
+  answers `Navigated` (`the page navigated during the command: run it again`). Never a mix of
+  two documents (`a_navigation_during_a_snapshot_is_said`).
+
+`find::matches(yaml, text, 50)` keeps the lines whose name, text or `/url` holds the text (case
+ignored, accents as written, whitespace normalized), each after its ancestors' lines, and counts
+the matches past the limit. `files::cut_lines` keeps the first whole lines within 40,000
+characters; `files::write_numbered` writes `snapshot-r<n>.yml` and the other numbered files with
+`create_new`, mode 0600, `O_NOFOLLOW`, at the first free number. The app prints and writes them
+(step 2's wiring).
 
 ## The task record
 

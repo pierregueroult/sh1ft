@@ -6,6 +6,8 @@ mod cdp;
 pub mod cert;
 mod dialogs;
 mod error;
+pub mod files;
+pub mod find;
 pub mod fleet;
 mod frames;
 mod group;
@@ -17,6 +19,7 @@ mod page;
 mod queue;
 mod record;
 mod screencast;
+mod snapshot;
 
 pub use browser::{Browser, Control};
 pub use cdp::{Cdp, Event, Recorder};
