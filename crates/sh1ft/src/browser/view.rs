@@ -165,6 +165,8 @@ pub struct BrowserView {
     url: String,
     info_at: Option<Instant>,
     info: Option<Task<()>>,
+    /// A read planned for when `INFO_EVERY` has passed since the last one.
+    info_later: Option<Task<()>>,
     /// The address field's text, while the owner types in it.
     editing: Option<String>,
     frames: u64,
@@ -211,6 +213,7 @@ impl BrowserView {
             url: String::new(),
             info_at: None,
             info: None,
+            info_later: None,
             editing: None,
             frames: 0,
             overlay: Overlay::default(),
@@ -424,10 +427,19 @@ impl BrowserView {
                     browser: browser.clone(),
                 };
                 if this.update(cx, |view, cx| view.adopt(decoded, cx)).is_err() {
-                    break;
+                    return;
                 }
             }
+            let _ = this.update(cx, |view, cx| view.stream_ended(cx));
         }));
+    }
+
+    /// The frames ended while the pane still streams (the browser gave up a restart after a
+    /// capture): a new stream starts. A start that fails ends without coming here, so a
+    /// browser that refuses never loops.
+    fn stream_ended(&mut self, cx: &mut Context<Self>) {
+        self.stop_stream(cx);
+        self.update_stream(cx);
     }
 
     /// A decoded frame waits for the next paint; an unpainted one it replaces is acknowledged
@@ -435,18 +447,21 @@ impl BrowserView {
     fn adopt(&mut self, decoded: Decoded, cx: &mut Context<Self>) {
         self.frames += 1;
         self.screen.borrow_mut().waiting.put(decoded, Decoded::ack);
-        if self.info_at.is_none_or(|at| at.elapsed() >= INFO_EVERY) {
-            self.refresh_info(cx);
+        match info_wait(self.info_at, Instant::now()) {
+            None => self.refresh_info(cx),
+            Some(wait) => self.refresh_info_after(wait, cx),
         }
         cx.notify();
     }
 
-    /// Reads the page's title and address again, off the UI thread.
+    /// Reads the page's title and address again, off the UI thread; a read still running is
+    /// followed by another, which sees what changed meanwhile.
     fn refresh_info(&mut self, cx: &mut Context<Self>) {
         let Some(browser) = self.browser.clone() else {
             return;
         };
         if self.info.is_some() {
+            self.refresh_info_after(INFO_EVERY, cx);
             return;
         }
         self.info_at = Some(Instant::now());
@@ -465,6 +480,21 @@ impl BrowserView {
                     view.url = url;
                     cx.emit(BrowserViewEvent::Navigated);
                 }
+            });
+        }));
+    }
+
+    /// One read after `wait`, the next frames waiting with it: the last frame of a page that
+    /// stops drawing is always read for, so the header never keeps a title read mid-navigation.
+    fn refresh_info_after(&mut self, wait: Duration, cx: &mut Context<Self>) {
+        if self.browser.is_none() || self.info_later.is_some() {
+            return;
+        }
+        self.info_later = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(wait).await;
+            let _ = this.update(cx, |view, cx| {
+                view.info_later = None;
+                view.refresh_info(cx);
             });
         }));
     }
@@ -886,6 +916,13 @@ impl Render for BrowserView {
     }
 }
 
+/// How long a frame waits before the page's title and address are read again: `None` reads
+/// them now, else the rest of `INFO_EVERY` since the last read.
+fn info_wait(last: Option<Instant>, now: Instant) -> Option<Duration> {
+    let since = now.saturating_duration_since(last?);
+    INFO_EVERY.checked_sub(since).filter(|left| !left.is_zero())
+}
+
 /// A bare Escape: it closes the bug panel while one is open.
 fn closes_panel(key: &Keystroke) -> bool {
     let m = key.modifiers;
@@ -1067,6 +1104,16 @@ mod tests {
 
     fn stroke(text: &str) -> Keystroke {
         Keystroke::parse(text).unwrap()
+    }
+
+    #[test]
+    fn a_frame_soon_after_a_read_reads_again_once_the_time_is_up() {
+        let now = Instant::now();
+        assert_eq!(info_wait(None, now), None, "never read: read now");
+        let read = now - Duration::from_millis(100);
+        assert_eq!(info_wait(Some(read), now), Some(Duration::from_millis(400)));
+        assert_eq!(info_wait(Some(now - INFO_EVERY), now), None);
+        assert_eq!(info_wait(Some(now - Duration::from_secs(3)), now), None);
     }
 
     #[test]

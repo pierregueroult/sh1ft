@@ -63,6 +63,8 @@ pub(crate) async fn capture(
     )))
 }
 
+const CAPTURE: &str = "the element's capture";
+
 /// One try: the states, the scroll, the quads, the capture. Unlike Playwright, the element is
 /// also scrolled into view before its states are checked: a frame of another site out of view
 /// gets no animation frame, and its element's `stable` check would never answer.
@@ -85,6 +87,11 @@ async fn attempt(page: &Page, element: &Element, deadline: Instant) -> Result<Ve
         Err(BrowserError::Timeout(_)) => return Err(NotReady::State("stable".to_owned())),
         Err(error) => return Err(NotReady::Error(error)),
     }
+    // The place is measured in the capture turn: another capture's override would move it.
+    let _turn = page
+        .capture_turn(deadline, CAPTURE)
+        .await
+        .map_err(NotReady::Error)?;
     scroll(page, element, &object).await?;
     let quads = page
         .queued(Some(&element.session), "DOM.getContentQuads", object)
@@ -113,7 +120,7 @@ async fn attempt(page: &Page, element: &Element, deadline: Instant) -> Result<Ve
         "captureBeyondViewport": !fits,
     });
     let shot = page
-        .queued(Some(page.session()), "Page.captureScreenshot", params)
+        .capture_in_turn(params, true, deadline, CAPTURE)
         .await
         .map_err(NotReady::Error)?;
     shot["data"]

@@ -488,6 +488,51 @@ keeps the logs, the bug counts and the request numbers; a normal end empties the
   keeps one frame slot: a frame replaced before it was read is acknowledged at once.
 - A frame is acknowledged only after it was painted. Chromium 159 keeps 3 frames in flight
   without an ack, then waits (measured once, 2026-12-21).
+- A frame drawn while those 3 wait for their ack is dropped by default, and a static page never
+  draws again: after an agent `goto` the pane kept the old page until the next screenshot made
+  Chromium draw. The screencast starts with `sendLastFrame: true`, so Chromium keeps the last
+  frame drawn and sends it with the next ack (Chromium 159, measured 2026-12-23: 3 frames held
+  across a `goto` then acknowledged gave no frame of the new page without it, one with it).
+- A capture that renders the page at another size streams that render as a frame: the sidebar
+  thumbnail's clip comes as a 240x150 frame (metadata 120x75), an element or full-page shot
+  as its own size. On a static page Chromium then draws nothing more about every other time
+  (measured 2026-12-23), and the pane kept the thumbnail, stretched to a blank smudge. After a
+  thumbnail, an element shot or a full-page screenshot, `Page::renew_screencast` stops and
+  starts a running screencast at its size, the same consumer reading on: a start always sends
+  its first frame. The capture's frame can still show for the few tens of milliseconds before
+  it. The restart takes 2 s at most (`RENEW_TIMEOUT`, after the capture's own deadline); a stop
+  or start that fails or does not answer ends the pane's frames, and the pane starts a stream
+  of its own (`browser/view.rs`, `stream_ended`) rather than freeze on the capture's frame.
+- Chromium draws a capture's clip and scale (the thumbnail's, an element's) through a device
+  metrics override of its own, then puts the page's back. A main-frame navigation that commits
+  during the capture makes it drop the capture unanswered and never put the page's override
+  back: every later render (the pane, a plain screenshot) drew the page at the thumbnail's
+  scale in the top-left corner, while `innerWidth`, the device pixel ratio and
+  `visualViewport.scale` stayed right, until the browser restarted (Chromium 159, reproduced
+  2026-12-23 with a `goto` sent 1 to 40 ms into a thumbnail; present since step 1's
+  thumbnails). The thumbnail now ends at once with an error when the main frame navigates
+  (`main_frame_navigated`) and takes 2 s at most (`THUMBNAIL_TIMEOUT`). After each capture,
+  `Page::restore_viewport` sends the page's override again, under the lock a resize takes. The
+  same override sent again fires no `resize` event in the page (measured).
+- A plain screenshot taken while a thumbnail was drawn came out at the thumbnail's scale in a
+  corner (reproduced 2026-12-23 with both sent within a few milliseconds). Every capture of a
+  page (thumbnail, element, full page, viewport) and every resize now runs in one capture turn
+  (`Page::capture_turn`), through the restore and the screencast's restart that follow it. The
+  turn is taken first, then the agent slot (held only to send, never while Chromium draws),
+  then the viewport's or the screencast's lock. The page's metrics an element shot or a
+  thumbnail measures are read in the turn too. A capture cut short before its restore (its
+  command's deadline) leaves it to the next capture, or to the element shot's own command: the
+  restore's flag is cleared only once the restore and the restart have run. A `resize` waits
+  for the turn within its own 10 s, so one sent behind a slow element or full-page capture can
+  now time out (an agent command: it says so, and the agent sends it again).
+- Each restart is a new screencast with no frame in flight: in a hidden, minimized or occluded
+  window, which acknowledges nothing, it lets Chromium send up to 3 more full-size frames, each
+  encoded by Chromium and decoded by sh1ft. So at most 3 per agent command (its thumbnail),
+  then the stream stalls again.
+- The pane reads the page's title and address again on a frame, at most every 500 ms. A frame
+  inside those 500 ms plans one read when they are up (`browser/view.rs`, `info_wait`), so the
+  last frame of a navigation always gets the new title, and a read asked while one runs follows
+  it instead of being dropped.
 - The `sessionId` of a screencast frame is the same constant for every frame of a screencast,
   so an ack counts frames, it does not name one.
 - A hidden or minimized window stops painting (GPUI stops its display link), so no ack goes out
