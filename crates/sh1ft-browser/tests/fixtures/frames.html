@@ -23,26 +23,6 @@
     frame.src = cross;
     document.body.append(frame);
   }
-  // With ?commits=1 the page commits a same-document navigation about every 0.2 ms (at most
-  // 180, under Chromium's 200 per frame per 10 s) until `stopCommits()`: a certificate error
-  // waiting meanwhile is dropped (spike 05).
-  if (query.get("commits") === "1") {
-    let stopped = false;
-    globalThis.stopCommits = () => { stopped = true; };
-    const tick = new MessageChannel();
-    let count = 0;
-    let last = 0;
-    tick.port1.onmessage = () => {
-      if (stopped || count >= 180) return;
-      const now = performance.now();
-      if (now - last >= 0.2) {
-        history.replaceState(null, "", `#${count++}`);
-        last = now;
-      }
-      tick.port2.postMessage(0);
-    };
-    tick.port2.postMessage(0);
-  }
 </script>
 </body>
 </html>

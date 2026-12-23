@@ -125,18 +125,16 @@ per page session with `Security.setOverrideCertificateErrors`, answered through
 - **Page sessions only.** An iframe session refuses the `Security` domain (`Command can only be
   executed on top-level targets`), and Chromium raises the certificate errors of every frame of
   a page, out-of-process iframes included, on the page's session (spike 05).
-- **A dropped error is recovered once.** While an error waits for its answer, any commit
-  elsewhere in the page (another frame's document, even a `pushState`) makes Chromium forget it:
-  the answer comes back `Unknown event id` and the frame stays empty (spike 05). The pump sends
-  an accepted answer with nothing awaited before it and awaits the reply in a task of its own;
-  on `Unknown event id` it sends `Page.navigate {url, frameId}` on the page's session, once
-  (`cert::Requests`). The frame is the one whose latest `Page.frameRequestedNavigation` (from
-  the page's session or one of its iframe sessions) has exactly the error's URL: none when two
-  frames of the page wait on that URL, nor for a `formSubmissionPost` or a `reload`. The entry
-  goes when the frame commits (`Page.frameNavigated`), detaches (`Page.frameDetached`) or its
-  session ends. A second drop is left as it is. `Browser::recovered_certificate_drops()` counts
-  the recoveries. sh1ft's own navigation of the main frame is not covered: its answer already
-  reports the failed load.
+- **A dropped error is not replayed.** The answer is sent at once, nothing awaited before it,
+  its reply ignored. Still, while an error waits, any commit elsewhere in the page (another
+  frame's document, even a `pushState`) makes Chromium forget it: the request ends
+  `net::ERR_ABORTED`, a later answer gets `Unknown event id`, and no new error comes (spike 05,
+  pinned by `a_commit_in_the_page_drops_a_waiting_certificate_error`). sh1ft does not navigate
+  the frame again: such a load is browser-initiated (`Sec-Fetch-Site: none`, `SameSite=Strict`
+  cookies sent) on behalf of whichever page caused the navigation, a confused deputy that no
+  check of the page's URL closes (a remote opener drives a local popup, a remote iframe in a
+  local page navigates itself to a local URL). The frame stays on its error; a reload fixes it.
+  Owner decision, 2026-12-23.
 
 ## Sessions and events
 
@@ -170,7 +168,7 @@ per page session with `Security.setOverrideCertificateErrors`, answered through
   `Page::frames()` reads it; the main frame's id is its target's.
 - **Routes in the CDP reader**, which never waits:
   - **lifecycle**, unbounded, read by the pump: page load and lifecycle, navigations
-    (`frameNavigated`, `navigatedWithinDocument`, `frameRequestedNavigation`, `frameDetached`),
+    (`frameNavigated`, `navigatedWithinDocument`),
     dialogs, contexts, certificate errors, `Target.*`, `Inspector.*`;
   - **record**: `Runtime.consoleAPICalled`, `Runtime.exceptionThrown`, `Log.entryAdded` and
     `Network.requestWillBeSent`, `requestWillBeSentExtraInfo`, `responseReceived`,

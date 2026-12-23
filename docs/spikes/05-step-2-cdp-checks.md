@@ -140,7 +140,8 @@ Investigated on 2026-12-22, test code only, a fresh Chromium per run, one variab
   in the same page, a subframe's new document or even a same-document `pushState`, makes Chromium
   cancel the waiting request and forget the error. Chromium's source is not vendored, so the line
   that does it is not quoted; the behavior is pinned by
-  `a_commit_in_the_page_drops_a_waiting_certificate_error`, which also checks the recovery below.
+  `a_commit_in_the_page_drops_a_waiting_certificate_error`, which also checks that loading the
+  frame again raises a new error that loads it.
   No order of our calls removes it: the window is between Chromium raising the error and our
   answer reaching it, and the page's own commits are not ours to order.
 - **The checks**: `a_certificate_error_in_a_cross_origin_iframe_reaches_us` now loads
@@ -148,7 +149,8 @@ Investigated on 2026-12-22, test code only, a fresh Chromium per run, one variab
   without the race; the race has its own deterministic test. 60 runs of the file in a row: 0
   failures (load average up to 55).
 - **A later navigation inside a loaded out-of-process iframe**
-  (`a_dropped_error_in_a_loaded_iframe_is_recovered_from_the_page`): an iframe already loaded
+  (`a_dropped_error_in_a_loaded_iframe_is_recovered_from_the_page`, removed with the recovery on
+  2026-12-23): an iframe already loaded
   from a self-signed `localhost` URL sets its own `location.href` to a second one. Its
   `Page.frameRequestedNavigation` (`reason: scriptInitiated`) comes on the **iframe's own
   session**, with the iframe target's id as `frameId`; its certificate error on the **page's**
@@ -158,8 +160,8 @@ Investigated on 2026-12-22, test code only, a fresh Chromium per run, one variab
   it, but only after the frame had loaded, not on a fresh drop: the rule uses the page's). For a first load, `frameRequestedNavigation`
   (`reason: initialFrameNavigation`) comes on the page's session (asserted in
   `a_commit_in_the_page_drops_a_waiting_certificate_error`).
-- **Rule for Task 3** (the product's pump), the same as the spec's "A dropped certificate
-  error":
+- **Rule for Task 3** (the product's pump), superseded 2026-12-23: recovery removed, owner
+  decision (see "Decision"). As first written:
   - answer certificate errors with nothing awaited before `handleCertificateError`, and await
     its reply in a task of its own;
   - the frame comes from one source: `Page.frameRequestedNavigation`, kept per frame id (its
@@ -208,3 +210,9 @@ The owner, 2026-12-22, gate passed:
 - **Cost**: accepted. The target becomes a full snapshot of 5,000 rows in under 1 s (the script
   stays under 50 ms), re-measured in the `.dmg` at the end of step 2 (plan Task 11); above 1 s,
   back to the owner.
+
+The owner, 2026-12-23: **a dropped certificate error is not replayed.** The recovery built in
+Task 3 (navigate the frame again from sh1ft) sends a browser-initiated request with
+`SameSite=Strict` cookies on behalf of whichever page caused the navigation, and the review
+found no guard that closes it (a remote opener drives a local popup, a remote iframe in a local
+page navigates itself to a local URL). The frame stays on its error; a reload fixes it.

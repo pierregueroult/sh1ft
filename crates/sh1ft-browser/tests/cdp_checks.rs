@@ -698,8 +698,9 @@ fn millis(started: Instant) -> f64 {
 /// Observed in 159: while a certificate error waits for its answer, any navigation that commits
 /// in the page (a sibling iframe's document, even a same-document `pushState`) makes Chromium
 /// cancel the waiting request (`net::ERR_ABORTED`) and forget the error: a later answer is
-/// refused with `Unknown event id`, and no new error comes. Navigating the frame again raises a
-/// new error, and answering it loads the frame.
+/// refused with `Unknown event id`, and no new error comes. Loading the frame again raises a new
+/// error, and answering it loads the frame: sh1ft does not replay it (a browser-initiated load
+/// would send `SameSite=Strict` cookies for whichever page caused it), a reload does.
 #[test]
 fn a_commit_in_the_page_drops_a_waiting_certificate_error() {
     let profile = Profile::new("cdp-cert-dropped");
@@ -772,7 +773,7 @@ fn a_commit_in_the_page_drops_a_waiting_certificate_error() {
             "the dropped iframe has no target"
         );
 
-        // The recovery: navigate that frame again; its new error is answered at once.
+        // Loading the frame again: its new error is answered at once.
         chromium.hold.store(false, Ordering::Relaxed);
         let mark = lock(&chromium.seen).len();
         chromium
@@ -791,95 +792,5 @@ fn a_commit_in_the_page_drops_a_waiting_certificate_error() {
             .attached_where("the iframe target", |a| a.kind == "iframe")
             .await;
         chromium.loaded(&child.session, &cross).await;
-    });
-}
-
-/// The same drop for a later navigation inside an out-of-process iframe already loaded from a
-/// self-signed local URL, observed in 159: its `Page.frameRequestedNavigation` comes on the
-/// iframe's own session (the frame id is the iframe target's id), its certificate error on the
-/// page's session; a commit in the page drops it and the iframe keeps its old document; and
-/// `Page.navigate {url, frameId}` sent on the page's session recovers it.
-#[test]
-fn a_dropped_error_in_a_loaded_iframe_is_recovered_from_the_page() {
-    let profile = Profile::new("cdp-cert-dropped-later");
-    let server = Server::start();
-    let first = TlsServer::serving("cdp-cert-dropped-1", "frames-child.html");
-    let second = TlsServer::serving("cdp-cert-dropped-2", "frames-child.html");
-    smol::block_on(async {
-        let chromium = Chromium::launch(&profile).await;
-        let page = chromium.open_page().await;
-        let cross = format!("https://localhost:{}/frames-child.html", first.port());
-        chromium.navigate(&page, &alone_url(&server, &cross)).await;
-        let child = chromium
-            .attached_where("the iframe target", |a| a.kind == "iframe")
-            .await;
-        chromium.loaded(&child.session, &cross).await;
-
-        chromium.hold.store(true, Ordering::Relaxed);
-        let mark = lock(&chromium.seen).len();
-        let next = format!("https://localhost:{}/frames-child.html", second.port());
-        chromium
-            .evaluate(&child.session, None, &format!("location.href = '{next}'"))
-            .await;
-        let error = chromium
-            .event_where("the certificate error", mark, |e| {
-                e.method == "Security.certificateError"
-            })
-            .await;
-        assert_eq!(error.params["requestURL"], next.as_str());
-        assert_eq!(error.session.as_deref(), Some(page.as_str()));
-        let requested = chromium
-            .event_where("the iframe's navigation request", mark, |e| {
-                e.method == "Page.frameRequestedNavigation" && e.params["url"] == next.as_str()
-            })
-            .await;
-        assert_eq!(
-            requested.session.as_deref(),
-            Some(child.session.as_str()),
-            "the request is reported on the iframe's own session"
-        );
-        let frame = requested.params["frameId"]
-            .as_str()
-            .expect("frameId")
-            .to_owned();
-        assert_eq!(
-            frame, child.target,
-            "an iframe target's frame id is its target id"
-        );
-
-        let mark = lock(&chromium.seen).len();
-        chromium
-            .evaluate(&page, None, "history.pushState({}, '', '#plus-tard')")
-            .await;
-        chromium
-            .event_where("the iframe's abort", mark, |e| {
-                e.method == "Page.frameStoppedLoading" && e.params["frameId"] == frame.as_str()
-            })
-            .await;
-        let late = chromium
-            .try_call(
-                Some(&page),
-                "Security.handleCertificateError",
-                json!({"eventId": error.params["eventId"], "action": "continue"}),
-            )
-            .await;
-        assert_eq!(
-            late,
-            Err(BrowserError::Protocol {
-                code: -32000,
-                message: format!("Unknown event id: {}", error.params["eventId"]),
-            })
-        );
-        chromium.loaded(&child.session, &cross).await;
-
-        chromium.hold.store(false, Ordering::Relaxed);
-        chromium
-            .call(
-                Some(&page),
-                "Page.navigate",
-                json!({"url": next, "frameId": frame}),
-            )
-            .await;
-        chromium.loaded(&child.session, &next).await;
     });
 }

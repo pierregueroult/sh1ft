@@ -26,15 +26,13 @@ const MESSAGE_LIMIT: usize = 256 * 1024 * 1024;
 
 /// Events delivered without loss, the ones a wait or an answer depends on. Every other method,
 /// unknown ones included, is noise unless recorded: bounded, dropped and counted.
-const LIFECYCLE: [&str; 14] = [
+const LIFECYCLE: [&str; 12] = [
     "Page.loadEventFired",
     "Page.frameNavigated",
     "Page.navigatedWithinDocument",
     "Page.lifecycleEvent",
     "Page.javascriptDialogOpening",
     "Page.javascriptDialogClosed",
-    "Page.frameRequestedNavigation",
-    "Page.frameDetached",
     "Runtime.executionContextCreated",
     "Runtime.executionContextDestroyed",
     "Runtime.executionContextsCleared",
@@ -566,16 +564,8 @@ pub(crate) mod fake {
         }
 
         pub(crate) async fn send(&mut self, message: Value) {
-            self.send_all(&[message]).await;
-        }
-
-        /// Several messages in one write, read by the client as one burst.
-        pub(crate) async fn send_all(&mut self, messages: &[Value]) {
-            let mut bytes = Vec::new();
-            for message in messages {
-                serde_json::to_writer(&mut bytes, message).expect("json");
-                bytes.push(0);
-            }
+            let mut bytes = serde_json::to_vec(&message).expect("json");
+            bytes.push(0);
             self.stream.write_all(&bytes).await.expect("write");
         }
     }
@@ -799,7 +789,7 @@ mod tests {
             }
             let events = cdp.events();
             let mut lifecycle = Vec::new();
-            for _ in 0..9 {
+            for _ in 0..7 {
                 lifecycle.push(events.recv().await.expect("event").method);
             }
             assert_eq!(
@@ -812,14 +802,12 @@ mod tests {
                     "Runtime.executionContextCreated",
                     "Runtime.executionContextDestroyed",
                     "Runtime.executionContextsCleared",
-                    "Page.frameRequestedNavigation",
-                    "Page.frameDetached",
                 ]
             );
             assert!(events.is_empty());
             let noise = cdp.noise();
             let mut page = Vec::new();
-            for _ in 0..4 {
+            for _ in 0..6 {
                 page.push(noise.recv().await.expect("noise").method);
             }
             assert_eq!(
@@ -827,6 +815,8 @@ mod tests {
                 [
                     "Brumelonde.unknownEvent",
                     "Page.frameResized",
+                    "Page.frameRequestedNavigation",
+                    "Page.frameDetached",
                     "Network.dataReceived",
                     "Runtime.bindingCalled",
                 ]

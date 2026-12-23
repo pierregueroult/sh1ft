@@ -690,23 +690,13 @@ behavior the plan's first task checked in the pinned Chromium before anything wa
   answer, any navigation that commits elsewhere in the page (another frame's document, even a
   same-document `pushState`) makes Chromium cancel the waiting request (`net::ERR_ABORTED`) and
   forget the error; a later answer is refused with `Unknown event id`, and no new error comes.
-  So sh1ft answers without awaiting anything before `Security.handleCertificateError`, awaits
-  its reply, and on `Unknown event id` for an accepted local host navigates that frame again
-  once with `Page.navigate {url, frameId}` sent on the **page's** session (accepted there for
-  an out-of-process iframe too); the new error is answered like any other.
-  - **Where the frame comes from**, one source: `Page.frameRequestedNavigation`, kept per frame
-    (its latest only), from the page's session and from each of its iframe sessions: a first
-    load is reported on the page's session, a later navigation inside an out-of-process iframe
-    on that iframe's own session (its `frameId` is the iframe target's id). The dropped error's
-    `requestURL` must equal the kept `url` exactly (a redirect's URL matches nothing).
-  - **Scope**: only when the kept request is that frame's latest (a newer navigation of the
-    frame wins: nothing is replayed) and its `reason` is neither `formSubmissionPost` nor
-    `reload` (sh1ft replays a GET of the frame's document, never a form's body). The kept entry
-    is dropped when the frame commits a document (`Page.frameNavigated`), detaches
-    (`Page.frameDetached`) or its session ends (`Target.detachedFromTarget`).
-  - A second drop is left as it is: the frame stays empty. sh1ft's own `Page.navigate` of the
-    main frame (`open`, `goto`) is not covered: not checked, and its answer already reports the
-    failed load.
+  sh1ft answers with nothing awaited before `Security.handleCertificateError`, which narrows the
+  window, and does **not** replay a dropped error (owner decision, 2026-12-23): navigating the
+  frame again from sh1ft is browser-initiated (`Sec-Fetch-Site: none`, `SameSite=Strict`
+  cookies sent) on behalf of whatever page caused the navigation, a confused deputy. A guard on
+  the page's committed URL does not close it: a remote opener drives a local popup through
+  `w.location`, and a remote iframe in a local page navigates itself to a local URL. The frame
+  stays on its error; a reload fixes it.
 - **No event is lost by the router.** Step 1 delivers only lifecycle events without loss;
   `Runtime.*`, `Log.*` and `Network.*` fall into the bounded noise channel, which nobody reads
   in production. Step 2 adds:

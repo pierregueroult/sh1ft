@@ -2,7 +2,7 @@
 //! cannot wait (certificate errors, page dialogs, sessions waiting to run), keeps the frames'
 //! contexts and hands page events to whoever waits.
 
-use crate::cert::{self, Requests};
+use crate::cert;
 use crate::dialogs::Dismissed;
 use crate::frames::{Frames, WORLD};
 use crate::group;
@@ -15,7 +15,7 @@ use smol::channel::{Receiver, Sender};
 use smol::process::Child;
 use smol::{Task, Timer};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -52,8 +52,6 @@ pub struct Browser {
     settled: AtomicBool,
     /// Closed by `close`: every wait of the page races it.
     closing: Sender<()>,
-    /// Certificate errors Chromium dropped that the pump recovered.
-    recovered: Arc<AtomicU64>,
     _pump: Task<()>,
 }
 
@@ -72,25 +70,20 @@ impl Browser {
         let pid = child.id();
         let cdp = Arc::new(cdp);
         let (ready_tx, ready) = smol::channel::unbounded();
-        let (dropped_tx, dropped) = smol::channel::unbounded();
         let pump = Pump {
             cdp: cdp.clone(),
             subscribers: Subscribers::default(),
             dismissed: Arc::default(),
             frames: Arc::default(),
-            requests: Arc::default(),
-            recovered: Arc::default(),
             ready: ready_tx,
-            dropped: dropped_tx,
         };
         let shared = Shared {
             subscribers: pump.subscribers.clone(),
             dismissed: pump.dismissed.clone(),
             frames: pump.frames.clone(),
         };
-        let recovered = pump.recovered.clone();
         let events = cdp.events();
-        let pump = smol::spawn(pump.run(events, dropped));
+        let pump = smol::spawn(pump.run(events));
         let (closing, closed) = smol::channel::bounded(1);
 
         let open = async {
@@ -123,15 +116,8 @@ impl Browser {
             reaped: AtomicBool::new(false),
             settled: AtomicBool::new(false),
             closing,
-            recovered,
             _pump: pump,
         })
-    }
-
-    /// How many certificate errors Chromium dropped while they waited and the pump recovered by
-    /// navigating their frame again (spike 05). For tests and diagnostics.
-    pub fn recovered_certificate_drops(&self) -> u64 {
-        self.recovered.load(Ordering::Relaxed)
     }
 
     pub fn page(&self) -> &Page {
@@ -329,50 +315,18 @@ struct Pump {
     subscribers: Subscribers,
     dismissed: Arc<Mutex<Dismissed>>,
     frames: Arc<Mutex<Frames>>,
-    requests: Arc<Mutex<Requests>>,
-    recovered: Arc<AtomicU64>,
     ready: Sender<Ready>,
-    /// The tasks that await a certificate answer report a dropped error here.
-    dropped: Sender<Dropped>,
-}
-
-/// A certificate error Chromium dropped while it waited (a commit elsewhere in the page cancels
-/// the waiting request, spike 05), on its page's session.
-struct Dropped {
-    page: String,
-    url: String,
-}
-
-enum Next {
-    Event(Event),
-    Dropped(Dropped),
 }
 
 impl Pump {
-    async fn run(self, events: Receiver<Event>, dropped: Receiver<Dropped>) {
-        loop {
-            let next = smol::future::or(async { events.recv().await.map(Next::Event) }, async {
-                dropped.recv().await.map(Next::Dropped)
-            })
-            .await;
-            match next {
-                Ok(Next::Event(event)) => self.handle(event),
-                Ok(Next::Dropped(dropped)) => {
-                    // The reader queues every event before it hands a reply over: once the
-                    // queue is empty, the requests are as new as the reply.
-                    while let Ok(event) = events.try_recv() {
-                        self.handle(event);
-                    }
-                    self.recover(dropped);
-                }
-                Err(_) => return,
-            }
+    async fn run(self, events: Receiver<Event>) {
+        while let Ok(event) = events.recv().await {
+            self.handle(event);
         }
     }
 
     fn handle(&self, event: Event) {
         lock(&self.frames).observe(&event);
-        lock(&self.requests).observe(&event);
         match event.method.as_str() {
             "Target.attachedToTarget" => self.attached(&event),
             "Security.certificateError" => self.answer_certificate(&event),
@@ -423,61 +377,19 @@ impl Pump {
     }
 
     /// `continue` only for the exact local hosts, `cancel` for any other, redirects included:
-    /// each request of a chain raises its own error with its own URL. An accepted answer is sent
-    /// with nothing awaited before it; its reply is awaited in a task of its own, which hands the
-    /// error back to the pump if Chromium dropped it meanwhile.
+    /// each request of a chain raises its own error with its own URL. Sent at once, nothing
+    /// awaited before it: a commit elsewhere in the page while the error waits makes Chromium
+    /// drop it (spike 05), and the frame then stays on its error until it is loaded again.
     fn answer_certificate(&self, event: &Event) {
-        let session = event.session.as_deref();
-        let url = event.params["requestURL"]
+        let accepted = event.params["requestURL"]
             .as_str()
-            .filter(|url| cert::accepted_host(url));
-        let action = if url.is_some() { "continue" } else { "cancel" };
-        let params = json!({"eventId": event.params["eventId"], "action": action});
-        let (Some(page), Some(url)) = (session, url) else {
-            self.cdp
-                .fire(session, "Security.handleCertificateError", params);
-            return;
-        };
-        let answered = self
-            .cdp
-            .call(Some(page), "Security.handleCertificateError", params);
-        let report = self.dropped.clone();
-        let dropped = Dropped {
-            page: page.to_owned(),
-            url: url.to_owned(),
-        };
-        smol::spawn(async move {
-            if let Err(BrowserError::Protocol { message, .. }) = answered.await
-                && message.starts_with("Unknown event id")
-            {
-                let _ = report.try_send(dropped);
-            }
-        })
-        .detach();
-    }
-
-    /// Navigates the dropped error's frame again, once, on the page's session; the pump decides
-    /// on requests it has caught up with, the reply is awaited in a task of its own.
-    fn recover(&self, dropped: Dropped) {
-        let Dropped { page, url } = dropped;
-        let Some(frame) = lock(&self.requests).replay(&page, &url) else {
-            return;
-        };
-        let navigated = self.cdp.call(
-            Some(&page),
-            "Page.navigate",
-            json!({"url": url, "frameId": frame}),
+            .is_some_and(cert::accepted_host);
+        let action = if accepted { "continue" } else { "cancel" };
+        self.cdp.fire(
+            event.session.as_deref(),
+            "Security.handleCertificateError",
+            json!({"eventId": event.params["eventId"], "action": action}),
         );
-        let recovered = self.recovered.clone();
-        smol::spawn(async move {
-            if navigated
-                .await
-                .is_ok_and(|reply| reply.get("errorText").is_none())
-            {
-                recovered.fetch_add(1, Ordering::Relaxed);
-            }
-        })
-        .detach();
     }
 
     /// Until step 3 brings dialog commands, a dialog is dismissed at once so `load` can fire,
@@ -538,97 +450,7 @@ impl Subscribers {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cdp::fake::{Peer, connected};
     use std::os::unix::fs::PermissionsExt;
-
-    const DROPPED: &str = "https://localhost:8443/a";
-
-    /// A pump on a fake Chromium where page `P` (main frame `T`) asked for `DROPPED`, whose
-    /// certificate error is answered `Unknown event id`, the `newer` frame requests just before
-    /// that answer. The pump runs on a thread of its own and is held behind the frames' lock
-    /// while they arrive, so it is still behind when the reply is handed over. Returns the
-    /// `Page.navigate` sent, if any.
-    fn replay_after(newer: &[&str]) -> Option<Value> {
-        let (cdp, mut peer) = connected();
-        let cdp = Arc::new(cdp);
-        let (ready, _ready) = smol::channel::unbounded();
-        let (report, dropped) = smol::channel::unbounded();
-        let frames = Arc::<Mutex<Frames>>::default();
-        let pump = Pump {
-            cdp: cdp.clone(),
-            subscribers: Subscribers::default(),
-            dismissed: Arc::default(),
-            frames: frames.clone(),
-            requests: Arc::default(),
-            recovered: Arc::default(),
-            ready,
-            dropped: report,
-        };
-        let events = cdp.events();
-        std::thread::spawn(move || smol::block_on(pump.run(events, dropped)));
-        let requested = |url: &str| {
-            json!({"method": "Page.frameRequestedNavigation", "sessionId": "P",
-                "params": {"frameId": "T", "url": url, "reason": "scriptInitiated"}})
-        };
-        let answer = smol::block_on(async {
-            peer.send(json!({"method": "Target.attachedToTarget", "params": {
-                "sessionId": "P", "targetInfo": {"targetId": "T", "type": "page"}}}))
-                .await;
-            peer.send(requested(DROPPED)).await;
-            peer.send(
-                json!({"method": "Security.certificateError", "sessionId": "P",
-                "params": {"eventId": 1, "requestURL": DROPPED}}),
-            )
-            .await;
-            next_command(&mut peer, "Security.handleCertificateError")
-                .await
-                .expect("the answer")
-        });
-        // The pump stops on the first event, the rest queued behind it.
-        let mut burst = vec![json!({"method": "Page.lifecycleEvent", "sessionId": "P",
-            "params": {"frameId": "T", "name": "networkIdle"}})];
-        burst.extend(newer.iter().map(|url| requested(url)));
-        burst.push(json!({"id": answer["id"], "sessionId": "P",
-            "error": {"code": -32000, "message": "Unknown event id"}}));
-        let held = lock(&frames);
-        smol::block_on(peer.send_all(&burst));
-        std::thread::sleep(Duration::from_millis(200));
-        drop(held);
-        smol::block_on(next_command(&mut peer, "Page.navigate"))
-            .map(|navigate| navigate["params"].clone())
-    }
-
-    /// The next command named `method` within 500 ms, others skipped.
-    async fn next_command(peer: &mut Peer, method: &str) -> Option<Value> {
-        let found = async {
-            loop {
-                let command = peer.command().await;
-                if command["method"] == method {
-                    return Some(command);
-                }
-            }
-        };
-        smol::future::or(found, async {
-            Timer::after(Duration::from_millis(500)).await;
-            None
-        })
-        .await
-    }
-
-    #[test]
-    fn a_dropped_error_is_replayed_on_its_frame() {
-        assert_eq!(
-            replay_after(&[]),
-            Some(json!({"url": DROPPED, "frameId": "T"}))
-        );
-    }
-
-    /// The answer's reply comes after the events queued before it: a newer request of the frame
-    /// wins, even when the pump has not read it yet when the reply arrives.
-    #[test]
-    fn a_newer_request_queued_before_the_drop_wins() {
-        assert_eq!(replay_after(&["https://localhost:8443/b"]), None);
-    }
 
     fn mode(path: &Path) -> u32 {
         std::fs::metadata(path)
