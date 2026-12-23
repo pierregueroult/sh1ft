@@ -11,7 +11,7 @@
 mod support;
 
 use sh1ft_browser::detail::{Body, RequestDetail, request_detail};
-use sh1ft_browser::{Browser, RequestEntry, TaskRecord, Viewport};
+use sh1ft_browser::{Browser, Control, RequestEntry, TaskRecord, Viewport};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use support::{COOKIE, PIXEL, Profile, Server, chromium, free_port, start, within};
@@ -49,6 +49,20 @@ async fn detail(browser: &Browser, suffix: &str) -> RequestDetail {
     request_detail(record, Some(browser), n, TIMEOUT)
         .await
         .expect("the detail")
+}
+
+/// `expression`'s value once its promise settles, evaluated in the page's main world.
+async fn awaited(browser: &Browser, expression: &str) -> serde_json::Value {
+    let reply = browser
+        .cdp()
+        .call(
+            Some(browser.page().session()),
+            "Runtime.evaluate",
+            serde_json::json!({"expression": expression, "awaitPromise": true, "returnByValue": true}),
+        )
+        .await
+        .expect("Runtime.evaluate");
+    reply["result"]["value"].clone()
 }
 
 fn header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
@@ -349,5 +363,132 @@ fn a_request_is_read_after_the_browser_stopped() {
             header(&detail.entry.response_headers, "set-cookie"),
             Some(hidden.as_str())
         );
+    });
+}
+
+#[test]
+fn chromiums_own_favicon_is_listed_but_no_bug() {
+    let profile = Profile::new("requests-favicon");
+    let server = Server::start();
+    smol::block_on(async {
+        let browser = start(&profile).await;
+        browser
+            .page()
+            .goto(&server.url("/index.html"), TIMEOUT)
+            .await
+            .expect("goto");
+        let record = browser.page().record();
+        // Chromium 159 asks for it by itself, type Other, and the test server answers 404.
+        let favicon = entry(record, "/favicon.ico").await;
+        assert_eq!(
+            (favicon.resource.as_str(), favicon.status),
+            ("Other", Some(404))
+        );
+        assert!(!favicon.is_bug());
+        assert_eq!(record.take_new().failed_requests, 0);
+        assert_eq!(record.page_bugs(), 0);
+        browser.close().await;
+    });
+}
+
+#[test]
+fn bodies_sent_under_the_owners_control_are_hidden() {
+    let profile = Profile::new("requests-owner");
+    let server = Server::start();
+    smol::block_on(async {
+        let browser = start(&profile).await;
+        browser
+            .page()
+            .goto(&server.url("/index.html"), TIMEOUT)
+            .await
+            .expect("goto");
+        browser.set_control(Control::Owner);
+        let post = r#"fetch("/echo", {method: "POST", body: "motdepasse=Brumelonde"}).then(r => r.text())"#;
+        let sent = awaited(&browser, post).await;
+        assert_eq!(sent, "motdepasse=Brumelonde", "the page still gets it");
+        browser.set_control(Control::Shared);
+        let hidden = detail(&browser, "/echo").await;
+        assert!(hidden.entry.owner_control);
+        assert_eq!(
+            hidden.post_data.as_deref(),
+            Some("<hidden, sent while the owner had control>")
+        );
+        assert_eq!(
+            hidden.body,
+            Body::Gone("hidden, sent while the owner had control".into())
+        );
+        // Past the grace, the same request by the agent is read as any other.
+        smol::Timer::after(Duration::from_millis(1_100)).await;
+        awaited(&browser, post).await;
+        let record = browser.page().record();
+        let until = Instant::now() + TIMEOUT;
+        let shown = loop {
+            let echoes: Vec<RequestEntry> = record
+                .requests(true)
+                .into_iter()
+                .filter(|e| e.url.ends_with("/echo") && e.ended.is_some())
+                .collect();
+            if echoes.len() == 2 {
+                break echoes[1].n;
+            }
+            assert!(Instant::now() < until, "no second /echo");
+            smol::Timer::after(Duration::from_millis(50)).await;
+        };
+        let read = request_detail(record, Some(&browser), shown, TIMEOUT)
+            .await
+            .expect("the detail");
+        assert!(!read.entry.owner_control);
+        assert_eq!(read.post_data.as_deref(), Some("motdepasse=Brumelonde"));
+        browser.close().await;
+    });
+}
+
+#[test]
+fn a_reload_of_the_owners_form_keeps_its_body_hidden() {
+    let profile = Profile::new("requests-owner-reload");
+    let server = Server::start();
+    smol::block_on(async {
+        let browser = start(&profile).await;
+        let page = browser.page();
+        page.goto(&server.url("/index.html"), TIMEOUT)
+            .await
+            .expect("goto");
+        browser.set_control(Control::Owner);
+        let submit = r#"(() => { const f = document.createElement("form"); f.method = "POST";
+            f.action = "/echo"; const i = document.createElement("input"); i.name = "motdepasse";
+            i.value = "Brumelonde"; f.append(i); document.body.append(f); f.submit(); return 1; })()"#;
+        awaited(&browser, submit).await;
+        let record = page.record();
+        let echoes = |count: usize| {
+            let until = Instant::now() + TIMEOUT;
+            async move {
+                loop {
+                    let found: Vec<RequestEntry> = record
+                        .requests(true)
+                        .into_iter()
+                        .filter(|e| e.url.ends_with("/echo") && e.ended.is_some())
+                        .collect();
+                    if found.len() >= count {
+                        return found;
+                    }
+                    assert!(Instant::now() < until, "no /echo number {count}");
+                    smol::Timer::after(Duration::from_millis(50)).await;
+                }
+            }
+        };
+        echoes(1).await;
+        browser.set_control(Control::Shared);
+        smol::Timer::after(Duration::from_millis(1_100)).await;
+        page.reload(TIMEOUT).await.expect("reload");
+        let both = echoes(2).await;
+        assert_eq!(both[1].method, "POST", "the reload sends the form again");
+        let replay = request_detail(record, Some(&browser), both[1].n, TIMEOUT)
+            .await
+            .expect("the detail");
+        assert_eq!(
+            replay.post_data.as_deref(),
+            Some("<hidden, sent while the owner had control>")
+        );
+        browser.close().await;
     });
 }

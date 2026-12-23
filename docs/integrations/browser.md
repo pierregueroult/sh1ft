@@ -551,8 +551,23 @@ keeps the logs, the bug counts and the request numbers; a normal end empties the
   (`cmd-shift-enter` is zoom). While the owner has control, agent commands that act on the page
   fail with `owner_has_control`; screenshots still work.
 - `eval` is refused the same way; `snapshot`, `find`, screenshots and the log readers still work.
-- Page dialogs are dismissed at once, reported in the answer and counted in the bug line, so one
-  dialog is said twice: its `Dialog dismissed:` line and the bug line's count.
+- Page dialogs are dismissed at once and reported in the agent's next answer that succeeds
+  (`Dialog dismissed:`, 16 at most, then `N more dialogs dismissed`). The bug line leaves them
+  out (owner decision, 2026-12-23): that line already names each one. They still count in the
+  gesture's chip in the pane (`NewCounts.dialogs`).
+- **Bodies of the owner's requests.** A request sent while the owner has control, or in the
+  second after the owner gives it back (a form sent just before the give-back reaches the log
+  a few milliseconds later), is marked `owner_control`, and so is every redirect hop after it.
+  A `reload`, `go-back` or `go-forward` onto the page a form of the owner's answered sends that
+  form's body again (Chromium's `Page.reload` does not ask): the logs keep the addresses of the
+  owner's document posts (the newest 64, gone with the logs), and a later document post to one
+  of them is marked too, an agent's own form to the same address included.
+  `request <n>` never reads its bodies, for the agent or for the pane's panel: `Request body:
+  <hidden, sent while the owner had control>` when it had one, `Response body: not available
+  (hidden, sent while the owner had control)`. Its headers still print, masked as any. A new
+  page of the task starts unmarked (a browser that crashed under the owner's control).
+  Requests the page sends by itself meanwhile are marked too. The owner's input without
+  taking control is not covered (owner decision, 2026-12-23).
 - Page content is untrusted: see [risks](../risks.md).
 
 ## Bugs in the pane and the sidebar
@@ -571,10 +586,15 @@ keeps the logs, the bug counts and the request numbers; a normal end empties the
   page's `load` fires; the page's own fetches often fail after that, so they are counted on the
   next command. Measured once (2026-12-23, a page with one `console.error` and fetches answered
   500, 503, 502, 404): `open` carries 1 error, the following `reload` carries 5 failed
-  requests (the first load's 4 fetches, and Chromium's `/favicon.ico` 404, which counts as any
-  status of 400 or more), while the chips and the sidebar, since the reload's navigation, show
-  1 error and that load's 4 requests (the favicon is cached, not asked again). So a site with
-  no favicon shows one failed request that is no bug of the page.
+  requests (the first load's 4 fetches, and Chromium's `/favicon.ico` 404), while the chips and
+  the sidebar, since the reload's navigation, show 1 error and that load's 4 requests (the
+  favicon is cached, not asked again).
+- **Chromium's own favicon is no bug** (owner decision, 2026-12-23). Chromium 159 asks for
+  `/favicon.ico` by itself after a document loads, as type `Other` (`Sec-Fetch-Dest: image`).
+  A failure of it is listed by `requests` but never counted (`RequestEntry::is_bug`): a site
+  without a favicon would show one failed request that is no bug of the page. An icon the page
+  names elsewhere (`<link rel=icon href=/icons/x.png>`), or a `fetch` of `/favicon.ico`, still
+  counts.
 - A click on a bug chip opens a text panel over the frame: the errors the chip counts
   (`report::page_errors`: `console error` without Chromium's `Failed to load resource` lines,
   whose requests have their own chips), or `request <n>` as the CLI prints it (a body too long to print is only counted; no file is written), escaped

@@ -438,6 +438,8 @@ mod tests {
             response_headers: Vec::new(),
             mime: Some("application/json".to_owned()),
             after_mark: true,
+            owner_control: false,
+            has_post_data: false,
         }
     }
 

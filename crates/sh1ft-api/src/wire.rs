@@ -398,14 +398,15 @@ pub struct BugCounts {
 
 impl BugCounts {
     /// `New since last command: 1 console error, 1 failed request (run sh1ft browser console,
-    /// requests)`, naming the commands that show them; `None` when nothing is new.
+    /// requests)`, naming the commands that show them; `None` when nothing is new. Dialogs are
+    /// left out: an answer already names each one (`Dialog dismissed:`), and one a failure
+    /// meets waits for the next answer that does.
     pub fn line(&self) -> Option<String> {
         let counts = [
             (self.console_errors, "console error", "console errors"),
             (self.console_warnings, "console warning", "console warnings"),
             (self.exceptions, "uncaught exception", "uncaught exceptions"),
             (self.failed_requests, "failed request", "failed requests"),
-            (self.dialogs, "dialog dismissed", "dialogs dismissed"),
         ];
         let said: Vec<String> = counts
             .iter()
@@ -687,7 +688,7 @@ mod tests {
             many.line().as_deref(),
             Some(
                 "New since last command: 2 console errors, 3 console warnings, \
-                 2 uncaught exceptions, 2 dialogs dismissed (run sh1ft browser console)"
+                 2 uncaught exceptions (run sh1ft browser console)"
             )
         );
         let one_of_each = BugCounts {
@@ -701,7 +702,7 @@ mod tests {
             one_of_each.line().as_deref(),
             Some(
                 "New since last command: 1 console warning, 1 uncaught exception, \
-                 2 failed requests, 1 dialog dismissed (run sh1ft browser console, requests)"
+                 2 failed requests (run sh1ft browser console, requests)"
             )
         );
         let requests_only = BugCounts {
@@ -717,10 +718,7 @@ mod tests {
             dialogs: 1,
             ..BugCounts::default()
         };
-        assert_eq!(
-            dialogs_only.line().as_deref(),
-            Some("New since last command: 1 dialog dismissed")
-        );
+        assert_eq!(dialogs_only.line(), None, "each is said on its own line");
     }
 
     #[test]

@@ -893,8 +893,9 @@ earlier browser is never replaced.
   masked: request bodies (a login form's password), query strings, other API-key headers and
   console text reach the agent's transcript as they are, as they would with `curl` in the same
   terminal, those of requests the owner sent while in control included. Accepted, and written in
-  [`docs/risks.md`](../../risks.md) with the password rule of "Snapshots"; withholding the
-  bodies of requests sent under the owner's control is open for the owner.
+  [`docs/risks.md`](../../risks.md) with the password rule of "Snapshots"; the owner then chose
+  (2026-12-23) to withhold the bodies of requests sent under the owner's control
+  ([browser](../../integrations/browser.md), "Owner and agents").
 
 ### The bug line and the bug counts
 
@@ -902,8 +903,8 @@ earlier browser is never replaced.
   console errors, warnings, uncaught exceptions, failed requests (a `loadingFailed` that is not
   a cancel, or a status of 400 or more) and dialogs dismissed. A `Log.entryAdded` whose source
   is `network` is listed by `console` but not counted: its request already is. Chromium's own
-  `/favicon.ico` request counts like any other, so a site without a favicon shows one failed
-  request. A dialog is said twice: its own `Dialog dismissed:` line and this count.
+  `/favicon.ico` request is listed, never counted, and the bug line leaves dialogs out, since
+  each has its own `Dialog dismissed:` line (owner decisions, 2026-12-23).
 - **The bug line** is printed on **every** browser command's answer, success or failure, when
   one count is not zero (builder's proposal: events arrive while an agent reads too):
   `New since last command: 1 console error, 1 failed request (run sh1ft browser console, requests)`.

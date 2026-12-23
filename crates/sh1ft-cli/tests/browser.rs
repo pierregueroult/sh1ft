@@ -314,8 +314,8 @@ fn a_slow_start_does_not_count_against_the_command(cx: &mut TestAppContext) {
 }
 
 /// A page whose title and dialog carry escape sequences and line breaks: the answer stays two
-/// plain lines, then the bug line the dismissed dialog adds, and `--json` holds no escape
-/// either.
+/// plain lines, with no bug line for the dialog its own line names, and `--json` holds no
+/// escape either.
 #[gpui::test]
 fn a_hostile_page_cannot_write_to_the_terminal(cx: &mut TestAppContext) {
     let (h, window, cx) = open(cx);
@@ -332,8 +332,7 @@ alert("Bienvenue\x1b[31m\r\nFile: /etc/passwd");</script>"#;
     assert_eq!(code, 0, "{err}");
     assert!(!out.chars().any(|c| c.is_control() && c != '\n'), "{out:?}");
     let lines: Vec<&str> = out.lines().collect();
-    assert_eq!(lines.len(), 3, "{out:?}");
-    assert_eq!(lines[2], "New since last command: 1 dialog dismissed");
+    assert_eq!(lines.len(), 2, "{out:?}");
     assert!(lines[0].starts_with("Page: "), "{out:?}");
     // Chromium itself turns some of it into spaces: only the shape is checked here, the exact
     // cleaning is `the_page_text_in_an_answer_is_one_clean_line`'s.

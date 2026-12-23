@@ -5,7 +5,7 @@ use crate::Event;
 use crate::record::NewCounts;
 use serde_json::{Map, Value};
 use std::collections::{HashMap, VecDeque};
-use std::time::{Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 /// Console entries kept; older ones are dropped and counted.
 const CONSOLE_RING: usize = 1_000;
@@ -31,6 +31,13 @@ const FUNCTION_LIMIT: usize = 200;
 /// choose.
 const METHOD_LIMIT: usize = 64;
 const MIME_LIMIT: usize = 200;
+
+/// How long after the owner gives the page back a new request is still taken as the owner's.
+const OWNER_GRACE: Duration = Duration::from_secs(1);
+
+/// The owner's form posts remembered, so a reload or a history step that sends one again
+/// stays hidden: the newest this many URLs.
+const OWNER_POSTS: usize = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Level {
@@ -76,13 +83,41 @@ pub struct RequestEntry {
     pub mime: Option<String>,
     /// Started after the latest navigation mark.
     pub after_mark: bool,
+    /// Sent while the owner had taken the page (a redirect follows its first hop): its bodies
+    /// are never read back for anyone.
+    pub owner_control: bool,
+    /// Chromium's `hasPostData`: the request carried a body.
+    pub has_post_data: bool,
 }
 
 impl RequestEntry {
-    /// A failed load that is not a cancel, or a status of 400 or more.
+    /// A failed load that is not a cancel, or a status of 400 or more; never Chromium's own
+    /// `/favicon.ico`, which a site without one fails on every first load.
     pub fn is_bug(&self) -> bool {
-        (self.failure.is_some() && !self.canceled) || self.status.is_some_and(|s| s >= 400)
+        let failed =
+            (self.failure.is_some() && !self.canceled) || self.status.is_some_and(|s| s >= 400);
+        failed && !self.is_default_favicon()
     }
+
+    /// The icon Chromium asks for by itself: type `Other`, path `/favicon.ico` (a page's own
+    /// `<link rel=icon>` elsewhere still counts).
+    fn is_default_favicon(&self) -> bool {
+        self.resource == "Other" && url_path(&self.url) == "/favicon.ico"
+    }
+}
+
+/// The path of an absolute URL, without its query or fragment: `/` when it has none.
+fn url_path(url: &str) -> &str {
+    let after_scheme = url.split_once("://").map_or(url, |(_, rest)| rest);
+    let authority = after_scheme
+        .find(['/', '?', '#'])
+        .unwrap_or(after_scheme.len());
+    let rest = &after_scheme[authority..];
+    if !rest.starts_with('/') {
+        return "/";
+    }
+    let end = rest.find(['?', '#']).unwrap_or(rest.len());
+    &rest[..end]
 }
 
 /// A navigation of the main frame: the console entries numbered from `at_console` on, and the
@@ -146,9 +181,36 @@ pub(crate) struct Logs {
     extras: VecDeque<(String, Extra)>,
     marks: VecDeque<Mark>,
     pub(crate) new: NewCounts,
+    /// The owner has taken the page: requests sent now are marked `owner_control`.
+    owner_control: bool,
+    /// Until when a request still counts as the owner's after the page was given back: a form
+    /// sent just before the give-back reaches the log a few milliseconds after it.
+    owner_grace: Option<Instant>,
+    /// The URLs of the documents the owner sent a body to: a `reload`, `go-back` or
+    /// `go-forward` sends that body again, whoever asks for it.
+    owner_posts: VecDeque<String>,
 }
 
 impl Logs {
+    /// The owner takes the page (`true`) or gives it back (`false`).
+    pub(crate) fn set_owner_control(&mut self, owner: bool) {
+        if self.owner_control && !owner {
+            self.owner_grace = Some(Instant::now() + OWNER_GRACE);
+        }
+        self.owner_control = owner;
+    }
+
+    /// A new page starts shared, with no grace left from a browser that crashed under the
+    /// owner's control.
+    pub(crate) fn reset_owner_control(&mut self) {
+        self.owner_control = false;
+        self.owner_grace = None;
+    }
+
+    fn owner_sends(&self) -> bool {
+        self.owner_control || self.owner_grace.is_some_and(|until| Instant::now() < until)
+    }
+
     pub(crate) fn set_main_session(&mut self, session: &str) {
         self.main_session = Some(session.to_owned());
     }
@@ -392,9 +454,15 @@ impl Logs {
             self.extras.retain(|(waiting, _)| waiting != id);
             return;
         }
+        let has_post_data = request["hasPostData"].as_bool().unwrap_or(false);
+        let form = resource == "Document" && has_post_data;
+        let kept_url = cut(url, REQUEST_URL_LIMIT);
+        let mut owner_control =
+            self.owner_sends() || (form && self.owner_posts.contains(&kept_url));
         if !p["redirectResponse"].is_null()
             && let Some(hop) = self.kept_mut(p)
         {
+            owner_control |= hop.entry.owner_control;
             // The hop's `responseReceivedExtraInfo` usually came first: its headers win.
             let (was, extra) = (hop.entry.is_bug(), hop.response_extra);
             hop.entry.session = session.to_owned();
@@ -411,7 +479,7 @@ impl Logs {
                 session: session.to_owned(),
                 loader_id: p["loaderId"].as_str().unwrap_or_default().to_owned(),
                 method: cut(request["method"].as_str().unwrap_or_default(), METHOD_LIMIT),
-                url: cut(url, REQUEST_URL_LIMIT),
+                url: kept_url.clone(),
                 resource: resource.to_owned(),
                 status: None,
                 failure: None,
@@ -423,6 +491,8 @@ impl Logs {
                 response_headers: Vec::new(),
                 mime: None,
                 after_mark: true,
+                owner_control,
+                has_post_data,
             },
             request_extra: false,
             response_extra: false,
@@ -437,6 +507,12 @@ impl Logs {
             && self.by_id.get(&old.entry.request_id) == Some(&old.entry.n)
         {
             self.by_id.remove(&old.entry.request_id);
+        }
+        if form && kept.entry.owner_control && !self.owner_posts.contains(&kept_url) {
+            if self.owner_posts.len() == OWNER_POSTS {
+                self.owner_posts.pop_front();
+            }
+            self.owner_posts.push_back(kept_url);
         }
         self.by_id.insert(id.to_owned(), self.last_n);
         self.counted(None, kept.entry.is_bug());
@@ -1028,5 +1104,170 @@ pub(crate) mod tests {
         let entry = logs.request_entry(1).expect("kept");
         assert_eq!(entry.method.len(), METHOD_LIMIT);
         assert_eq!(entry.mime.map(|m| m.len()), Some(MIME_LIMIT));
+    }
+
+    fn status_of(logs: &mut Logs, id: &str, kind: &str, status: u16) {
+        logs.observe(&event(
+            PAGE,
+            "Network.responseReceived",
+            json!({"requestId": id, "type": kind,
+                "response": {"status": status, "headers": {}, "mimeType": "text/html"}}),
+        ));
+    }
+
+    #[test]
+    fn chromiums_own_favicon_is_no_bug() {
+        let mut logs = logs();
+        sent(
+            &mut logs,
+            "1",
+            "L",
+            "http://127.0.0.1:3000/favicon.ico",
+            "Other",
+        );
+        status_of(&mut logs, "1", "Other", 404);
+        sent(
+            &mut logs,
+            "2",
+            "L",
+            "http://127.0.0.1:3000/favicon.ico?v=2",
+            "Other",
+        );
+        status_of(&mut logs, "2", "Other", 404);
+        assert_eq!(logs.new.failed_requests, 0);
+        assert!(logs.bug_requests().is_empty());
+        assert_eq!(logs.requests(true).len(), 2, "still listed");
+        // The page's own icon elsewhere, or a fetch of that path, still counts.
+        sent(
+            &mut logs,
+            "3",
+            "L",
+            "http://127.0.0.1:3000/icons/favicon.ico",
+            "Other",
+        );
+        status_of(&mut logs, "3", "Other", 404);
+        sent(
+            &mut logs,
+            "4",
+            "L",
+            "http://127.0.0.1:3000/favicon.ico",
+            "Fetch",
+        );
+        status_of(&mut logs, "4", "Fetch", 404);
+        assert_eq!(logs.new.failed_requests, 2);
+    }
+
+    #[test]
+    fn a_url_path_leaves_its_query_and_fragment() {
+        assert_eq!(url_path("http://h:1/favicon.ico?v=1#x"), "/favicon.ico");
+        assert_eq!(url_path("https://h"), "/");
+        assert_eq!(url_path("https://h?q"), "/");
+        assert_eq!(url_path("https://h?next=/favicon.ico"), "/");
+        assert_eq!(url_path("https://h/a/b"), "/a/b");
+    }
+
+    #[test]
+    fn requests_sent_under_the_owners_control_are_marked() {
+        let mut logs = logs();
+        sent(&mut logs, "1", "L", "http://127.0.0.1/before", "Fetch");
+        logs.set_owner_control(true);
+        logs.observe(&event(
+            PAGE,
+            "Network.requestWillBeSent",
+            json!({"requestId": "2", "loaderId": "L", "type": "Document",
+                "request": {"url": "http://127.0.0.1/login", "method": "POST",
+                    "headers": {}, "hasPostData": true}}),
+        ));
+        logs.set_owner_control(false);
+        // The login's redirect follows its first hop, even past the grace.
+        logs.owner_grace = None;
+        logs.observe(&event(
+            PAGE,
+            "Network.requestWillBeSent",
+            json!({"requestId": "2", "loaderId": "L", "type": "Document",
+                "request": {"url": "http://127.0.0.1/home", "method": "GET", "headers": {}},
+                "redirectResponse": {"status": 302, "headers": {}, "mimeType": "text/html"}}),
+        ));
+        sent(&mut logs, "3", "L", "http://127.0.0.1/after", "Fetch");
+        let marked: Vec<(bool, bool)> = logs
+            .requests(true)
+            .iter()
+            .map(|r| (r.owner_control, r.has_post_data))
+            .collect();
+        assert_eq!(
+            marked,
+            [(false, false), (true, true), (true, false), (false, false)]
+        );
+    }
+
+    fn form(logs: &mut Logs, id: &str, url: &str, post: bool) {
+        logs.observe(&event(
+            PAGE,
+            "Network.requestWillBeSent",
+            json!({"requestId": id, "loaderId": id, "type": "Document",
+                "request": {"url": url, "method": if post { "POST" } else { "GET" },
+                    "headers": {}, "hasPostData": post}}),
+        ));
+    }
+
+    #[test]
+    fn the_owners_form_sent_again_stays_the_owners() {
+        let mut logs = logs();
+        logs.set_owner_control(true);
+        form(&mut logs, "1", "http://127.0.0.1/login", true);
+        logs.set_owner_control(false);
+        logs.owner_grace = None;
+        // A reload or a history step sends the body again, at the agent's request.
+        form(&mut logs, "2", "http://127.0.0.1/login", true);
+        // The same address without a body, or another form, is the agent's.
+        form(&mut logs, "3", "http://127.0.0.1/login", false);
+        form(&mut logs, "4", "http://127.0.0.1/search", true);
+        let marked: Vec<bool> = logs
+            .requests(true)
+            .iter()
+            .map(|r| r.owner_control)
+            .collect();
+        assert_eq!(marked, [true, true, false, false]);
+        // Kept to the newest 64 addresses, and gone with the logs.
+        logs.set_owner_control(true);
+        for k in 0..OWNER_POSTS {
+            form(
+                &mut logs,
+                &format!("o{k}"),
+                &format!("http://127.0.0.1/f{k}"),
+                true,
+            );
+        }
+        logs.set_owner_control(false);
+        logs.owner_grace = None;
+        assert_eq!(logs.owner_posts.len(), OWNER_POSTS);
+        form(&mut logs, "5", "http://127.0.0.1/login", true);
+        assert!(!logs.request_entry(logs.last_n).expect("kept").owner_control);
+        form(&mut logs, "6", "http://127.0.0.1/f0", true);
+        assert!(logs.request_entry(logs.last_n).expect("kept").owner_control);
+        logs.end();
+        assert!(logs.owner_posts.is_empty());
+    }
+
+    #[test]
+    fn a_request_just_after_the_give_back_is_still_the_owners() {
+        let mut logs = logs();
+        logs.set_owner_control(true);
+        logs.set_owner_control(false);
+        sent(&mut logs, "1", "L", "http://127.0.0.1/late", "Document");
+        assert!(logs.request_entry(1).expect("kept").owner_control);
+        logs.owner_grace = Some(Instant::now());
+        sent(&mut logs, "2", "L", "http://127.0.0.1/later", "Document");
+        assert!(!logs.request_entry(2).expect("kept").owner_control);
+        // A give-back without a take leaves no grace.
+        let mut shared = super::tests::logs();
+        shared.set_owner_control(false);
+        assert_eq!(shared.owner_grace, None);
+        // A new page forgets the owner of a crashed one, and the grace of a give-back.
+        logs.set_owner_control(true);
+        logs.set_owner_control(false);
+        logs.reset_owner_control();
+        sent(&mut logs, "3", "L", "http://127.0.0.1/new", "Document");
+        assert!(!logs.request_entry(3).expect("kept").owner_control);
     }
 }

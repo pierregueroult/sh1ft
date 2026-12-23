@@ -270,6 +270,8 @@ mod tests {
             response_headers: Vec::new(),
             mime: None,
             after_mark: true,
+            owner_control: false,
+            has_post_data: false,
         }
     }
 

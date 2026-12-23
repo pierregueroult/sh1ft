@@ -135,6 +135,7 @@ impl Page {
             dismissed,
             frames,
         } = shared;
+        record.reset_owner_control();
         Page {
             cdp,
             session,
@@ -166,7 +167,9 @@ impl Page {
     }
 
     pub(crate) fn set_control(&self, control: Control) {
-        *lock(&self.control) = control;
+        let mut current = lock(&self.control);
+        self.record.set_owner_control(control == Control::Owner);
+        *current = control;
     }
 
     /// The task's record: its console, requests, bug counts and counters.

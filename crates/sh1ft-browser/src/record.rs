@@ -136,6 +136,17 @@ impl TaskRecord {
         logs.new.dialogs = logs.new.dialogs.saturating_add(n);
     }
 
+    /// The owner takes the page or gives it back: the bodies of requests sent meanwhile are
+    /// never read back (`detail::request_detail`).
+    pub(crate) fn set_owner_control(&self, owner: bool) {
+        lock(&self.logs).set_owner_control(owner);
+    }
+
+    /// A new page of the task starts shared.
+    pub(crate) fn reset_owner_control(&self) {
+        lock(&self.logs).reset_owner_control();
+    }
+
     /// Errors and failed requests since the last navigation of the main frame.
     pub fn page_bugs(&self) -> u32 {
         lock(&self.logs).page_bugs()

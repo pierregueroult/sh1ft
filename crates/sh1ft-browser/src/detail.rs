@@ -22,6 +22,10 @@ const HEADER_LIMIT: usize = 2_000;
 /// What a stopped browser leaves of a body.
 const STOPPED: &str = "the browser stopped since";
 
+/// Why the bodies of a request the owner sent are not read: a sign-in's password or token
+/// would reach the agent's transcript.
+const OWNER_SENT: &str = "sent while the owner had control";
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct RequestDetail {
     /// The request as kept, its secret headers masked and every header value cut.
@@ -45,7 +49,8 @@ pub enum Body {
 
 /// The request numbered `n` in the task's record, its bodies from `browser` when one lives,
 /// both read within `timeout`, the command's: a body not read by then is said gone. Without a
-/// browser (an idle stop, a crash) the request is still answered, its body gone.
+/// browser (an idle stop, a crash) the request is still answered, its body gone. A request sent
+/// while the owner had control never has its bodies read: both are said hidden.
 pub async fn request_detail(
     record: &TaskRecord,
     browser: Option<&Browser>,
@@ -59,6 +64,12 @@ pub async fn request_detail(
         .iter()
         .any(|later| later.n > entry.n && later.request_id == entry.request_id);
     let (post_data, body) = match browser {
+        _ if entry.owner_control => (
+            entry
+                .has_post_data
+                .then(|| format!("<hidden, {OWNER_SENT}>")),
+            Body::Gone(format!("hidden, {OWNER_SENT}")),
+        ),
         None => (None, Body::Gone(STOPPED.to_owned())),
         Some(browser) => {
             let post_data = post_data(browser, &entry, deadline).await;
