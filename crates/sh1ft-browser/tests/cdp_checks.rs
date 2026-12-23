@@ -698,9 +698,10 @@ fn millis(started: Instant) -> f64 {
 /// Observed in 159: while a certificate error waits for its answer, any navigation that commits
 /// in the page (a sibling iframe's document, even a same-document `pushState`) makes Chromium
 /// cancel the waiting request (`net::ERR_ABORTED`) and forget the error: a later answer is
-/// refused with `Unknown event id`, and no new error comes. Loading the frame again raises a new
-/// error, and answering it loads the frame: sh1ft does not replay it (a browser-initiated load
-/// would send `SameSite=Strict` cookies for whichever page caused it), a reload does.
+/// refused with `Unknown event id`, and no new error comes. Loading the frame again (here with
+/// `Page.navigate`) raises a new error, and answering it loads the frame. sh1ft does not do this
+/// itself (a browser-initiated load would send `SameSite=Strict` cookies for whichever page
+/// caused it): the frame stays on its error until the page is loaded again.
 #[test]
 fn a_commit_in_the_page_drops_a_waiting_certificate_error() {
     let profile = Profile::new("cdp-cert-dropped");

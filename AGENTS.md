@@ -93,7 +93,7 @@ update it in the same change when a fact changes.
 - `docs/integrations/gpui.md` - which GPUI and why
 - `docs/integrations/agents.md` - agent status through OSC 7501, per agent, the `sh1ft` command, the context hook, hooks and the tty
 - `docs/integrations/config.md` - config files, layering, keys, keyboard modes, copy mode
-- `docs/integrations/browser.md` - the task browser: Chromium on a pipe, profiles, lifecycle, certificates, moving the pins
+- `docs/integrations/browser.md` - the task browser: Chromium on a pipe, profiles, lifecycle, certificates, the injected script, snapshots, targets, eval, console and requests, moving the pins
 - `docs/integrations/forge.md` - GitLab merge requests (`mr.open`), token storage, glab reuse
 - `docs/superpowers/specs/` - approved designs, one per milestone
 - `docs/build/toolchain.md` - Rust, the two Zig versions, build commands

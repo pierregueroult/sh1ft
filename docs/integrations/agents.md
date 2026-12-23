@@ -90,7 +90,12 @@ request), `m` in the diff pane finding the same merge request, a closed pane's t
 An agent can also drive its task's browser with `sh1ft browser open|goto|reload|go-back|go-forward|
 screenshot|resize|close`, see it with `snapshot` (elements get refs like `e5`), `find`, `eval`,
 and read its logs with `console`, `requests` and `request <n>`, each with `--intent`, which the
-owner sees over the page ([browser](browser.md)).
+owner sees over the page ([browser](browser.md)). `screenshot`, `snapshot` and `eval` take a
+target: a reference, a locator such as `getByRole('button', { name: 'Save' })`, or a CSS
+selector. When the page did something wrong since the task's previous command, the answer ends
+with the counts (the bug line). A failure exits 1 with its reason on stderr, then what helps: a `stale_ref` carries
+a new snapshot, a `strict_mode` lists the elements matched. While the owner has taken the page,
+`eval` and navigations are refused (`owner_has_control`); reading still works.
 
 ## Agents can start child terminals
 

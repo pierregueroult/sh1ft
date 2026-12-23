@@ -3,7 +3,9 @@
 A headless ungoogled-chromium that agents drive with `sh1ft browser <command>` and the owner
 watches in a pane. Why: [0007](../architecture/decisions/0007-sh1ft-drives-its-own-chromium.md).
 Design: [embedded browser](../superpowers/specs/2026-12-18-embedded-browser-design.md).
-Measurements: [spike 03](../spikes/03-chromium-pipe.md). Crate: `crates/sh1ft-browser`; the pane
+Measurements: [spike 03](../spikes/03-chromium-pipe.md),
+[spike 04](../spikes/04-playwright-injected-script.md) (the injected script) and
+[spike 05](../spikes/05-step-2-cdp-checks.md) (CDP behaviors, cost). Crate: `crates/sh1ft-browser`; the pane
 and the fleet of browsers: `crates/sh1ft/src/browser/` and `window/browsers.rs`.
 
 ## Engine and pipe
@@ -67,8 +69,8 @@ Moving it is its own change:
 3. Run `cargo xtask playwright`, then `cargo xtask playwright --check`.
 4. Move `repos/playwright` to the tag of the same version (`AGENTS.md`, "Playwright is a
    partial snapshot, not a subtree").
-5. Run the browser tests until green, the parity suite included (from the step 2 snapshot work
-   onward): the script is internal API, and every call sh1ft makes into it lives in
+5. Run the browser tests until green, the parity suite included: the script is internal API,
+   and every call sh1ft makes into it lives in
    `crates/sh1ft-browser/src/inject.rs` and its `wrapper.js`, whose test
    (`tests/inject.rs`, `every_script_call_works_on_the_pinned_script`) calls each of them on
    the committed script.
@@ -93,10 +95,10 @@ reference number given in any frame: `{"frame_seq": 2, "highest": 40}`. It outli
 browsers and sh1ft itself, so a restarted browser never hands out a number an agent may still
 hold. While a record lives, each frame sequence has its own floor; a new record starts every
 frame above `highest`. Two numbers keep the file a few bytes however many frames a task meets,
-so it always rereads whole (a file over 4 KB is not ours). It is written whole, mode 0600, to a temp name of its own
-(`fleet::write_private_no_follow`) then renamed over the file, under the counters' own mutex,
-each time one of its two numbers rises; a symlink at its path is left as it is and never read through. A file
-missing, unreadable or not JSON reads as zeros. A browser's end keeps it; the task's close deletes
+so it always rereads whole (a file over 4 KB is not ours). It is written whole, mode 0600, to a
+temp name of its own (`fleet::write_private_no_follow`) then renamed over the file, under the
+counters' own mutex, each time one of its two numbers rises; a symlink at its path is left as it
+is and never read through. A file missing, unreadable or not JSON reads as zeros. A browser's end keeps it; the task's close deletes
 it with the whole folder. A write that fails never stops the command: the record keeps its error
 (`take_unsaved`) and the window says it to the owner in a banner after the next answer.
 
@@ -111,14 +113,16 @@ it with the whole folder. A write that fails never stops the command: the record
 - **Closing the task ends its browser and deletes its whole folder** (profile, files, counters),
   once its start in progress and its end are over (`fleet::remove_task`, never through a
   symlink). A task closes with its last terminal, even with its browser pane open. A quit keeps
-  the folders; the next app start deletes those of tasks that no longer exist. Closing the
+  the folders; the next app start deletes those of tasks that no longer exist. So does the folder
+  a first start had already prepared, when the task closed meanwhile and the start then failed:
+  nothing deletes it before that next start. Closing the
   browser pane (`cmd-w`) asks first, then ends the browser, its files kept.
 - **Logs end with a normal end**: a close (`sh1ft browser close`, the pane, the task) and a quit
   end the task's logs, and `console`, `requests` and `request` then answer `no_browser`. A crash
   or an idle stop keeps them for the restart.
 - **Quitting sh1ft ends every browser** (a quit waits up to 12 s).
-- **Cookies reach the disk about every 30 s** (measured once, 2026-12-21). A browser that crashes sooner can lose the newest
-  ones. A stop or a close writes them out first.
+- **Cookies reach the disk about every 30 s** (measured once, 2026-12-21). A browser that
+  crashes sooner can lose the newest ones. A stop or a close writes them out first.
 
 ## Certificates
 
@@ -139,7 +143,8 @@ per page session with `Security.setOverrideCertificateErrors`, answered through
   the frame again: such a load is browser-initiated (`Sec-Fetch-Site: none`, `SameSite=Strict`
   cookies sent) on behalf of whichever page caused the navigation, a confused deputy that no
   check of the page's URL closes (a remote opener drives a local popup, a remote iframe in a
-  local page navigates itself to a local URL). The frame stays on its error; a reload fixes it.
+  local page navigates itself to a local URL). The frame stays on its error; a reload usually
+  fixes it (the same drop can happen again).
   Owner decision, 2026-12-23.
 
 ## Sessions and events
@@ -251,6 +256,24 @@ makes the instance on the first command that needs the frame.
   nodes after a garbage collection (`HeapProfiler.collectGarbage`, `Memory.getDOMCounters`)
   around 60 rounds of resolve, eval and partial snapshot on an element then removed: without
   the release each round keeps two nodes alive (120 more), with it none.
+
+## Cost
+
+`cargo test -p sh1ft-browser --test cdp_checks the_injected_script_costs -- --ignored
+--nocapture`, with `SH1FT_INJECTED` naming the committed `injected.js`: seven runs of each
+measure, interleaved, a fresh document each time. Measured on 2026-12-23 (Apple M3 Pro, load
+average about 5), test build, the middle of three runs' medians, then one `--release` run:
+
+| Measure | Test build | Release | Target |
+| --- | --- | --- | --- |
+| Script, `index.html` | 11.4 ms | 3.7 ms | under 50 ms |
+| Script, `rows.html` (5,000 rows) | 11.9 ms | 3.8 ms | under 50 ms |
+| Full snapshot of `rows.html`, inside the page | 562 ms | 559 ms | |
+| Full snapshot of `rows.html`, round trip | 635 ms | 604 ms | under 1 s |
+
+The snapshot is 1,842,482 characters. This measures the script's own `ariaSnapshot` on one
+frame, not `Page::snapshot`'s whole path (JSON tree, frames merged, rendered, escaped, written),
+and not from the bundle.
 
 ## Snapshots
 
@@ -370,13 +393,14 @@ PNG. Reading only: allowed while the owner has control.
   view, `checkElementStates(['visible', 'stable'])` (at most 1 s a try), a second scroll, then
   `DOM.getContentQuads`. A state missing, or a node without layout, is tried again after
   Playwright's pauses (0, 20, 100, 100 then 500 ms) until the deadline, then
-  `Timeout("<target>: not visible|not stable|not connected")`. sh1ft scrolls before the states,
+  `Timeout("<label>: not visible|not stable|not connected")`, the label being the reference, or
+  `element` for a locator or a selector (also what names the file). sh1ft scrolls before the states,
   Playwright after: a cross-origin frame out of view gets no animation frame, so its `stable`
   never answers (Playwright 1.66.1 waits there until its 30 s timeout).
-- **The clip**: the quads' bounds plus, for each crossing into an out-of-process frame, the
-  owner iframe's content box (`DOM.getBoxModel`, read after the scroll) and the visual
-  viewport's `pageX`/`pageY`; quads of a same-process frame are already in the page's
-  coordinates. The rectangle is enclosed in whole CSS pixels (Playwright's `enclosingIntRect`,
+- **The clip**: the quads' bounds, plus the offset of the owner iframe's content box
+  (`DOM.getBoxModel`, read after the scroll) for each crossing into an out-of-process frame,
+  plus, once, the page's visual viewport `pageX`/`pageY`, which turns viewport coordinates into
+  the document's. A same-process frame's quads need no offset. The rectangle is enclosed in whole CSS pixels (Playwright's `enclosingIntRect`,
   1e-3 of tolerance), captured at scale 1 of the clip, so 2 image pixels per CSS pixel, with
   `captureBeyondViewport` when it does not fit the viewport (an element taller than it comes
   whole, the viewport is left alone). Playwright 1.66.1 adds the owner's border box instead of
@@ -413,8 +437,8 @@ it, all within the command's timeout (`--timeout`, 10 s by default): a read past
 - The dropped entries line counts only those the answer would have shown: after the last
   navigation, unless `--all`.
 - A static resource that is still pending is hidden like a successful one.
-- `request` prints a request body over 20,000 characters cut, with a note; only a response body
-  goes to a file.
+- `request` prints a request body over 20,000 characters cut, with a note, and writes no file
+  for it: only a response body goes to one.
 
 ## The task record
 
@@ -481,7 +505,8 @@ keeps the logs, the bug counts and the request numbers; a normal end empties the
   (`cmd-shift-enter` is zoom). While the owner has control, agent commands that act on the page
   fail with `owner_has_control`; screenshots still work.
 - `eval` is refused the same way; `snapshot`, `find`, screenshots and the log readers still work.
-- Page dialogs are dismissed at once, reported in the answer and counted in the bug line.
+- Page dialogs are dismissed at once, reported in the answer and counted in the bug line, so one
+  dialog is said twice: its `Dialog dismissed:` line and the bug line's count.
 - Page content is untrusted: see [risks](../risks.md).
 
 ## Bugs in the pane and the sidebar
@@ -494,14 +519,16 @@ keeps the logs, the bug counts and the request numbers; a normal end empties the
   `page_bugs` less `bug_requests`), then the newest failed requests (`● 500 /api/session`,
   `● échec /health` for a load that failed: the URL's path only, one plain line, 40
   characters), three chips in all, the rest as `+N`. They are read again once per answer, on
-  the owner's navigations and when the page's title or address changes, not as events arrive.
+  the owner's gestures and navigations, and when the page's title or address changes, not as
+  events arrive: an error raised by the owner's click can show only at the next command.
 - The gesture's count and the page's bugs are different windows. A command answers when the
   page's `load` fires; the page's own fetches often fail after that, so they are counted on the
   next command. Measured once (2026-12-23, a page with one `console.error` and fetches answered
   500, 503, 502, 404): `open` carries 1 error, the following `reload` carries 5 failed
   requests (the first load's 4 fetches, and Chromium's `/favicon.ico` 404, which counts as any
   status of 400 or more), while the chips and the sidebar, since the reload's navigation, show
-  1 error and that load's 4 requests (the favicon is cached, not asked again).
+  1 error and that load's 4 requests (the favicon is cached, not asked again). So a site with
+  no favicon shows one failed request that is no bug of the page.
 - A click on a bug chip opens a text panel over the frame: the errors the chip counts
   (`report::page_errors`: `console error` without Chromium's `Failed to load resource` lines,
   whose requests have their own chips), or `request <n>` as the CLI prints it (a body too long to print is only counted; no file is written), escaped

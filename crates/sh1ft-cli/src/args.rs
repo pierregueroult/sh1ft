@@ -160,8 +160,8 @@ wrote a file, then 'New since last command: ...' when the page logged errors or 
 requests since the task's previous command. It exits 0 on success, 1 with the reason on
 stderr: owner_has_control while the owner has taken control (reading still works, eval and
 navigation wait), stale_ref with a new snapshot when a ref is gone, no_match, strict_mode
-with the elements matched, eval_error, unknown_request, no_browser before any page was opened,
-browser_closed when the browser ended under the command.
+with the elements matched, eval_error, unknown_request, no_browser before any page was opened
+or after a close, browser_closed when the browser ended under the command.
 ";
 
 /// How many lines of history `read` asks for without `--lines`.
