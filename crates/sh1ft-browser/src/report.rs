@@ -40,6 +40,27 @@ pub struct RequestsQuery {
 
 /// What `console` prints, oldest first.
 pub fn console(record: &TaskRecord, query: &ConsoleQuery) -> String {
+    console_of(record, query, |_| true)
+}
+
+/// The console errors the page's bug counts hold (`page_bugs`), as `console error` prints
+/// them: since the last navigation, without Chromium's own `Failed to load resource` lines,
+/// whose requests are counted instead.
+pub fn page_errors(record: &TaskRecord) -> String {
+    let query = ConsoleQuery {
+        level: Level::Error,
+        all: false,
+        clear: false,
+    };
+    console_of(record, &query, |entry| !entry.from_network)
+}
+
+/// `console`, printing only the entries `kept` keeps.
+fn console_of(
+    record: &TaskRecord,
+    query: &ConsoleQuery,
+    kept: impl Fn(&ConsoleEntry) -> bool,
+) -> String {
     let log = record.console();
     let entries = if query.all {
         &log.entries[..]
@@ -48,7 +69,7 @@ pub fn console(record: &TaskRecord, query: &ConsoleQuery) -> String {
     };
     let first = log.first + (log.entries.len() - entries.len()) as u64;
     // `Level` is declared from the most severe: "or above" is "not after".
-    let shown = |entry: &ConsoleEntry| entry.level as u8 <= query.level as u8;
+    let shown = |entry: &ConsoleEntry| entry.level as u8 <= query.level as u8 && kept(entry);
     // Each block is a printed line or lines, and whether it is an entry.
     let mut blocks = Vec::new();
     let mut marks = log
@@ -455,6 +476,29 @@ mod tests {
         entry.text = "prêt".to_owned();
         entry.level = Level::Info;
         assert_eq!(console_line(&entry), format!("[info] {time} prêt"));
+    }
+
+    /// The page's errors leave out Chromium's network lines, which `console error` keeps.
+    #[test]
+    fn page_errors_leave_the_network_lines_out() {
+        let record = record("page-errors");
+        say(&record, "error", "rooms is undefined");
+        say(&record, "warning", "slow");
+        record.record(&event(
+            PAGE,
+            "Log.entryAdded",
+            json!({"entry": {"source": "network", "level": "error",
+                "text": "Failed to load resource: the server responded with a status of 500"}}),
+        ));
+        let errors = ConsoleQuery {
+            level: Level::Error,
+            ..all_console()
+        };
+        assert_eq!(untimed(&console(&record, &errors)).len(), 2);
+        assert_eq!(
+            untimed(&page_errors(&record)),
+            ["[error] rooms is undefined"]
+        );
     }
 
     #[test]

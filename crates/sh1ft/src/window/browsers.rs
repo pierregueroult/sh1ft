@@ -23,9 +23,10 @@ use sh1ft_browser::{Browser, BrowserError, Control, Navigation, TaskRecord, View
 
 use super::WorkspaceWindow;
 use super::browser_commands::{
-    Answer, api_error_of, bug_counts, no_browser, read_logs, rules, run_command, with_bug_line,
+    Answer, api_error_of, bug_counts, bug_text, no_browser, read_logs, rules, run_command,
+    with_bug_line,
 };
-use crate::browser::overlay::Overlay;
+use crate::browser::overlay::{BugChip, Overlay};
 use crate::browser::view::{BrowserView, BrowserViewEvent};
 use crate::browser::{browser_leaf, browser_target};
 use crate::core::run_dir;
@@ -132,6 +133,21 @@ impl History {
         let index = usize::try_from(id.checked_sub(self.dropped)?).ok()?;
         self.entries.get_mut(index)
     }
+
+    /// The gesture `id` keeps the sum of the counts `new` its answer carried.
+    fn carry(&mut self, id: u64, new: &BugCounts) {
+        if let Some(gesture) = self.get_mut(id) {
+            gesture.bugs = [
+                new.console_errors,
+                new.console_warnings,
+                new.exceptions,
+                new.failed_requests,
+                new.dialogs,
+            ]
+            .into_iter()
+            .fold(0, u32::saturating_add);
+        }
+    }
 }
 
 /// One command on a task's browser, by an agent or the owner, as the pane draws it.
@@ -147,6 +163,8 @@ pub struct Gesture {
     )]
     pub at: Instant,
     pub result: GestureResult,
+    /// The sum of the bug counts its answer carried.
+    pub bugs: u32,
 }
 
 pub enum GestureResult {
@@ -590,7 +608,7 @@ impl WorkspaceWindow {
                     let _ = closed.await;
                     let answer = this
                         .update(cx, |w, cx| {
-                            w.browser_answer(&task, Ok(Answer::default()), false, cx)
+                            w.browser_answer(&task, Ok(Answer::default()), false, None, cx)
                         })
                         .unwrap_or_else(|_| Err(api_error_of(BrowserError::Closed)));
                     let _ = reply.send(answer);
@@ -617,6 +635,7 @@ impl WorkspaceWindow {
                     intent,
                     at: Instant::now(),
                     result: GestureResult::Running,
+                    bugs: 0,
                 };
                 if rules(&command).starts_browser {
                     self.drive_browser(task.clone(), gesture, command, timeout, reply, cx);
@@ -654,7 +673,7 @@ impl WorkspaceWindow {
                     let answer = this
                         .update(cx, |w, cx| {
                             w.browsers_changed(cx);
-                            w.browser_answer(&task, Err(api_error_of(error)), false, cx)
+                            w.browser_answer(&task, Err(api_error_of(error)), false, None, cx)
                         })
                         .unwrap_or_else(|_| Err(api_error_of(BrowserError::Closed)));
                     let _ = reply.send(answer);
@@ -674,8 +693,9 @@ impl WorkspaceWindow {
             let answer = this
                 .update(cx, |w, cx| {
                     let restarted =
-                        w.end_gesture(&task, &browser, entry, &outcome, rules.counts_as_use, cx);
-                    w.browser_answer(&task, outcome, restarted, cx)
+                        w.end_gesture(&task, &browser, entry, &outcome, rules.counts_as_use);
+                    let gesture = entry.map(|entry| (&browser, entry));
+                    w.browser_answer(&task, outcome, restarted, gesture, cx)
                 })
                 .unwrap_or_else(|_| Err(api_error_of(BrowserError::Closed)));
             let _ = reply.send(answer);
@@ -705,7 +725,7 @@ impl WorkspaceWindow {
             .filter(|record| !record.logs_ended())
             .cloned()
         else {
-            let _ = reply.send(self.browser_answer(&task, Err(no_browser()), false, cx));
+            let _ = reply.send(self.browser_answer(&task, Err(no_browser()), false, None, cx));
             return;
         };
         // The slot's browser, even ended, holds the history; a live one names the page.
@@ -728,9 +748,10 @@ impl WorkspaceWindow {
             let answer = this
                 .update(cx, |w, cx| {
                     let restarted = slot_browser.as_ref().is_some_and(|browser| {
-                        w.end_gesture(&task, browser, entry, &outcome, false, cx)
+                        w.end_gesture(&task, browser, entry, &outcome, false)
                     });
-                    w.browser_answer(&task, outcome, restarted, cx)
+                    let gesture = slot_browser.as_ref().zip(entry);
+                    w.browser_answer(&task, outcome, restarted, gesture, cx)
                 })
                 .unwrap_or_else(|_| Err(api_error_of(BrowserError::Closed)));
             let _ = reply.send(answer);
@@ -739,19 +760,28 @@ impl WorkspaceWindow {
     }
 
     /// The reply to an agent's browser command: what it gave, with what the page did wrong
-    /// since the task's previous command (the bug line), on a success as on a failure. A
+    /// since the task's previous command (the bug line), on a success as on a failure; the
+    /// command's `gesture` in the history (its browser, its id) carries those counts. A
     /// counters file that could not be written is said to the owner.
     fn browser_answer(
         &mut self,
         task: &str,
         outcome: Result<Answer, ApiError>,
         restarted: bool,
+        gesture: Option<(&Arc<Browser>, u64)>,
         cx: &mut Context<Self>,
     ) -> Result<serde_json::Value, ApiError> {
         let record = self.records.get(task).cloned();
         let new = record
             .as_ref()
             .map_or_else(BugCounts::default, |record| bug_counts(record.take_new()));
+        // The overlay is drawn once per answer: the gesture's end, its counts, the page's bugs.
+        if let Some((browser, entry)) = gesture {
+            if let Some(slot) = self.browser_slot(task, browser) {
+                slot.history.carry(entry, &new);
+            }
+            self.refresh_browser_overlay(task, cx);
+        }
         if let Some(unsaved) = record.as_ref().and_then(|record| record.take_unsaved()) {
             self.show_banner(
                 Banner::note(format!(
@@ -806,7 +836,8 @@ impl WorkspaceWindow {
 
     /// Records how the gesture at `entry` ended, and whether the browser was restarted since
     /// the previous answer: said once, on the first command that succeeds after the restart.
-    /// A command that `counts_as_use` holds off the idle stop.
+    /// A command that `counts_as_use` holds off the idle stop. The caller redraws the overlay:
+    /// an agent's answer once it carried its bug counts.
     fn end_gesture<T>(
         &mut self,
         task: &str,
@@ -814,7 +845,6 @@ impl WorkspaceWindow {
         entry: Option<u64>,
         outcome: &Result<T, ApiError>,
         counts_as_use: bool,
-        cx: &mut Context<Self>,
     ) -> bool {
         let Some(slot) = self.browser_slot(task, browser) else {
             return false;
@@ -828,9 +858,7 @@ impl WorkspaceWindow {
                 Err(error) => GestureResult::Failed(error.message.clone()),
             };
         }
-        let restarted = outcome.is_ok() && std::mem::take(&mut slot.restarted);
-        self.refresh_browser_overlay(task, cx);
-        restarted
+        outcome.is_ok() && std::mem::take(&mut slot.restarted)
     }
 
     /// Captures the page of `task`'s browser off the UI thread, after an agent's gesture, for
@@ -923,18 +951,54 @@ impl WorkspaceWindow {
                         .map_or(agent, sections::face_seed)
                         .to_owned()
                 };
-                Overlay::from(
+                let overlay = Overlay::from(
                     slot.history.entries.make_contiguous(),
                     slot.browser.control(),
                     slot.browser.page().viewport(),
                     SCHEME,
                     &seed,
-                )
+                );
+                match self.records.get(task).filter(|record| !record.logs_ended()) {
+                    Some(record) => {
+                        // In this order: see `page_errors`.
+                        let bugs = record.page_bugs();
+                        let requests = record.bug_requests();
+                        let errors = page_errors(bugs, requests.len());
+                        overlay.with_bugs(errors, &requests)
+                    }
+                    None => overlay,
+                }
             }
             None => Overlay::default(),
         };
         let caps = self.keymap.action_caps("toggle_control");
         view.update(cx, |view, cx| view.set_overlay(overlay, caps, cx));
+    }
+
+    /// Fills the panel `chip` opened in `task`'s pane with its text, read off the UI thread:
+    /// the console's errors, or that request as `request <n>` prints it.
+    fn open_bug_panel(&mut self, task: &str, chip: BugChip, cx: &mut Context<Self>) {
+        let Some(view) = self.browser_view(task).cloned() else {
+            return;
+        };
+        let record = self
+            .records
+            .get(task)
+            .filter(|record| !record.logs_ended())
+            .cloned();
+        let live = self
+            .browsers
+            .get(task)
+            .filter(|slot| !slot.stopping && !slot.browser.exited())
+            .map(|slot| slot.browser.clone());
+        let asked = chip.clone();
+        cx.spawn(async move |_, cx| {
+            let text = cx
+                .background_spawn(async move { bug_text(record, live, &asked).await })
+                .await;
+            let _ = view.update(cx, |view, cx| view.fill_panel(&chip, text, cx));
+        })
+        .detach();
     }
 
     /// The owner takes `task`'s page, or gives it back: while taken, agents' commands that act
@@ -962,10 +1026,16 @@ impl WorkspaceWindow {
         self.browsers
             .iter()
             .filter_map(|(task, slot)| {
+                let bugs = self
+                    .records
+                    .get(task)
+                    .filter(|record| !record.logs_ended())
+                    .map_or(0, |record| record.page_bugs());
                 let mark = browser_mark(
                     !slot.stopping && !slot.browser.exited(),
                     slot.thumbnail.image.clone(),
                     slot.history.entries.iter(),
+                    bugs,
                 )?;
                 Some((task.clone(), mark))
             })
@@ -1081,6 +1151,7 @@ impl WorkspaceWindow {
             intent: None,
             at: Instant::now(),
             result: GestureResult::Running,
+            bugs: 0,
         };
         let entry = self.begin_gesture(task, &browser, gesture, cx);
         let task = task.to_owned();
@@ -1096,7 +1167,8 @@ impl WorkspaceWindow {
                 .await
                 .map_err(api_error_of);
             let _ = this.update(cx, |w, cx| {
-                w.end_gesture(&task, &browser, entry, &outcome, true, cx)
+                w.end_gesture(&task, &browser, entry, &outcome, true);
+                w.refresh_browser_overlay(&task, cx);
             });
         })
         .detach();
@@ -1151,6 +1223,12 @@ impl WorkspaceWindow {
                         w.navigate_browser(&key, navigation.clone(), cx);
                     }
                     BrowserViewEvent::Changed => cx.notify(),
+                    BrowserViewEvent::Navigated => {
+                        // A navigation starts the page's bugs over.
+                        w.refresh_browser_overlay(&key, cx);
+                        cx.notify();
+                    }
+                    BrowserViewEvent::OpenBug(chip) => w.open_bug_panel(&key, chip.clone(), cx),
                     BrowserViewEvent::ToggleControl => {
                         w.toggle_browser_control(&key, cx);
                     }
@@ -1308,6 +1386,13 @@ fn words_of(command: &BrowserCommand) -> String {
     }
 }
 
+/// The console's errors among a page's `bugs`, its failed `requests` set apart. `bugs` is read
+/// first: a request that fails between the two reads can only hide an error until the next
+/// refresh, never show one that is not there, nor wrap.
+fn page_errors(bugs: u32, requests: usize) -> u32 {
+    bugs.saturating_sub(u32::try_from(requests).unwrap_or(u32::MAX))
+}
+
 /// A wait that is already over.
 fn done_now() -> Done {
     let (done, finished) = oneshot::channel::<()>();
@@ -1389,7 +1474,37 @@ mod tests {
             intent: None,
             at: Instant::now(),
             result: GestureResult::Running,
+            bugs: 0,
         }
+    }
+
+    /// A gesture keeps the sum of the counts its answer carried; one that went keeps nothing.
+    #[test]
+    fn a_gesture_keeps_the_bugs_its_answer_carried() {
+        let mut history = History::default();
+        let id = history.push(gesture("click e31"));
+        let new = BugCounts {
+            console_errors: 1,
+            console_warnings: 2,
+            exceptions: 1,
+            failed_requests: 3,
+            dialogs: 1,
+        };
+        history.carry(id, &new);
+        assert_eq!(history.entries[0].bugs, 8);
+        history.carry(id + 1, &new);
+        assert_eq!(history.entries.len(), 1, "no gesture of that id");
+    }
+
+    /// The console's errors are the page's bugs less its failed requests, never below zero.
+    #[test]
+    fn page_errors_set_the_requests_apart() {
+        assert_eq!(page_errors(5, 2), 3);
+        assert_eq!(
+            page_errors(1, 2),
+            0,
+            "a request counted between the two reads"
+        );
     }
 
     /// The history keeps the latest [`HISTORY_CAP`] gestures; a gesture still running when

@@ -14,12 +14,18 @@ use sh1ft_browser::fleet;
 use sh1ft_browser::report::{self, ConsoleQuery, RequestsQuery};
 use sh1ft_browser::{Browser, BrowserError, Control, Level, NewCounts, PageInfo, TaskRecord};
 
+use crate::browser::overlay::BugChip;
+
 /// A snapshot, a `console` or a `requests` prints at most this many characters.
 const PRINTED_LIMIT: usize = 40_000;
 /// An `eval` value longer than this many characters goes to a file.
 const VALUE_LIMIT: usize = 20_000;
 /// `find` prints at most this many matches.
 const FIND_MATCHES: usize = 50;
+/// A bug panel in the pane shows at most this many characters.
+const PANEL_LIMIT: usize = 20_000;
+/// How long a bug panel waits for a request's bodies before saying them gone.
+const PANEL_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How the window treats a command: the spec's table of step 2, "Queue, owner control and
 /// history".
@@ -249,6 +255,42 @@ pub(super) async fn read_logs(
         answer.info = browser.page().info().await.ok();
     }
     Ok(answer)
+}
+
+/// The text of the panel a bug chip opens in the pane: the console errors its chip counts
+/// (`report::page_errors`: no network line, its request has a chip), or that request as `request <n>` prints it (a
+/// body too long to print is only counted: the pane writes no file). Escaped as an answer is,
+/// and cut past [`PANEL_LIMIT`] with the command that prints all of it.
+pub(super) async fn bug_text(
+    record: Option<Arc<TaskRecord>>,
+    browser: Option<Arc<Browser>>,
+    chip: &BugChip,
+) -> String {
+    let Some(record) = record else {
+        return "This task's browser keeps no logs anymore.".into();
+    };
+    let (text, command) = match chip {
+        BugChip::Console { .. } => (report::page_errors(&record), "console error".to_owned()),
+        BugChip::Request { n, .. } => {
+            let detail = request_detail(&record, browser.as_deref(), *n, PANEL_TIMEOUT).await;
+            let text = match detail {
+                Ok(detail) => report::request(&detail).0,
+                Err(error) => error.to_string(),
+            };
+            (text, format!("request {n}"))
+        }
+    };
+    let cut = cut_lines(&text::clean(&text), PANEL_LIMIT);
+    if cut.cut {
+        format!(
+            "{}\n\nCut at {} of {} characters: run sh1ft browser {command} for all of it.",
+            cut.text,
+            thousands(PANEL_LIMIT),
+            thousands(cut.total)
+        )
+    } else {
+        cut.text
+    }
 }
 
 /// The refusal of `command` under `control`: `owner_has_control` for a command whose rule says
@@ -824,5 +866,76 @@ mod tests {
         std::fs::write(&plain, "old").unwrap();
         assert_eq!(write_file(&plain, b"png").unwrap(), plain);
         assert_eq!(std::fs::read(&plain).unwrap(), b"png");
+    }
+
+    fn page_event(method: &str, params: serde_json::Value) -> sh1ft_browser::Event {
+        sh1ft_browser::Event {
+            session: Some("page".into()),
+            method: method.into(),
+            params,
+        }
+    }
+
+    /// A bug chip's panel holds the console's errors, or the request as `request <n>` prints
+    /// it, escaped as an answer is; without logs, it says so.
+    #[test]
+    fn a_bug_panel_reads_the_console_errors_or_the_request() {
+        use sh1ft_browser::Recorder;
+        let dir = tempfile::tempdir().unwrap();
+        let record = Arc::new(TaskRecord::open(dir.path().join("counters.json")));
+        for (kind, text) in [
+            ("log", "Hôtel Brumelonde chargé"),
+            ("error", "rooms is undefined\u{1b}[2J\u{202e}"),
+        ] {
+            record.record(&page_event(
+                "Runtime.consoleAPICalled",
+                serde_json::json!({"type": kind, "args": [{"type": "string", "value": text}]}),
+            ));
+        }
+        record.record(&page_event(
+            "Log.entryAdded",
+            serde_json::json!({"entry": {"source": "network", "level": "error",
+                "text": "Failed to load resource: the server responded with a status of 500"}}),
+        ));
+        record.record(&page_event(
+            "Network.requestWillBeSent",
+            serde_json::json!({"requestId": "r1", "loaderId": "L", "type": "Fetch",
+                "request": {"url": "http://localhost:3000/api/session", "method": "POST",
+                    "headers": {}}}),
+        ));
+        record.record(&page_event(
+            "Network.responseReceived",
+            serde_json::json!({"requestId": "r1", "response": {"status": 500, "headers": {}}}),
+        ));
+        let read = |chip: BugChip| smol::block_on(bug_text(Some(record.clone()), None, &chip));
+        let console = read(BugChip::Console { errors: 1 });
+        assert!(console.starts_with("[error] "), "{console}");
+        assert!(
+            console.ends_with("rooms is undefined\\u{1b}[2J\\u{202e}"),
+            "{console}"
+        );
+        assert!(!console.contains("chargé"), "errors only: {console}");
+        assert!(
+            !console.contains("Failed to load resource"),
+            "the request has its own chip: {console}"
+        );
+        assert_eq!(console.lines().count(), 1, "{console}");
+        let request = read(BugChip::Request {
+            n: 1,
+            status: Some(500),
+            path: "/api/session".into(),
+        });
+        assert!(
+            request.starts_with("1 POST http://localhost:3000/api/session\nStatus: 500"),
+            "{request}"
+        );
+        let gone = read(BugChip::Request {
+            n: 9,
+            status: None,
+            path: "/".into(),
+        });
+        assert_eq!(gone, "unknown request 9 (kept: 1 to 1)");
+        let ended = smol::block_on(bug_text(None, None, &BugChip::Console { errors: 1 }));
+        assert_eq!(ended, "This task's browser keeps no logs anymore.");
     }
 }

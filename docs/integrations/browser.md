@@ -484,6 +484,33 @@ keeps the logs, the bug counts and the request numbers; a normal end empties the
 - Page dialogs are dismissed at once, reported in the answer and counted in the bug line.
 - Page content is untrusted: see [risks](../risks.md).
 
+## Bugs in the pane and the sidebar
+
+- Each gesture in the history keeps the sum of the counts its answer carried (`Gesture.bugs`,
+  every field of `new`); its chip shows it in red (`● 2`), a folded chip the sum of its
+  gestures'.
+- The strip's right end holds the page's bugs since its last navigation
+  (`browser/overlay.rs`, `with_bugs`): one chip for the console's errors (`● 1 erreur`, from
+  `page_bugs` less `bug_requests`), then the newest failed requests (`● 500 /api/session`,
+  `● échec /health` for a load that failed: the URL's path only, one plain line, 40
+  characters), three chips in all, the rest as `+N`. They are read again once per answer, on
+  the owner's navigations and when the page's title or address changes, not as events arrive.
+- The gesture's count and the page's bugs are different windows. A command answers when the
+  page's `load` fires; the page's own fetches often fail after that, so they are counted on the
+  next command. Measured once (2026-12-23, a page with one `console.error` and fetches answered
+  500, 503, 502, 404): `open` carries 1 error, the following `reload` carries 5 failed
+  requests (the first load's 4 fetches, and Chromium's `/favicon.ico` 404, which counts as any
+  status of 400 or more), while the chips and the sidebar, since the reload's navigation, show
+  1 error and that load's 4 requests (the favicon is cached, not asked again).
+- A click on a bug chip opens a text panel over the frame: the errors the chip counts
+  (`report::page_errors`: `console error` without Chromium's `Failed to load resource` lines,
+  whose requests have their own chips), or `request <n>` as the CLI prints it (a body too long to print is only counted; no file is written), escaped
+  with `text::clean`, cut at 20,000 characters with the command that prints all of it, read off
+  the UI thread (a request's bodies wait 5 s at most). While it is open the page gets no mouse
+  input; Escape or a click outside closes it, and neither reaches the page.
+- The sidebar's thumbnail is followed by `● N`, the task's `page_bugs`, read at each render;
+  nothing at zero, nor once the logs ended.
+
 ## Commands
 
 `sh1ft browser help` is the list, printed without the app (`crates/sh1ft-cli/src/args.rs`):

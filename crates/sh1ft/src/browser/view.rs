@@ -21,7 +21,7 @@ use gpui::{
 };
 use sh1ft_browser::{Browser, Frame, MouseButton as PageButton, Navigation, OwnerInput};
 
-use super::overlay::Overlay;
+use super::overlay::{BugChip, Overlay};
 use super::{Fit, capped, fit, paint};
 use crate::theme;
 
@@ -42,10 +42,23 @@ const URL_MAX: usize = 2048;
 pub enum BrowserViewEvent {
     /// The owner's navigation from the address field.
     Navigate(Navigation),
-    /// The title, the address or the address field changed: the bar draws them.
+    /// The address field changed: the bar draws it.
     Changed,
+    /// The page's title or address changed: the bar draws them, and the page's bugs may have
+    /// started over.
+    Navigated,
     /// The owner clicked the take control pill: take the page, or give it back.
     ToggleControl,
+    /// The owner clicked a bug chip: its panel opened and waits for its text.
+    OpenBug(BugChip),
+}
+
+/// The text panel over the frame that a bug chip opened.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BugPanel {
+    pub chip: BugChip,
+    /// `None` until the window has read it.
+    pub text: Option<String>,
 }
 
 /// A decoded frame not painted yet, and the browser to acknowledge it to.
@@ -158,6 +171,10 @@ pub struct BrowserView {
     /// What is drawn over the frame, and the keys of the take control action.
     overlay: Overlay,
     control_caps: Option<Vec<String>>,
+    /// While open, the page gets no mouse input and Escape closes it.
+    panel: Option<BugPanel>,
+    /// An Escape closed the panel: its key up never goes to the page either.
+    escape_closed: bool,
 }
 
 impl EventEmitter<BrowserViewEvent> for BrowserView {}
@@ -198,6 +215,8 @@ impl BrowserView {
             frames: 0,
             overlay: Overlay::default(),
             control_caps: None,
+            panel: None,
+            escape_closed: false,
         }
     }
 
@@ -218,6 +237,41 @@ impl BrowserView {
     /// The take control pill was clicked: the window takes the page, or gives it back.
     pub(crate) fn toggle_control(&mut self, cx: &mut Context<Self>) {
         cx.emit(BrowserViewEvent::ToggleControl);
+    }
+
+    /// A bug chip was clicked: its panel opens over the frame, the pane focused for Escape,
+    /// and the window reads its text.
+    pub(crate) fn open_panel(
+        &mut self,
+        chip: BugChip,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        window.focus(&self.focus);
+        self.panel = Some(BugPanel {
+            chip: chip.clone(),
+            text: None,
+        });
+        cx.emit(BrowserViewEvent::OpenBug(chip));
+        cx.notify();
+    }
+
+    /// The text of the panel `chip` opened, unless it closed or another chip's opened since.
+    pub(crate) fn fill_panel(&mut self, chip: &BugChip, text: String, cx: &mut Context<Self>) {
+        if let Some(panel) = self.panel.as_mut().filter(|panel| panel.chip == *chip) {
+            panel.text = Some(text);
+            cx.notify();
+        }
+    }
+
+    /// Closes the bug panel; whether one was open.
+    pub(crate) fn close_panel(&mut self, cx: &mut Context<Self>) -> bool {
+        self.escape_closed = false;
+        let open = self.panel.take().is_some();
+        if open {
+            cx.notify();
+        }
+        open
     }
 
     /// The page's title, empty before it is known.
@@ -276,6 +330,7 @@ impl BrowserView {
         if !visible {
             self.stop_stream(cx);
             self.close_address(cx);
+            self.close_panel(cx);
         }
         self.update_stream(cx);
     }
@@ -408,7 +463,7 @@ impl BrowserView {
                 if view.title != title || view.url != url {
                     view.title = title;
                     view.url = url;
-                    cx.emit(BrowserViewEvent::Changed);
+                    cx.emit(BrowserViewEvent::Navigated);
                 }
             });
         }));
@@ -495,6 +550,10 @@ impl BrowserView {
     }
 
     fn mouse_down(&mut self, e: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        // A click outside the bug panel closes it, and goes no further.
+        if self.close_panel(cx) {
+            return;
+        }
         // A click in the page leaves the address field: the keys go to the page again.
         self.close_address(cx);
         window.focus(&self.focus);
@@ -543,12 +602,19 @@ impl BrowserView {
     }
 
     fn mouse_move(&mut self, e: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if self.panel.is_some() {
+            return;
+        }
         if let Some((x, y)) = self.page_point(e.position) {
             self.send(OwnerInput::MouseMove { x, y }, cx);
         }
     }
 
     fn wheel(&mut self, e: &ScrollWheelEvent, _: &mut Window, cx: &mut Context<Self>) {
+        // The panel's own scroll takes the wheel.
+        if self.panel.is_some() {
+            return;
+        }
         let Some(fit) = self.screen.borrow().fit else {
             return;
         };
@@ -563,6 +629,12 @@ impl BrowserView {
 
     fn key_down(&mut self, e: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         cx.stop_propagation();
+        // Only the key up right after the Escape that closed the panel is swallowed.
+        self.escape_closed = false;
+        if closes_panel(&e.keystroke) && self.close_panel(cx) {
+            self.escape_closed = true;
+            return;
+        }
         if self.editing.is_some() {
             self.address_key(&e.keystroke, cx);
             return;
@@ -580,8 +652,10 @@ impl BrowserView {
     }
 
     fn key_up(&mut self, e: &KeyUpEvent, _: &mut Window, cx: &mut Context<Self>) {
-        // A cut sends its own key up, after its key down.
-        if self.editing.is_some() || is_cut(&e.keystroke) {
+        // A cut sends its own key up, after its key down; the Escape that closed the panel
+        // never went down in the page.
+        let closed = closes_panel(&e.keystroke) && std::mem::take(&mut self.escape_closed);
+        if self.editing.is_some() || is_cut(&e.keystroke) || closed {
             return;
         }
         if let Some(input) = owner_key(&e.keystroke, false) {
@@ -737,8 +811,13 @@ impl Render for BrowserView {
                 cx,
             )
         });
-        let chips = &self.overlay.history_chips;
-        let strip = (!chips.is_empty()).then(|| paint::history_strip(chips, mono, &c));
+        let panel = self
+            .panel
+            .as_ref()
+            .map(|panel| paint::bug_panel(panel, frame, mono.clone(), &c, cx));
+        let o = &self.overlay;
+        let strip = (!o.history_chips.is_empty() || !o.bug_chips.is_empty())
+            .then(|| paint::history_strip(o, mono, &c, cx));
         let screen = self.screen.clone();
         let view = cx.entity().downgrade();
         let empty = screen.borrow().shown.is_none() && screen.borrow().waiting.next.is_none();
@@ -800,10 +879,17 @@ impl Render for BrowserView {
                             .text_size(px(theme::TEXT_BODY))
                             .text_color(c.muted)
                             .child(note)
-                    })),
+                    }))
+                    .children(panel),
             )
             .children(strip)
     }
+}
+
+/// A bare Escape: it closes the bug panel while one is open.
+fn closes_panel(key: &Keystroke) -> bool {
+    let m = key.modifiers;
+    key.key == "escape" && !(m.platform || m.control || m.alt || m.shift || m.function)
 }
 
 /// `cmd-x` alone: the cut that goes through the system clipboard.
