@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="fr">
+<head><meta charset="utf-8"><title>Brumelonde - Cadres</title></head>
+<body>
+<h1>Hôtel Brumelonde &amp; Spa</h1>
+<script>
+  // A same-origin iframe, unless ?same=0. The cross-origin frame's URL comes from ?cross=, since
+  // its port is known at test time only; only an http(s) URL on localhost or on an IPv4 address
+  // (the machine's own, for a refused certificate) is taken.
+  const query = new URLSearchParams(location.search);
+  if (query.get("same") !== "0") {
+    const frame = document.createElement("iframe");
+    frame.id = "same";
+    frame.title = "Même origine";
+    frame.src = "frames-child.html";
+    document.body.append(frame);
+  }
+  const cross = query.get("cross");
+  if (cross && /^https?:\/\/(localhost|\d+\.\d+\.\d+\.\d+):\d+\/[\w.-]*$/.test(cross)) {
+    const frame = document.createElement("iframe");
+    frame.id = "cross";
+    frame.title = "Autre origine";
+    frame.src = cross;
+    document.body.append(frame);
+  }
+</script>
+</body>
+</html>

@@ -597,13 +597,16 @@ messages).
 
 ## Step 2 design
 
-Status: approved by the owner (2026-12-22), every builder's proposal included; the moment of the
-`fix` merge request for step 1's other follow-ups is still the owner's. The owner chose approach b (a script injected
+Status: **built** (2026-12-23, `feat/browser-seeing`, not merged yet); how it works today is in
+[the task browser](../../integrations/browser.md). Approved by the owner (2026-12-22), every
+builder's proposal included; the moment of the `fix` merge request for step 1's other follow-ups
+is still the owner's. The owner chose approach b (a script injected
 in the page) and, within it, embedding Playwright's own compiled injected script with its sources
 vendored read-only (2026-12-22). What the script does and does not do without Playwright was
 measured in [spike 04](../../spikes/04-playwright-injected-script.md). A value marked "builder's
-proposal" is open to the owner's correction; a point marked "verified in task 1" is a CDP
-behavior the plan's first task checks in the pinned Chromium before anything is built on it.
+proposal" is open to the owner's correction; a point marked "verified (spike 05)" is a CDP
+behavior the plan's first task checked in the pinned Chromium before anything was built on it
+(`crates/sh1ft-browser/tests/cdp_checks.rs` keeps the checks for the next pin).
 
 ### The injected script and how to move it
 
@@ -652,11 +655,11 @@ behavior the plan's first task checks in the pinned Chromium before anything is 
   elements lives on the isolated world's wrappers only.
 - **The wrapper** is a function of one string, so the source stays outside any template:
   `(() => { const module = {}; <source>\n; <sh1ft's code> })()`. It evaluates the source,
-  creates the instance, and returns an object holding it, sh1ft's reference table (below) and
-  three hooks on names the source declares in the same function scope or on the instance:
-  `renderAriaSnapshotAsYaml` (to render a tree merged from several frames), `lastRef` (the
-  reference counter, below) and `_lastAriaSnapshotForQuery` (read after each snapshot to fill
-  the table). `inject.rs`'s test fails when the pin moves and one of them is gone.
+  creates the instance, and returns an object holding it, sh1ft's reference table (below),
+  the source's `renderAriaSnapshotAsYaml` (to render a tree merged from several frames) and
+  the reference counter's floor and `sync`, which set the source's `lastRef` (below). After each
+  snapshot, `inject.rs` fills the table from the instance's `_lastAriaSnapshotForQuery`. Its
+  test fails when the pin moves and one of these names is gone.
 - **Options**: `isUnderTest: false`, `sdkLanguage: "javascript"`,
   `testIdAttributeName: "data-testid"`, `stableRafCount: 1` (Playwright's value for Chromium),
   `browserName: "chromium"`, `shouldPrependErrorPrefix: true`, `isUtilityWorld: true`,
@@ -667,20 +670,36 @@ behavior the plan's first task checks in the pinned Chromium before anything is 
 
 ### Sessions and events
 
-- **What is enabled**, on every page session, after step 1's certificate rule and before
-  `Page.enable` returns to the caller: `Runtime.enable`, `Log.enable`, and `Network.enable`
-  with `maxTotalBufferSize` 50 MB and `maxResourceBufferSize` 10 MB (builder's proposal).
+- **What is enabled**, on every page and iframe session before the page is handed out, after
+  step 1's certificate rule, `Page.enable` and the password watcher: `Runtime.enable`,
+  `Log.enable`, and `Network.enable` with `maxTotalBufferSize` 50 MB and `maxResourceBufferSize`
+  10 MB (builder's proposal).
 - **Cross-origin iframes** run in their own target under site isolation (`localhost` and
   `127.0.0.1` are two sites). Every page and iframe session calls `Target.setAutoAttach` with
   `flatten` and `waitForDebuggerOnStart: true`. When a target attaches, the pump installs it if
-  it is an iframe (the same domains as a page), then calls `Runtime.runIfWaitingForDebugger` on
+  it is an iframe (a page's install minus `Security`, see below), then calls `Runtime.runIfWaitingForDebugger` on
   **every** attached session, workers and service workers included, and also when the install
   failed: a session left waiting would hang its worker. Workers get no domain in step 2. Step 1's
   `Pump::attached`, which returns for anything but a page, changes accordingly.
-- **Certificates in a cross-origin iframe** (verified in task 1): whether Chromium raises
-  `Security.certificateError` on the iframe's session or on its page's, and whether
-  `Security.setOverrideCertificateErrors` is accepted on an iframe session. The rule (exact
-  local hosts only) does not change; only where it is installed.
+- **Certificates in a cross-origin iframe** (verified (spike 05)): an iframe session refuses
+  the `Security` domain (`Command can only be executed on top-level targets`), and Chromium
+  raises `Security.certificateError` of every frame of a page, out-of-process iframes included,
+  on the **page's** session, for an iframe's first document and for its later navigations. The
+  owner's choice (2026-12-22): the rule (exact local hosts only, unchanged) is installed on page
+  sessions only; an iframe session gets the page's install minus `Security.enable` and
+  `Security.setOverrideCertificateErrors`, and its certificate errors are answered on the page's
+  session.
+- **A dropped certificate error** (verified (spike 05)): while a certificate error waits for its
+  answer, any navigation that commits elsewhere in the page (another frame's document, even a
+  same-document `pushState`) makes Chromium cancel the waiting request (`net::ERR_ABORTED`) and
+  forget the error; a later answer is refused with `Unknown event id`, and no new error comes.
+  sh1ft answers with nothing awaited before `Security.handleCertificateError`, which narrows the
+  window, and does **not** replay a dropped error (owner decision, 2026-12-23): navigating the
+  frame again from sh1ft is browser-initiated (`Sec-Fetch-Site: none`, `SameSite=Strict`
+  cookies sent) on behalf of whatever page caused the navigation, a confused deputy. A guard on
+  the page's committed URL does not close it: a remote opener drives a local popup through
+  `w.location`, and a remote iframe in a local page navigates itself to a local URL. The frame
+  stays on its error; a reload usually fixes it.
 - **No event is lost by the router.** Step 1 delivers only lifecycle events without loss;
   `Runtime.*`, `Log.*` and `Network.*` fall into the bounded noise channel, which nobody reads
   in production. Step 2 adds:
@@ -708,10 +727,13 @@ idle stop, a Chromium crash and a restart:
 - **the counters**: the frame sequence counter and the highest reference number given per frame
   sequence. They live as long as the task, not its browser: an agent's conversation outlives a
   `close` and an `open`, and outlives a crash of sh1ft itself, since its terminal runs in the
-  core. They are written to `<run>/browser/<key>/counters.json` (0600, `write_no_follow`) each
-  time a snapshot raises them, and read when the task's record is made. The run folder is the
-  core's (`run_dir`), so it survives the client. A browser's end deletes its `profile` and keeps
-  that file; the task's close deletes the task's folder as step 1 does.
+  core. They are written to `<run>/browser/<key>/counters.json` (0600, a temp file renamed over
+  it) each time one of its two numbers rises, and read when the task's record is made. The file
+  holds two numbers only, the last frame sequence and the highest reference of any frame; the
+  floor of each frame sequence is kept in memory only, so a new record starts every frame above
+  that highest number. The run folder is the core's (`run_dir`), so it survives the client. A
+  browser's end deletes its `profile` and keeps that file; the task's close deletes the task's
+  folder as step 1 does.
 
 A restarted browser, a reopened one, or one started by a relaunched sh1ft never hands out a
 reference or a frame number the task's agents may still hold. File names need no counter: a
@@ -733,7 +755,8 @@ earlier browser is never replaced.
   depth and grafted under that node, as `ariaSnapshotWithBaseURIForFrame` does in Playwright's
   server. A partial snapshot merges the iframes inside its target the same way. The merged JSON
   is rendered by the first frame's instance. A frame that fails (detached meanwhile, crashed)
-  stays a leaf `- iframe [ref=e12]`, as in Playwright.
+  stays a leaf `- iframe [ref=e12]`, as in Playwright. One difference: an iframe at the
+  `--depth` limit stays a leaf, where Playwright prints its whole frame.
 - **References.** Playwright's rule, narrower than "Decided" first said (that page is
   corrected): a reference stays the same across snapshots while its element is in the page and
   keeps its role and name; a new role or name gives a new reference. Playwright resolves a
@@ -784,11 +807,12 @@ earlier browser is never replaced.
     and `type` and `autocomplete` with `attributeOldValue`) that records inputs added later and
     any input whose old `type` was `password`. The wrapper then runs in that same world, found by its
     `executionContextCreated` (`auxData.type` `isolated`, name `sh1ft`) rather than made by
-    `Page.createIsolatedWorld`, and reads the same set (verified in task 1: the world the
+    `Page.createIsolatedWorld`, and reads the same set (verified (spike 05): the world the
     registration creates, and that it exists in every frame of the target).
   Every path the script prints (snapshot, file, `find`, the `detail` of a `stale_ref`,
-  `strict_mode`) then holds the mask, in every frame. `docs/risks.md` records the rule and what
-  it does not cover: a field that holds a secret without any of these markers.
+  `strict_mode`) then holds the mask, in every frame. [`docs/risks.md`](../../risks.md) records
+  the rule and what it does not cover: a field without any of these markers, shadow roots and
+  events the watcher does not see, the other ways to read a value, `eval` and screenshots.
 
 ### Targets
 
@@ -856,8 +880,9 @@ earlier browser is never replaced.
   builder's proposal).
 - **`request <n>`** prints the method, URL, status, timing, the request headers, its body
   (`Network.getRequestPostData`), the response headers and the response body
-  (`Network.getResponseBody`), each header value cut at 2,000 characters. A text body of at
-  most 20,000 characters is printed; a larger or binary one is written to
+  (`Network.getResponseBody`), each header value cut at 2,000 characters. A request body over
+  20,000 characters is printed cut, with a note, and no file. A text response body of at most
+  20,000 characters is printed; a larger or binary one is written to
   `<files>/response-<n>.<ext>`, `ext` from a fixed list by MIME type (`json`, `html`, `txt`,
   `js`, `css`, `xml`, `png`, `jpg`, `gif`, `webp`, `pdf`, otherwise `bin`, never from the URL),
   and its path printed. Chromium drops bodies when a new document commits and when its buffer
@@ -867,23 +892,28 @@ earlier browser is never replaced.
   `Cookie` and `Set-Cookie` are printed as `<hidden, 143 characters>`. That is all that is
   masked: request bodies (a login form's password), query strings, other API-key headers and
   console text reach the agent's transcript as they are, as they would with `curl` in the same
-  terminal. Accepted; step 2's merge request writes it in `docs/risks.md`, with the password
-  rule of "Snapshots".
+  terminal, those of requests the owner sent while in control included. Accepted, and written in
+  [`docs/risks.md`](../../risks.md) with the password rule of "Snapshots"; the owner then chose
+  (2026-12-23) to withhold the bodies of requests sent under the owner's control
+  ([browser](../../integrations/browser.md), "Owner and agents").
 
 ### The bug line and the bug counts
 
 - **Counted** from the logs since the last command of the task, whichever pane sent it:
   console errors, warnings, uncaught exceptions, failed requests (a `loadingFailed` that is not
   a cancel, or a status of 400 or more) and dialogs dismissed. A `Log.entryAdded` whose source
-  is `network` is listed by `console` but not counted: its request already is.
+  is `network` is listed by `console` but not counted: its request already is. Chromium's own
+  `/favicon.ico` request is listed, never counted, and the bug line leaves dialogs out, since
+  each has its own `Dialog dismissed:` line (owner decisions, 2026-12-23).
 - **The bug line** is printed on **every** browser command's answer, success or failure, when
   one count is not zero (builder's proposal: events arrive while an agent reads too):
   `New since last command: 1 console error, 1 failed request (run sh1ft browser console, requests)`.
   `--json` gets the counts as `new`.
 - **In the pane** (the "Look" section gave these to step 2): the gesture after which bugs
   arrived carries a red count in the history strip; the bugs themselves sit at the right end of
-  the strip as chips, one per kind and at most three (`● 1 erreur`, `● 500 /api/session`, then
-  `+2`). A click on a chip opens a panel over the frame, the same text panel as the unfolded
+  the strip as chips, one for the console's errors and one per failed request, newest first
+  to be kept, three in all (`● 1 erreur`, `● 500 /api/session`, then `+2`). They are read again
+  on an answer, an owner's gesture and a change of title or address, not as events arrive. A click on a chip opens a panel over the frame, the same text panel as the unfolded
   history, holding the console entries or that request's `request <n>` text; Escape or a click
   outside closes it (builder's proposal).
 - **In the sidebar**: `● 2` after the thumbnail counts the errors and failed requests since the
@@ -895,8 +925,8 @@ earlier browser is never replaced.
 - Runs in the page's **main world**, with the page's own globals, as Playwright's
   `page.evaluate` (the isolated world would hide the app an agent is testing). Without a target
   it runs in the main frame's default context (`executionContextCreated` with
-  `auxData.isDefault`, kept per frame), through `Runtime.callFunctionOn` with that
-  `executionContextId`; with one, the element is resolved in the isolated world, handed over to
+  `auxData.isDefault`, kept per frame), through `Runtime.callFunctionOn` with that context's
+  `uniqueContextId`; with one, the element is resolved in the isolated world, handed over to
   the main world by its `backendNodeId` (`DOM.describeNode`, `DOM.resolveNode` with the default
   context of that element's frame), and the function is called on it.
 - `js` is an expression or a function. sh1ft sends, with newlines so a trailing `// comment`
@@ -922,9 +952,10 @@ earlier browser is never replaced.
 
 ### `screenshot <target>`
 
-- Waits for the element to be visible and stable (the script's `checkElementStates` with
-  `['visible', 'stable']`, `frameVisible` computed from the frame's owner element in its
-  parent, `true` for the main frame), scrolls it into view (`DOM.scrollIntoViewIfNeeded`),
+- Scrolls the element into view (`DOM.scrollIntoViewIfNeeded`), waits for it to be visible and
+  stable (the script's `checkElementStates` with `['visible', 'stable']`, `frameVisible`
+  computed from the frame's owner element in its parent, `true` for the main frame; a frame of
+  another site out of view gets no animation frame, hence the scroll first), scrolls again,
   then reads its quads (`DOM.getContentQuads`), which are relative to the viewport. The clip is
   in the document's coordinates, as step 1's thumbnail does: the quads' bounds, plus the
   offset of each cross-origin frame's owner content box (border and padding included) in its
@@ -932,7 +963,8 @@ earlier browser is never replaced.
   the viewport is captured whole with `captureBeyondViewport: true`, as Playwright does.
 - Retried until the timeout when the element is detached or moves; the error then says which
   state was missing (`not visible`, `not stable`), as Playwright does.
-- File: `screenshot-<n>-<ref>.png` (or `-element` for a locator), `--filename` as in step 1.
+- File: `screenshot-<n>-<ref>.png` (or `-element` for a locator or a selector), `--filename` as in
+  step 1.
 
 ### Errors that carry more than a line
 
@@ -951,8 +983,11 @@ other than newline and tab, and Unicode format characters (category Cf: bidirect
 overrides, zero-width characters), become `\u{..}`. `--json` output gets the same characters
 written as `\uXXXX` escapes after serialization (serde_json leaves them raw). Response bodies
 written to `response-<n>.<ext>` stay the bytes the server sent: they are data, and the path
-says so. Every file sh1ft writes goes through step 1's `write_no_follow`, with `create_new` for
-the numbered names. This closes the step 1 follow-up on invisible characters.
+says so. None of these writes goes through a symlink: a `--filename` path is written with step
+1's `write_no_follow`, a numbered file is made with `create_new` (and `O_NOFOLLOW` for
+snapshots, `eval` values and response bodies), and `counters.json` is written to a temp file
+(`write_private_no_follow`) then renamed. This closes the step 1 follow-up on invisible
+characters.
 
 ### Queue, owner control and history
 
@@ -964,7 +999,7 @@ the numbered names. This closes the step 1 follow-up on invisible characters.
 | --- | --- | --- | --- |
 | `snapshot`, `find`, `screenshot <target>` | yes | allowed | yes |
 | `eval` | yes | refused (`owner_has_control`) | yes |
-| `console`, `requests`, `request` | no: `no_browser` if the task never had one | allowed | no |
+| `console`, `requests`, `request` | no: `no_browser` while the task has no logs (never opened, or closed since) | allowed | no |
 
 - An `eval` already sent when the owner takes control runs to its end; its answer is normal.
 - Every command appears in the history with its intent. The thumbnail is taken after
@@ -989,13 +1024,21 @@ the numbered names. This closes the step 1 follow-up on invisible characters.
 
 - Injecting the script: one parse of 334 KB per frame and document on first use. The plan
   measures it on the fixture app and on a 5,000-row page, with the time of a full snapshot
-  there; builder's target: script in under 50 ms, snapshot in under 500 ms. Above that, the
-  design comes back to the owner before going on.
+  there. Target: script in under 50 ms; a full snapshot of the 5,000-row page in under **1 s**
+  (owner's decision, 2026-12-22, raised from the builder's 500 ms). Measured in
+  [spike 05](../../spikes/05-step-2-cdp-checks.md), release build, medians: script 3.4 ms
+  (`index.html`) and 4.3 ms (5,000 rows); snapshot about 600 ms in the page, 650 ms round trip,
+  1.84 M characters. Re-measured in the `.dmg` at the end of step 2 (plan Task 11); above
+  target, the design comes back to the owner before going on. Measured again on 2026-12-23 with
+  the committed script, test build, from the test harness and not the `.dmg`: script 11.4 ms
+  (`index.html`) and 11.9 ms (5,000 rows), snapshot 562 ms in the page and 635 ms round trip
+  ([browser](../../integrations/browser.md#cost)). Under both targets.
 - Logs per task, worst case: 1,000 console entries of about 3 KB with their stack and URL, and
   500 requests of 4 KB of URL and 16 KB of headers each, about 13 MB; 52 MB for 4 browsers.
   Bodies stay in Chromium's buffer.
 - An answer prints at most 40,000 characters of snapshot, `console` or `requests` (the newest
-  entries that fit, then `N older entries: run with --filter or a level`), and 20,000 of a body
+  entries that fit, then `N older entries: run with` a level for `console`, `--filter` for
+  `requests`), and 20,000 of a body
   or an `eval` value.
 
 ### Parity cases for step 2

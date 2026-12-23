@@ -91,6 +91,10 @@ pub enum Call {
     },
 }
 
+/// The levels `console` takes, from the most severe: it prints the entries at the level given
+/// or above.
+pub const CONSOLE_LEVELS: [&str; 4] = ["error", "warning", "info", "debug"];
+
 /// How long a `browser` call waits on its page without `timeout_ms`.
 pub const BROWSER_TIMEOUT_MS: u64 = 10_000;
 /// The longest `timeout_ms` a `browser` call accepts.
@@ -119,16 +123,53 @@ pub enum BrowserCommand {
     GoForward,
     /// Ends the browser and deletes its profile.
     Close,
-    /// A PNG of the viewport, or of the whole page; `filename` is absolute, else the file goes
-    /// to the task's files folder.
+    /// A PNG of the viewport, of the whole page, or of `target`'s element; `filename` is
+    /// absolute, else the file goes to the task's files folder.
     Screenshot {
         full_page: bool,
         filename: Option<PathBuf>,
+        #[serde(default)]
+        target: Option<String>,
     },
     /// The viewport's new size in CSS pixels.
     Resize {
         width: u32,
         height: u32,
+    },
+    /// Playwright's aria snapshot of the page, or of `target`'s element, `depth` levels deep;
+    /// written whole to `filename` (absolute), else to the task's files folder.
+    Snapshot {
+        target: Option<String>,
+        depth: Option<u32>,
+        filename: Option<PathBuf>,
+    },
+    /// The lines of a full snapshot that hold `text`, with their ancestors.
+    Find {
+        text: String,
+    },
+    /// The console since the last navigation (`all`: since the browser started), at `level`
+    /// (`error`, `warning`, `info`, `debug`) or above; `clear` empties it once printed.
+    Console {
+        level: Option<String>,
+        all: bool,
+        clear: bool,
+    },
+    /// The requests since the last navigation (`all`: since the browser started), whose URL
+    /// holds `filter`; successful static resources only with `static_too`.
+    Requests {
+        filter: Option<String>,
+        static_too: bool,
+        all: bool,
+        clear: bool,
+    },
+    /// Request `n` of the task's log, with its headers and bodies.
+    Request {
+        n: u64,
+    },
+    /// The value of `js`, an expression or a function of `target`'s element, in the page.
+    Eval {
+        js: String,
+        target: Option<String>,
     },
     /// The reference, printed by the command itself: the app never answers it.
     Help,
@@ -174,6 +215,7 @@ impl Response {
             error: Some(ApiError {
                 code,
                 message: message.into(),
+                detail: None,
             }),
         }
     }
@@ -183,7 +225,12 @@ impl Response {
 #[serde(rename_all = "snake_case")]
 pub struct ApiError {
     pub code: ErrorCode,
+    /// One line: the rule that refused, or what failed.
     pub message: String,
+    /// More than a line, printed after the message: the list a `strict_mode` names, the
+    /// snapshot a `stale_ref` carries, a browser command's bug line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -210,6 +257,18 @@ pub enum ErrorCode {
     OwnerHasControl,
     /// The task's browser ended under the call (its task closed, sh1ft quits, Chromium died).
     BrowserClosed,
+    /// A reference no element of the page carries any more: the detail is a new snapshot.
+    StaleRef,
+    /// No element matches the target.
+    NoMatch,
+    /// Several elements match the target: the detail lists them.
+    StrictMode,
+    /// The page's script threw.
+    EvalError,
+    /// `request <n>` names a request the task's log does not keep.
+    UnknownRequest,
+    /// The task has no browser to read the console or the requests of.
+    NoBrowser,
     Internal,
 }
 
@@ -318,6 +377,57 @@ pub struct BrowserResult {
     /// How many more were dismissed beyond those.
     #[serde(default)]
     pub more_dialogs: usize,
+    /// What the command printed of the page (a snapshot, a log, a value), already cut.
+    #[serde(default)]
+    pub text: Option<String>,
+    /// What went wrong in the page since the task's previous command.
+    #[serde(default)]
+    pub new: BugCounts,
+}
+
+/// The bugs a task's page had since its previous browser command, whichever pane sent it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct BugCounts {
+    pub console_errors: u32,
+    pub console_warnings: u32,
+    pub exceptions: u32,
+    pub failed_requests: u32,
+    pub dialogs: u32,
+}
+
+impl BugCounts {
+    /// `New since last command: 1 console error, 1 failed request (run sh1ft browser console,
+    /// requests)`, naming the commands that show them; `None` when nothing is new. Dialogs are
+    /// left out: an answer already names each one (`Dialog dismissed:`), and one a failure
+    /// meets waits for the next answer that does.
+    pub fn line(&self) -> Option<String> {
+        let counts = [
+            (self.console_errors, "console error", "console errors"),
+            (self.console_warnings, "console warning", "console warnings"),
+            (self.exceptions, "uncaught exception", "uncaught exceptions"),
+            (self.failed_requests, "failed request", "failed requests"),
+        ];
+        let said: Vec<String> = counts
+            .iter()
+            .filter(|(n, _, _)| *n > 0)
+            .map(|&(n, one, many)| format!("{n} {}", if n == 1 { one } else { many }))
+            .collect();
+        if said.is_empty() {
+            return None;
+        }
+        let console = self.console_errors + self.console_warnings + self.exceptions > 0;
+        let run: Vec<&str> = [(console, "console"), (self.failed_requests > 0, "requests")]
+            .into_iter()
+            .filter_map(|(shown, command)| shown.then_some(command))
+            .collect();
+        let hint = if run.is_empty() {
+            String::new()
+        } else {
+            format!(" (run sh1ft browser {})", run.join(", "))
+        };
+        Some(format!("New since last command: {}{hint}", said.join(", ")))
+    }
 }
 
 #[cfg(test)]
@@ -499,15 +609,17 @@ mod tests {
             BrowserCommand::Screenshot {
                 full_page: true,
                 filename: Some("/r/shot.png".into()),
+                target: None,
             },
-            r#""command":"screenshot","full_page":true,"filename":"/r/shot.png","#,
+            r#""command":"screenshot","full_page":true,"filename":"/r/shot.png","target":null,"#,
         );
         browser_round_trip(
             BrowserCommand::Screenshot {
                 full_page: false,
                 filename: None,
+                target: None,
             },
-            r#""command":"screenshot","full_page":false,"filename":null,"#,
+            r#""command":"screenshot","full_page":false,"filename":null,"target":null,"#,
         );
         browser_round_trip(
             BrowserCommand::Resize {
@@ -536,14 +648,219 @@ mod tests {
             restarted: true,
             dismissed_dialogs: vec!["Bienvenue".into()],
             more_dialogs: 0,
+            text: None,
+            new: BugCounts::default(),
         };
-        let json = r#"{"url":"http://localhost:3000/","title":"Brumelonde","file":"/r/screenshot-1.png","restarted":true,"dismissed_dialogs":["Bienvenue"],"more_dialogs":0}"#;
+        let json = r#"{"url":"http://localhost:3000/","title":"Brumelonde","file":"/r/screenshot-1.png","restarted":true,"dismissed_dialogs":["Bienvenue"],"more_dialogs":0,"text":null,"new":{"console_errors":0,"console_warnings":0,"exceptions":0,"failed_requests":0,"dialogs":0}}"#;
         assert_eq!(serde_json::to_string(&result).unwrap(), json);
         assert_eq!(serde_json::from_str::<BrowserResult>(json).unwrap(), result);
         let bare = r#"{"url":"u","title":"t","file":null,"restarted":false}"#;
         let bare = serde_json::from_str::<BrowserResult>(bare).unwrap();
         assert!(bare.dismissed_dialogs.is_empty());
         assert_eq!(bare.more_dialogs, 0);
+        assert_eq!(bare.text, None);
+        assert_eq!(bare.new, BugCounts::default());
+    }
+
+    #[test]
+    fn the_bug_line_reads_as_the_spec_shows() {
+        assert_eq!(BugCounts::default().line(), None);
+        let spec = BugCounts {
+            console_errors: 1,
+            failed_requests: 1,
+            ..BugCounts::default()
+        };
+        assert_eq!(
+            spec.line().as_deref(),
+            Some(
+                "New since last command: 1 console error, 1 failed request \
+                 (run sh1ft browser console, requests)"
+            )
+        );
+        let many = BugCounts {
+            console_errors: 2,
+            console_warnings: 3,
+            exceptions: 2,
+            failed_requests: 0,
+            dialogs: 2,
+        };
+        assert_eq!(
+            many.line().as_deref(),
+            Some(
+                "New since last command: 2 console errors, 3 console warnings, \
+                 2 uncaught exceptions (run sh1ft browser console)"
+            )
+        );
+        let one_of_each = BugCounts {
+            console_errors: 0,
+            console_warnings: 1,
+            exceptions: 1,
+            failed_requests: 2,
+            dialogs: 1,
+        };
+        assert_eq!(
+            one_of_each.line().as_deref(),
+            Some(
+                "New since last command: 1 console warning, 1 uncaught exception, \
+                 2 failed requests (run sh1ft browser console, requests)"
+            )
+        );
+        let requests_only = BugCounts {
+            failed_requests: 1,
+            ..BugCounts::default()
+        };
+        assert!(
+            requests_only
+                .line()
+                .is_some_and(|l| l.ends_with("(run sh1ft browser requests)"))
+        );
+        let dialogs_only = BugCounts {
+            dialogs: 1,
+            ..BugCounts::default()
+        };
+        assert_eq!(dialogs_only.line(), None, "each is said on its own line");
+    }
+
+    #[test]
+    fn step_2_commands_round_trip() {
+        browser_round_trip(
+            BrowserCommand::Snapshot {
+                target: Some("e5".into()),
+                depth: Some(3),
+                filename: Some("/r/page.yml".into()),
+            },
+            r#""command":"snapshot","target":"e5","depth":3,"filename":"/r/page.yml","#,
+        );
+        browser_round_trip(
+            BrowserCommand::Snapshot {
+                target: None,
+                depth: None,
+                filename: None,
+            },
+            r#""command":"snapshot","target":null,"depth":null,"filename":null,"#,
+        );
+        browser_round_trip(
+            BrowserCommand::Find {
+                text: "Réserver".into(),
+            },
+            r#""command":"find","text":"Réserver","#,
+        );
+        browser_round_trip(
+            BrowserCommand::Console {
+                level: Some("error".into()),
+                all: true,
+                clear: false,
+            },
+            r#""command":"console","level":"error","all":true,"clear":false,"#,
+        );
+        browser_round_trip(
+            BrowserCommand::Requests {
+                filter: Some("/api/".into()),
+                static_too: true,
+                all: false,
+                clear: true,
+            },
+            r#""command":"requests","filter":"/api/","static_too":true,"all":false,"clear":true,"#,
+        );
+        browser_round_trip(
+            BrowserCommand::Request { n: 12 },
+            r#""command":"request","n":12,"#,
+        );
+        browser_round_trip(
+            BrowserCommand::Eval {
+                js: "document.title".into(),
+                target: Some("getByRole('button')".into()),
+            },
+            r#""command":"eval","js":"document.title","target":"getByRole('button')","#,
+        );
+        browser_round_trip(
+            BrowserCommand::Screenshot {
+                full_page: false,
+                filename: None,
+                target: Some("f1e4".into()),
+            },
+            r#""command":"screenshot","full_page":false,"filename":null,"target":"f1e4","#,
+        );
+    }
+
+    /// A step 1 command line, without `target`, still reads.
+    #[test]
+    fn a_screenshot_without_target_still_parses() {
+        let old = r#"{"version":1,"token":"t","method":"browser","params":{"command":"screenshot","full_page":true,"filename":null,"intent":null,"timeout_ms":null}}"#;
+        let request: Request = serde_json::from_str(old).unwrap();
+        assert_eq!(
+            request.call,
+            Call::Browser {
+                command: BrowserCommand::Screenshot {
+                    full_page: true,
+                    filename: None,
+                    target: None,
+                },
+                intent: None,
+                timeout_ms: None,
+            }
+        );
+    }
+
+    #[test]
+    fn step_2_codes_are_snake_case() {
+        let codes = [
+            (ErrorCode::StaleRef, "stale_ref"),
+            (ErrorCode::NoMatch, "no_match"),
+            (ErrorCode::StrictMode, "strict_mode"),
+            (ErrorCode::EvalError, "eval_error"),
+            (ErrorCode::UnknownRequest, "unknown_request"),
+            (ErrorCode::NoBrowser, "no_browser"),
+        ];
+        for (code, name) in codes {
+            assert_eq!(serde_json::to_string(&code).unwrap(), format!("\"{name}\""));
+        }
+    }
+
+    #[test]
+    fn an_error_detail_is_optional() {
+        let bare: ApiError =
+            serde_json::from_str(r#"{"code":"stale_ref","message":"e5 is gone"}"#).unwrap();
+        assert_eq!(bare.detail, None);
+        let full = ApiError {
+            code: ErrorCode::StrictMode,
+            message: "getByRole('button') matches 2 elements".into(),
+            detail: Some("1) <button>Réserver</button>".into()),
+        };
+        let json = serde_json::to_string(&full).unwrap();
+        assert_eq!(
+            json,
+            r#"{"code":"strict_mode","message":"getByRole('button') matches 2 elements","detail":"1) <button>Réserver</button>"}"#
+        );
+        assert_eq!(serde_json::from_str::<ApiError>(&json).unwrap(), full);
+    }
+
+    #[test]
+    fn a_browser_result_carries_text_and_counts() {
+        let result = BrowserResult {
+            url: "http://localhost:3000/".into(),
+            title: "Brumelonde".into(),
+            file: None,
+            restarted: false,
+            dismissed_dialogs: Vec::new(),
+            more_dialogs: 0,
+            text: Some("- heading \"Brumelonde\" [ref=e1]".into()),
+            new: BugCounts {
+                failed_requests: 1,
+                ..BugCounts::default()
+            },
+        };
+        let json = serde_json::to_value(&result).unwrap();
+        assert_eq!(json["text"], "- heading \"Brumelonde\" [ref=e1]");
+        assert_eq!(
+            json["new"],
+            serde_json::json!({"console_errors": 0, "console_warnings": 0, "exceptions": 0,
+                "failed_requests": 1, "dialogs": 0})
+        );
+        assert_eq!(
+            serde_json::from_value::<BrowserResult>(json).unwrap(),
+            result
+        );
     }
 
     /// `goto` and `open` retry a refused connection for 30 s before their own timeout; `close`

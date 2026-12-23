@@ -72,19 +72,29 @@ const THUMB_HOVER_MAX: usize = 120;
 
 /// What a task's row shows of its browser while an agent drives it: the page after the latest
 /// agent gesture (`T`, an image in the app), and that gesture's intent (else its words), on
-/// hover.
+/// hover; then the page's bugs since its last navigation.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct BrowserMark<T> {
     pub thumbnail: T,
     pub hover: String,
+    pub bugs: u32,
 }
 
-/// The mark of a browser that `lives`, with its latest `thumbnail` and its history (oldest
-/// first); `None` while idle: stopped, never driven by an agent, or not captured yet.
+impl<T> BrowserMark<T> {
+    /// `● 2` after the thumbnail; nothing without bugs.
+    pub fn dot(&self) -> Option<String> {
+        (self.bugs > 0).then(|| format!("● {}", self.bugs))
+    }
+}
+
+/// The mark of a browser that `lives`, with its latest `thumbnail`, its history (oldest first)
+/// and its page's `bugs`; `None` while idle: stopped, never driven by an agent, or not
+/// captured yet.
 pub(crate) fn browser_mark<'g, T>(
     lives: bool,
     thumbnail: Option<T>,
     history: impl DoubleEndedIterator<Item = &'g Gesture>,
+    bugs: u32,
 ) -> Option<BrowserMark<T>> {
     let mut agents = history.rev().filter(|g| g.agent.is_some());
     let latest = agents.next().filter(|_| lives)?;
@@ -96,6 +106,7 @@ pub(crate) fn browser_mark<'g, T>(
     Some(BrowserMark {
         thumbnail: thumbnail?,
         hover: said.unwrap_or_else(|| plain(&latest.words, THUMB_HOVER_MAX)),
+        bugs,
     })
 }
 
@@ -907,10 +918,11 @@ fn agent_tile(row: &TaskRow, c: &Chrome) -> AnyElement {
         .into_any_element()
 }
 
-/// The browser's thumbnail, at the end of its line; its intent on hover.
+/// The browser's thumbnail, at the end of its line, its intent on hover; then its page's bug
+/// count, when there is one.
 fn browser_thumb(id: u64, mark: &BrowserMark<Arc<RenderImage>>, c: &Chrome) -> AnyElement {
     let hover = SharedString::from(mark.hover.clone());
-    div()
+    let thumb = div()
         .id(("browser-thumb", id))
         .debug_selector(move || format!("browser-thumb-{id}"))
         .flex_none()
@@ -925,6 +937,24 @@ fn browser_thumb(id: u64, mark: &BrowserMark<Arc<RenderImage>>, c: &Chrome) -> A
             img(ImageSource::Render(mark.thumbnail.clone()))
                 .size_full()
                 .object_fit(ObjectFit::Cover),
+        );
+    let Some(dot) = mark.dot() else {
+        return thumb.into_any_element();
+    };
+    div()
+        .flex_none()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(WORD_GAP))
+        .child(thumb)
+        .child(
+            div()
+                .debug_selector(move || format!("browser-bugs-{id}"))
+                .flex_none()
+                .text_size(px(theme::TEXT_XS))
+                .text_color(c.danger)
+                .child(dot),
         )
         .into_any_element()
 }
@@ -1421,6 +1451,7 @@ mod tests {
             intent: intent.map(str::to_owned),
             at: std::time::Instant::now(),
             result: GestureResult::Done,
+            bugs: 0,
         }
     }
 
@@ -1435,16 +1466,17 @@ mod tests {
             gesture(None, "reload", None),
         ];
         assert_eq!(
-            browser_mark(true, Some("thumb"), history.iter()),
+            browser_mark(true, Some("thumb"), history.iter(), 0),
             Some(BrowserMark {
                 thumbnail: "thumb",
                 hover: "Ouvre la page de connexion".into(),
+                bugs: 0,
             }),
             "the latest agent gesture's intent, on one line"
         );
         let plain = [gesture(Some("t1"), "goto /\u{202e}login", None)];
         assert_eq!(
-            browser_mark(true, Some(1), plain.iter()).map(|m| m.hover),
+            browser_mark(true, Some(1), plain.iter(), 0).map(|m| m.hover),
             Some("goto /login".into()),
             "without an intent, its words"
         );
@@ -1453,17 +1485,41 @@ mod tests {
     #[test]
     fn an_idle_browser_adds_nothing() {
         let driven = [gesture(Some("t1"), "goto /", None)];
-        assert_eq!(browser_mark(false, Some(1), driven.iter()), None, "stopped");
+        assert_eq!(
+            browser_mark(false, Some(1), driven.iter(), 0),
+            None,
+            "stopped"
+        );
         let owner = [gesture(None, "goto /", None)];
         assert_eq!(
-            browser_mark(true, Some(1), owner.iter()),
+            browser_mark(true, Some(1), owner.iter(), 0),
             None,
             "no agent drove it"
         );
         assert_eq!(
-            browser_mark::<u8>(true, None, driven.iter()),
+            browser_mark::<u8>(true, None, driven.iter(), 0),
             None,
             "not captured yet"
+        );
+    }
+
+    #[test]
+    fn the_sidebar_shows_page_bugs_after_the_thumbnail() {
+        let driven = [gesture(Some("t1"), "goto /", None)];
+        let mark = browser_mark(true, Some(1), driven.iter(), 2).unwrap();
+        assert_eq!(mark.bugs, 2);
+        assert_eq!(mark.dot().as_deref(), Some("● 2"));
+    }
+
+    #[test]
+    fn no_bugs_no_dot() {
+        let driven = [gesture(Some("t1"), "goto /", None)];
+        let mark = browser_mark(true, Some(1), driven.iter(), 0).unwrap();
+        assert_eq!(mark.dot(), None);
+        assert_eq!(
+            browser_mark(false, Some(1), driven.iter(), 3),
+            None,
+            "a stopped browser shows neither thumbnail nor count"
         );
     }
 }

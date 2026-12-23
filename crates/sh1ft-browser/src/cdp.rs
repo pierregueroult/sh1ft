@@ -25,18 +25,44 @@ const KEPT_CAPACITY: usize = 1024 * 1024;
 const MESSAGE_LIMIT: usize = 256 * 1024 * 1024;
 
 /// Events delivered without loss, the ones a wait or an answer depends on. Every other method,
-/// unknown ones included, is noise: bounded, dropped and counted.
-const LIFECYCLE: [&str; 9] = [
+/// unknown ones included, is noise unless recorded: bounded, dropped and counted.
+const LIFECYCLE: [&str; 12] = [
     "Page.loadEventFired",
     "Page.frameNavigated",
     "Page.navigatedWithinDocument",
     "Page.lifecycleEvent",
     "Page.javascriptDialogOpening",
     "Page.javascriptDialogClosed",
+    "Runtime.executionContextCreated",
+    "Runtime.executionContextDestroyed",
+    "Runtime.executionContextsCleared",
     "Security.certificateError",
     "Target.",
     "Inspector.",
 ];
+
+/// Events the reader hands to the `Recorder` itself, in order and without loss: the task's
+/// console and requests.
+const RECORD: [&str; 9] = [
+    "Runtime.consoleAPICalled",
+    "Runtime.exceptionThrown",
+    "Log.entryAdded",
+    "Network.requestWillBeSent",
+    "Network.requestWillBeSentExtraInfo",
+    "Network.responseReceived",
+    "Network.responseReceivedExtraInfo",
+    "Network.loadingFinished",
+    "Network.loadingFailed",
+];
+
+/// Both recorded, as the navigation mark in order with the console, and lifecycle.
+const MARK: &str = "Page.frameNavigated";
+
+/// Where the reader writes the events of `RECORD` and `MARK`. Called on the reader's task for
+/// each one, in order: it must return at once, never wait on a lock held across I/O.
+pub trait Recorder: Send + Sync {
+    fn record(&self, event: &Event);
+}
 
 /// One CDP event; `session` is the flat session id, `None` for the browser itself.
 #[derive(Debug, Clone, PartialEq)]
@@ -81,26 +107,32 @@ pub struct Cdp {
 }
 
 impl Cdp {
-    /// Starts Chromium on the pipe; the child is killed when dropped.
-    pub fn launch(exe: &Path, profile: &Path) -> Result<(Cdp, smol::process::Child), BrowserError> {
+    /// Starts Chromium on the pipe; the child is killed when dropped. The page's console and
+    /// requests go to `recorder`.
+    pub fn launch(
+        exe: &Path,
+        profile: &Path,
+        recorder: Arc<dyn Recorder>,
+    ) -> Result<(Cdp, smol::process::Child), BrowserError> {
         let (child, reader, writer) = launch::spawn(exe, profile)?;
         let io = |e: std::io::Error| BrowserError::Launch(e.to_string());
         let cdp = Cdp::over(
             Async::new(reader).map_err(io)?,
             Async::new(writer).map_err(io)?,
+            recorder,
         );
         Ok((cdp, child))
     }
 
-    fn over<R, W>(reader: R, writer: W) -> Cdp
+    fn over<R, W>(reader: R, writer: W, recorder: Arc<dyn Recorder>) -> Cdp
     where
         R: AsyncRead + Unpin + Send + 'static,
         W: AsyncWrite + Unpin + Send + 'static,
     {
-        Cdp::over_limited(reader, writer, MESSAGE_LIMIT)
+        Cdp::over_limited(reader, writer, MESSAGE_LIMIT, recorder)
     }
 
-    fn over_limited<R, W>(reader: R, writer: W, limit: usize) -> Cdp
+    fn over_limited<R, W>(reader: R, writer: W, limit: usize, recorder: Arc<dyn Recorder>) -> Cdp
     where
         R: AsyncRead + Unpin + Send + 'static,
         W: AsyncWrite + Unpin + Send + 'static,
@@ -122,6 +154,7 @@ impl Cdp {
             noise: noise_tx,
             frame_tx,
             frame_rx: frames.clone(),
+            recorder,
         };
         Cdp {
             shared,
@@ -291,6 +324,9 @@ struct ProtocolError {
 
 enum Route {
     Lifecycle,
+    Record,
+    /// Recorded, then sent as a lifecycle event.
+    RecordAndLifecycle,
     Noise,
     Frame,
 }
@@ -306,11 +342,47 @@ fn route(method: &str) -> Route {
     });
     if method == "Page.screencastFrame" {
         Route::Frame
+    } else if method == MARK {
+        Route::RecordAndLifecycle
     } else if lifecycle {
         Route::Lifecycle
+    } else if RECORD.contains(&method) {
+        Route::Record
     } else {
         Route::Noise
     }
+}
+
+/// The `id` of a message, read without parsing the rest: the number after the key `id` of the
+/// top-level object, whatever its depth below.
+fn reply_id(bytes: &[u8]) -> Option<u64> {
+    let mut depth = 0usize;
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => {
+                let start = i + 1;
+                i = start;
+                while *bytes.get(i)? != b'"' {
+                    i += if bytes[i] == b'\\' { 2 } else { 1 };
+                }
+                let key = &bytes[start..i];
+                i += 1;
+                let after = bytes[i..].trim_ascii_start();
+                if let (1, b"id", Some(value)) = (depth, key, after.strip_prefix(b":")) {
+                    let value = value.trim_ascii_start();
+                    let end = value.iter().position(|b| !b.is_ascii_digit())?;
+                    return std::str::from_utf8(&value[..end]).ok()?.parse().ok();
+                }
+                continue;
+            }
+            b'{' | b'[' => depth += 1,
+            b'}' | b']' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        i += 1;
+    }
+    None
 }
 
 /// The reader's side: delivers replies and events and never waits on anyone.
@@ -321,12 +393,22 @@ struct Router {
     noise: Sender<Event>,
     frame_tx: Sender<Event>,
     frame_rx: Receiver<Event>,
+    recorder: Arc<dyn Recorder>,
 }
 
 impl Router {
     fn dispatch(&self, bytes: &[u8]) {
-        let Ok(message) = serde_json::from_slice::<Incoming>(bytes) else {
-            return;
+        let message = match serde_json::from_slice::<Incoming>(bytes) {
+            Ok(message) => message,
+            Err(error) => {
+                // A reply serde_json cannot read (deeper than its 128 levels) still ends its
+                // call, which would otherwise wait for its whole timeout.
+                if let Some(id) = reply_id(bytes) {
+                    let message = format!("the browser's reply could not be read: {error}");
+                    self.reply(id, None, Some(ProtocolError { code: 0, message }));
+                }
+                return;
+            }
         };
         if let Some(id) = message.id {
             self.reply(id, message.result, message.error);
@@ -341,9 +423,11 @@ impl Router {
             params: message.params.unwrap_or(Value::Null),
         };
         match route(&event.method) {
-            Route::Lifecycle => {
-                // Unbounded: fails only once every receiver is gone, and then nobody listens.
-                let _ = self.events.try_send(event);
+            Route::Lifecycle => self.lifecycle(event),
+            Route::Record => self.recorder.record(&event),
+            Route::RecordAndLifecycle => {
+                self.recorder.record(&event);
+                self.lifecycle(event);
             }
             Route::Noise => {
                 if let Err(TrySendError::Full(_)) = self.noise.try_send(event) {
@@ -352,6 +436,11 @@ impl Router {
             }
             Route::Frame => self.offer_frame(event),
         }
+    }
+
+    fn lifecycle(&self, event: Event) {
+        // Unbounded: fails only once every receiver is gone, and then nobody listens.
+        let _ = self.events.try_send(event);
     }
 
     fn reply(&self, id: u64, result: Option<Value>, error: Option<ProtocolError>) {
@@ -522,11 +611,22 @@ pub(crate) mod fake {
         }
     }
 
+    /// Records nothing.
+    pub(crate) struct NoRecord;
+
+    impl Recorder for NoRecord {
+        fn record(&self, _event: &Event) {}
+    }
+
     pub(crate) fn connected() -> (Cdp, Peer) {
+        connected_recording(Arc::new(NoRecord))
+    }
+
+    pub(crate) fn connected_recording(recorder: Arc<dyn Recorder>) -> (Cdp, Peer) {
         let (ours, theirs) = UnixStream::pair().expect("pair");
         let reader = Async::new(ours.try_clone().expect("clone")).expect("async");
         let writer = Async::new(ours).expect("async");
-        (Cdp::over(reader, writer), Peer::over(theirs))
+        (Cdp::over(reader, writer, recorder), Peer::over(theirs))
     }
 
     pub(crate) async fn within<T>(future: impl Future<Output = T>) -> T {
@@ -540,7 +640,7 @@ pub(crate) mod fake {
 
 #[cfg(test)]
 mod tests {
-    use super::fake::{Peer, connected, within};
+    use super::fake::{Peer, connected, connected_recording, within};
     use super::*;
     use serde_json::json;
     use smol::Async;
@@ -592,7 +692,12 @@ mod tests {
         smol::block_on(within(async {
             let (ours, theirs) = UnixStream::pair().expect("pair");
             let reader = Async::new(ours.try_clone().expect("clone")).expect("async");
-            let cdp = Cdp::over_limited(reader, Async::new(ours).expect("async"), 64);
+            let cdp = Cdp::over_limited(
+                reader,
+                Async::new(ours).expect("async"),
+                64,
+                Arc::new(super::fake::NoRecord),
+            );
             let mut peer = Peer::over(theirs);
             let events = cdp.events();
             let call = smol::spawn(cdp.call(None, "Page.captureScreenshot", json!({})));
@@ -658,6 +763,38 @@ mod tests {
     }
 
     #[test]
+    fn a_reply_too_deep_to_read_still_ends_its_call() {
+        smol::block_on(within(async {
+            let (cdp, mut peer) = connected();
+            let call = smol::spawn(cdp.call(None, "Runtime.evaluate", json!({})));
+            let command = peer.command().await;
+            let mut deep = json!("Niveau 200");
+            for _ in 0..200 {
+                deep = json!({"children": [deep]});
+            }
+            peer.send(json!({"id": command["id"], "result": {"result": {"value": deep}}}))
+                .await;
+            let Err(BrowserError::Protocol { message, .. }) = call.await else {
+                panic!("an error expected");
+            };
+            assert!(message.contains("recursion limit"), "{message}");
+        }));
+    }
+
+    #[test]
+    fn the_id_is_read_at_the_top_level_only() {
+        assert_eq!(reply_id(br#"{"id":42,"result":{}}"#), Some(42));
+        assert_eq!(
+            reply_id(br#"{ "result": {"id": 7, "a": "\"id\":9"}, "id" : 12 }"#),
+            Some(12)
+        );
+        assert_eq!(reply_id(br#"{"method":"A.b","params":{"id":3}}"#), None);
+        assert_eq!(reply_id(br#"{"sessionId":"id","id":5}"#), Some(5));
+        assert_eq!(reply_id(br#"{"id":"#), None);
+        assert_eq!(reply_id(br#"{"unterminated"#), None);
+    }
+
+    #[test]
     fn a_closed_pipe_fails_every_pending_call() {
         smol::block_on(within(async {
             let (cdp, mut peer) = connected();
@@ -694,7 +831,8 @@ mod tests {
     #[test]
     fn events_take_their_route() {
         smol::block_on(within(async {
-            let (cdp, mut peer) = connected();
+            let recorder = Arc::new(Kept::default());
+            let (cdp, mut peer) = connected_recording(recorder.clone());
             for method in [
                 "Target.attachedToTarget",
                 "Runtime.consoleAPICalled",
@@ -705,13 +843,26 @@ mod tests {
                 "Brumelonde.unknownEvent",
                 "Page.frameResized",
                 "Page.javascriptDialogOpening",
+                "Runtime.executionContextCreated",
+                "Runtime.exceptionThrown",
+                "Runtime.executionContextDestroyed",
+                "Network.requestWillBeSentExtraInfo",
+                "Runtime.executionContextsCleared",
+                "Network.responseReceived",
+                "Page.frameRequestedNavigation",
+                "Network.responseReceivedExtraInfo",
+                "Page.frameDetached",
+                "Network.loadingFinished",
+                "Network.dataReceived",
+                "Network.loadingFailed",
+                "Runtime.bindingCalled",
             ] {
                 peer.send(json!({"method": method, "params": {}, "sessionId": "S1"}))
                     .await;
             }
             let events = cdp.events();
             let mut lifecycle = Vec::new();
-            for _ in 0..4 {
+            for _ in 0..7 {
                 lifecycle.push(events.recv().await.expect("event").method);
             }
             assert_eq!(
@@ -720,23 +871,42 @@ mod tests {
                     "Target.attachedToTarget",
                     "Page.loadEventFired",
                     "Security.certificateError",
-                    "Page.javascriptDialogOpening"
+                    "Page.javascriptDialogOpening",
+                    "Runtime.executionContextCreated",
+                    "Runtime.executionContextDestroyed",
+                    "Runtime.executionContextsCleared",
                 ]
             );
             assert!(events.is_empty());
             let noise = cdp.noise();
             let mut page = Vec::new();
-            for _ in 0..5 {
+            for _ in 0..6 {
                 page.push(noise.recv().await.expect("noise").method);
             }
             assert_eq!(
                 page,
                 [
+                    "Brumelonde.unknownEvent",
+                    "Page.frameResized",
+                    "Page.frameRequestedNavigation",
+                    "Page.frameDetached",
+                    "Network.dataReceived",
+                    "Runtime.bindingCalled",
+                ]
+            );
+            assert!(noise.is_empty());
+            assert_eq!(
+                recorder.methods(),
+                [
                     "Runtime.consoleAPICalled",
                     "Log.entryAdded",
                     "Network.requestWillBeSent",
-                    "Brumelonde.unknownEvent",
-                    "Page.frameResized"
+                    "Runtime.exceptionThrown",
+                    "Network.requestWillBeSentExtraInfo",
+                    "Network.responseReceived",
+                    "Network.responseReceivedExtraInfo",
+                    "Network.loadingFinished",
+                    "Network.loadingFailed",
                 ]
             );
         }));
@@ -747,7 +917,7 @@ mod tests {
         smol::block_on(within(async {
             let (cdp, mut peer) = connected();
             for _ in 0..1030 {
-                peer.send(json!({"method": "Log.entryAdded", "params": {}}))
+                peer.send(json!({"method": "Network.dataReceived", "params": {}}))
                     .await;
             }
             peer.send(json!({"method": "Page.loadEventFired", "params": {}}))
@@ -805,7 +975,7 @@ mod tests {
         smol::block_on(within(async {
             let (cdp, mut peer) = connected();
             for _ in 0..(NOISE_CAPACITY + 10) {
-                peer.send(json!({"method": "Network.requestWillBeSent", "params": {}}))
+                peer.send(json!({"method": "Network.dataReceived", "params": {}}))
                     .await;
             }
             peer.send(json!({
@@ -851,7 +1021,7 @@ mod tests {
             let _noise = cdp.noise();
             for _ in 0..5000 {
                 peer.send(
-                    json!({"method": "Runtime.consoleAPICalled", "params": {}, "sessionId": "S1"}),
+                    json!({"method": "Network.dataReceived", "params": {}, "sessionId": "S1"}),
                 )
                 .await;
             }
@@ -870,7 +1040,7 @@ mod tests {
             let (cdp, mut peer) = connected();
             for _ in 0..5000 {
                 peer.send(
-                    json!({"method": "Runtime.consoleAPICalled", "params": {}, "sessionId": "S1"}),
+                    json!({"method": "Network.dataReceived", "params": {}, "sessionId": "S1"}),
                 )
                 .await;
             }
@@ -929,6 +1099,82 @@ mod tests {
             assert_eq!(ack["method"], "Page.screencastFrameAck");
             assert_eq!(ack["params"], json!({"sessionId": 4}));
             assert_eq!(ack["sessionId"], "S1");
+        }));
+    }
+
+    /// Records each event's method, in the reader's order.
+    #[derive(Default)]
+    struct Kept(Mutex<Vec<String>>);
+
+    impl Kept {
+        fn methods(&self) -> Vec<String> {
+            self.0.lock().expect("kept").clone()
+        }
+    }
+
+    impl Recorder for Kept {
+        fn record(&self, event: &Event) {
+            self.0.lock().expect("kept").push(event.method.clone());
+        }
+    }
+
+    /// Nobody reads the noise and the recorder is called by the reader itself: nothing is lost.
+    #[test]
+    fn record_events_reach_the_recorder_without_loss() {
+        smol::block_on(within(async {
+            let recorder = Arc::new(Kept::default());
+            let (cdp, mut peer) = connected_recording(recorder.clone());
+            for _ in 0..5000 {
+                peer.send(
+                    json!({"method": "Runtime.consoleAPICalled", "params": {}, "sessionId": "S1"}),
+                )
+                .await;
+            }
+            let call = smol::spawn(cdp.call(None, "Browser.getVersion", json!({})));
+            let command = peer.command().await;
+            peer.send(json!({"id": command["id"], "result": {"product": "Brumelonde"}}))
+                .await;
+            assert_eq!(call.await, Ok(json!({"product": "Brumelonde"})));
+            // The reply came after the 5,000 events on the pipe: they were all dispatched.
+            assert_eq!(recorder.methods().len(), 5000);
+            assert_eq!(cdp.dropped(), 0);
+            assert!(cdp.noise().is_empty());
+            assert!(cdp.events().is_empty());
+        }));
+    }
+
+    /// The navigation mark is in order with the console entries around it, and the pump gets it.
+    #[test]
+    fn a_main_frame_navigation_is_recorded_and_lifecycle() {
+        smol::block_on(within(async {
+            let recorder = Arc::new(Kept::default());
+            let (cdp, mut peer) = connected_recording(recorder.clone());
+            for method in [
+                "Runtime.consoleAPICalled",
+                "Page.frameNavigated",
+                "Log.entryAdded",
+            ] {
+                peer.send(
+                    json!({"method": method, "params": {"frame": {"id": "F1"}}, "sessionId": "S1"}),
+                )
+                .await;
+            }
+            let navigated = cdp.events().recv().await.expect("event");
+            assert_eq!(navigated.method, "Page.frameNavigated");
+            assert_eq!(navigated.params["frame"]["id"], "F1");
+            let call = smol::spawn(cdp.call(None, "Browser.getVersion", json!({})));
+            let command = peer.command().await;
+            peer.send(json!({"id": command["id"], "result": {}})).await;
+            call.await.expect("the reply");
+            assert_eq!(
+                recorder.methods(),
+                [
+                    "Runtime.consoleAPICalled",
+                    "Page.frameNavigated",
+                    "Log.entryAdded"
+                ]
+            );
+            assert!(cdp.noise().is_empty());
         }));
     }
 }

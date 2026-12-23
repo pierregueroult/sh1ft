@@ -3,8 +3,8 @@
 
 use serde::de::DeserializeOwned;
 use sh1ft_api::{
-    BrowserCommand, BrowserResult, ChildInfo, DiffGetResult, DiffShowResult, HelloResult, LsResult,
-    MrOpenResult, ReadResult, Response, RunResult, WaitReply,
+    BrowserCommand, BrowserResult, BugCounts, ChildInfo, DiffGetResult, DiffShowResult,
+    HelloResult, LsResult, MrOpenResult, ReadResult, Response, RunResult, WaitReply, text,
 };
 
 use crate::args::Command;
@@ -30,7 +30,11 @@ pub fn render(command: &Command, response: Response) -> Result<Printed, String> 
             .ok()
             .and_then(|v| v.as_str().map(str::to_owned))
             .unwrap_or_else(|| format!("{:?}", error.code));
-        return Err(format!("sh1ft: {} ({code})", printable(&error.message)));
+        let reason = format!("sh1ft: {} ({code})", printable(&error.message));
+        return Err(match error.detail {
+            Some(detail) => format!("{reason}\n{}", text::clean(detail.trim_end())),
+            None => reason,
+        });
     }
     let Some(result) = response.result else {
         return Err("sh1ft: the app answered without a result".to_owned());
@@ -67,8 +71,11 @@ fn text(command: &Command, result: serde_json::Value) -> Result<String, String> 
         | Command::Wait { json: true, .. }
         | Command::Send { json: true, .. }
         | Command::Interrupt { json: true, .. }
-        | Command::Stop { json: true, .. }
-        | Command::Browser { json: true, .. } => Ok(format!("{result}\n")),
+        | Command::Stop { json: true, .. } => Ok(format!("{result}\n")),
+        // Page text, with its invisible characters written as JSON escapes.
+        Command::Browser { json: true, .. } => {
+            Ok(format!("{}\n", text::escape_json(&result.to_string())))
+        }
         Command::Hello { json: false } => {
             let hello: HelloResult = read(result)?;
             Ok(format!(
@@ -117,21 +124,38 @@ fn text(command: &Command, result: serde_json::Value) -> Result<String, String> 
         Command::Browser {
             command: BrowserCommand::Close,
             ..
-        } => Ok("Browser closed\n".to_owned()),
+        } => {
+            // What the page did wrong since the previous command, said once, even on a close.
+            let new: BugCounts = match result.get("new") {
+                Some(new) => read(new.clone())?,
+                None => BugCounts::default(),
+            };
+            let line = new.line().map(|l| l + "\n").unwrap_or_default();
+            Ok(format!("Browser closed\n{line}"))
+        }
         Command::Browser { .. } => Ok(page(&read(result)?)),
         // A plain wait is [`render`]'s; `Help` and `Context` never reach the app.
         Command::Wait { .. } | Command::Help | Command::Context { .. } => Ok(String::new()),
     }
 }
 
-/// Where the page is, the file written, a restart, then the dialogs dismissed, a line each:
-/// the URL and the title come from the page, so they never shift or split a line.
+/// Where the page is, what the command read, the file written, a restart, the dialogs
+/// dismissed, then the bug line. Page text has its control and format characters written as
+/// escapes ([`text::clean`]); the URL, the title and the dialogs stay on their line.
 fn page(answer: &BrowserResult) -> String {
-    let mut out = format!(
-        "Page: {} - {}\n",
-        one_line(&answer.url),
-        one_line(&answer.title)
-    );
+    let mut out = String::new();
+    // A log reader of a browser that no longer runs has no page to name.
+    if !answer.url.is_empty() || !answer.title.is_empty() {
+        out.push_str(&format!(
+            "Page: {} - {}\n",
+            text::one_line(&answer.url),
+            text::one_line(&answer.title)
+        ));
+    }
+    if let Some(text) = answer.text.as_deref().filter(|t| !t.is_empty()) {
+        out.push_str(text::clean(text.trim_end_matches('\n')).as_ref());
+        out.push('\n');
+    }
     if let Some(file) = &answer.file {
         out.push_str(&format!("File: {}\n", one_line(&file.to_string_lossy())));
     }
@@ -139,10 +163,14 @@ fn page(answer: &BrowserResult) -> String {
         out.push_str("Browser restarted (cookies kept, tabs lost)\n");
     }
     for message in &answer.dismissed_dialogs {
-        out.push_str(&format!("Dialog dismissed: {}\n", one_line(message)));
+        out.push_str(&format!("Dialog dismissed: {}\n", text::one_line(message)));
     }
     if answer.more_dialogs > 0 {
         out.push_str(&format!("{} more dialogs dismissed\n", answer.more_dialogs));
+    }
+    if let Some(line) = answer.new.line() {
+        out.push_str(&line);
+        out.push('\n');
     }
     out
 }
@@ -474,6 +502,7 @@ mod tests {
             sh1ft_api::BrowserCommand::Screenshot {
                 full_page: false,
                 filename: None,
+                target: None,
             },
             false,
         );
@@ -500,6 +529,13 @@ mod tests {
             render(&close, ok(json!({}))).unwrap().text,
             "Browser closed\n"
         );
+        let said = json!({"url": "", "title": "", "file": null, "restarted": false,
+            "new": {"console_errors": 1, "console_warnings": 0, "exceptions": 0,
+                "failed_requests": 0, "dialogs": 0}});
+        assert_eq!(
+            render(&close, ok(said)).unwrap().text,
+            "Browser closed\nNew since last command: 1 console error (run sh1ft browser console)\n"
+        );
     }
 
     #[test]
@@ -522,9 +558,118 @@ mod tests {
             "more_dialogs": 2});
         assert_eq!(
             render(&reload, ok(answer)).unwrap().text,
-            "Page: http://x/ - T[2J evil\n\
+            "Page: http://x/ - T\\u{1b}[2J evil\n\
              Dialog dismissed: Bienvenue à l'hôtel\n\
              2 more dialogs dismissed\n"
+        );
+    }
+
+    #[test]
+    fn the_bug_line_follows_the_answer() {
+        let snapshot = browser(
+            sh1ft_api::BrowserCommand::Snapshot {
+                target: None,
+                depth: None,
+                filename: None,
+            },
+            false,
+        );
+        let answer = json!({"url": "http://localhost:3000/", "title": "Brumelonde",
+            "file": "/run/files/snapshot-r1.yml", "restarted": true,
+            "text": "- heading \"Brumelonde\" [level=1] [ref=e1]\n- button \"Réserver\" [ref=e2]",
+            "new": {"console_errors": 1, "console_warnings": 0, "exceptions": 0,
+                "failed_requests": 1, "dialogs": 0}});
+        assert_eq!(
+            render(&snapshot, ok(answer)).unwrap().text,
+            "Page: http://localhost:3000/ - Brumelonde\n\
+             - heading \"Brumelonde\" [level=1] [ref=e1]\n\
+             - button \"Réserver\" [ref=e2]\n\
+             File: /run/files/snapshot-r1.yml\n\
+             Browser restarted (cookies kept, tabs lost)\n\
+             New since last command: 1 console error, 1 failed request \
+             (run sh1ft browser console, requests)\n"
+        );
+        // A log reader with no live page has no page line.
+        let console = browser(
+            sh1ft_api::BrowserCommand::Console {
+                level: None,
+                all: false,
+                clear: false,
+            },
+            false,
+        );
+        let answer = json!({"url": "", "title": "", "file": null, "restarted": false,
+            "text": "[error] 14:03:12.408 Brumelonde"});
+        assert_eq!(
+            render(&console, ok(answer)).unwrap().text,
+            "[error] 14:03:12.408 Brumelonde\n"
+        );
+    }
+
+    #[test]
+    fn a_failure_prints_reason_then_detail() {
+        let mut response = Response::failure(ErrorCode::StaleRef, "e5 is not in the page any more");
+        if let Some(error) = response.error.as_mut() {
+            error.detail = Some(
+                "- button \"Réserver\" [ref=e9]\nNew since last command: 1 console error \
+                 (run sh1ft browser console)"
+                    .into(),
+            );
+        }
+        let reload = browser(sh1ft_api::BrowserCommand::Reload, false);
+        assert_eq!(
+            render(&reload, response),
+            Err("sh1ft: e5 is not in the page any more (stale_ref)\n\
+                 - button \"Réserver\" [ref=e9]\n\
+                 New since last command: 1 console error (run sh1ft browser console)"
+                .to_owned())
+        );
+        let mut raw = Response::failure(ErrorCode::StrictMode, "#a matches 2 elements");
+        if let Some(error) = raw.error.as_mut() {
+            error.detail = Some("1) <a>\u{202e}x</a>\u{1b}[2J".into());
+        }
+        let printed = render(&reload, raw).unwrap_err();
+        assert!(
+            printed.ends_with("1) <a>\\u{202e}x</a>\\u{1b}[2J"),
+            "{printed}"
+        );
+    }
+
+    #[test]
+    fn json_escapes_format_characters() {
+        let eval = browser(
+            sh1ft_api::BrowserCommand::Eval {
+                js: "document.title".into(),
+                target: None,
+            },
+            true,
+        );
+        let answer = json!({"url": "http://x/", "title": "a\u{202e}b\u{200b}", "file": null,
+            "restarted": false, "text": "\"\u{7}\u{e0001}\""});
+        let out = render(&eval, ok(answer.clone())).unwrap().text;
+        for raw in ['\u{202e}', '\u{200b}', '\u{7}', '\u{e0001}'] {
+            assert!(!out.contains(raw), "{raw:?} in {out}");
+        }
+        assert!(out.contains("\\u202e"), "{out}");
+        assert!(out.contains("\\udb40\\udc01"), "{out}");
+        assert!(out.ends_with('\n'));
+        let back: serde_json::Value = out.trim_end().parse().unwrap();
+        assert_eq!(back, answer, "the same value once read");
+    }
+
+    #[test]
+    fn a_title_with_a_bidi_override_is_cleaned() {
+        let reload = browser(sh1ft_api::BrowserCommand::Reload, false);
+        let answer = json!({"url": "http://localhost:3000/\u{202e}gpj.exe", "title":
+            "Hôtel\u{202e} Brumelonde\u{7}", "file": null, "restarted": false,
+            "dismissed_dialogs": ["\u{2066}Bienvenue"], "text": "- text: a\u{202d}b\n- text: c"});
+        let out = render(&reload, ok(answer)).unwrap().text;
+        assert_eq!(
+            out,
+            "Page: http://localhost:3000/\\u{202e}gpj.exe - Hôtel\\u{202e} Brumelonde\\u{7}\n\
+             - text: a\\u{202d}b\n\
+             - text: c\n\
+             Dialog dismissed: \\u{2066}Bienvenue\n"
         );
     }
 

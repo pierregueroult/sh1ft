@@ -1,6 +1,8 @@
 //! Launch failures, in a process of their own: fds 3 and 4 start free here, the case where a
 //! descriptor of the spawn's own exec-status pipe could land on them.
 
+mod support;
+
 use sh1ft_browser::{BrowserError, Cdp};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
@@ -17,7 +19,7 @@ fn a_chromium_that_cannot_run_is_a_launch_error() {
         .expect("0600");
     let missing = dir.join("missing");
     for exe in [&missing, &not_executable] {
-        match Cdp::launch(exe, &dir) {
+        match Cdp::launch(exe, &dir, support::no_record()) {
             Err(BrowserError::Launch(_)) => {}
             Err(other) => panic!("{}: {other}", exe.display()),
             Ok(_) => panic!("{} started", exe.display()),

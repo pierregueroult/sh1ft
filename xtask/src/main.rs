@@ -1,9 +1,10 @@
-//! Build tasks for sh1ft. Usage: `cargo xtask <core|chromium|bundle|dmg>`.
+//! Build tasks for sh1ft. Usage: `cargo xtask <core|chromium|playwright [--check]|bundle|dmg>`.
 
 mod bundle;
 mod chromium;
 mod core;
 mod dmg;
+mod playwright;
 mod zig;
 
 use std::path::PathBuf;
@@ -18,13 +19,18 @@ fn workspace_root() -> PathBuf {
 
 fn main() -> ExitCode {
     let root = workspace_root();
-    let task = std::env::args().nth(1);
-    let result = match task.as_deref() {
-        Some("core") => core::run(&root).map(|bin| println!("{}", bin.display())),
-        Some("chromium") => chromium::run(&root).map(|app| println!("{}", app.display())),
-        Some("bundle") => bundle::run(&root).map(|app| println!("{}", app.display())),
-        Some("dmg") => dmg::run(&root).map(|dmg| println!("{}", dmg.display())),
-        _ => Err("usage: cargo xtask core|chromium|bundle|dmg".to_owned()),
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let result = match args.as_slice() {
+        ["core"] => core::run(&root).map(|bin| println!("{}", bin.display())),
+        ["chromium"] => chromium::run(&root).map(|app| println!("{}", app.display())),
+        ["playwright"] => playwright::run(&root, false).map(|js| println!("{}", js.display())),
+        ["playwright", "--check"] => {
+            playwright::run(&root, true).map(|js| println!("{}", js.display()))
+        }
+        ["bundle"] => bundle::run(&root).map(|app| println!("{}", app.display())),
+        ["dmg"] => dmg::run(&root).map(|dmg| println!("{}", dmg.display())),
+        _ => Err("usage: cargo xtask core|chromium|playwright [--check]|bundle|dmg".to_owned()),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,

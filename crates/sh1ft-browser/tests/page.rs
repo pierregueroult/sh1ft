@@ -27,6 +27,9 @@ fn an_alert_during_load_is_dismissed_and_reported() {
         assert_eq!(info.title, "Brumelonde - alerte");
         let again = browser.page().info().await.expect("info");
         assert!(again.dismissed_dialogs.is_empty(), "reported once");
+        let new = browser.page().record().take_new();
+        assert_eq!(new.dialogs, 1, "counted in the bug line");
+        assert_eq!(browser.page().record().take_new().dialogs, 0);
         browser.close().await;
     });
 }
@@ -416,5 +419,152 @@ fn calls_after_close_answer_closed() {
             Err(BrowserError::Closed)
         );
         assert_eq!(browser.page().info().await, Err(BrowserError::Closed));
+    });
+}
+
+/// The colour at (`x`, `y`) of a PNG, decoded by Chromium itself (no image crate here).
+async fn colour_at(browser: &sh1ft_browser::Browser, png: &[u8], x: u32, y: u32) -> [u8; 3] {
+    let bytes: Vec<String> = png.iter().map(u8::to_string).collect();
+    let decode = format!(
+        "(async () => {{
+            const blob = new Blob([new Uint8Array([{}])], {{ type: 'image/png' }});
+            const image = await createImageBitmap(blob);
+            const canvas = new OffscreenCanvas(image.width, image.height);
+            const context = canvas.getContext('2d');
+            context.drawImage(image, 0, 0);
+            return [...context.getImageData({x}, {y}, 1, 1).data];
+        }})()",
+        bytes.join(",")
+    );
+    let reply = browser
+        .cdp()
+        .call(
+            Some(browser.page().session()),
+            "Runtime.evaluate",
+            json!({"expression": decode, "awaitPromise": true, "returnByValue": true}),
+        )
+        .await
+        .expect("decode the screenshot");
+    let channel = |at: usize| reply["result"]["value"][at].as_u64().expect("a channel") as u8;
+    [channel(0), channel(1), channel(2)]
+}
+
+/// `block.html`'s block is at its place in a plain screenshot: 200 CSS pixels square at
+/// (400, 300), so its middle at (1000, 800) at scale 2. A page drawn at another scale has it
+/// elsewhere, while the page still measures its own size.
+async fn assert_block_in_place(browser: &sh1ft_browser::Browser, server: &Server) {
+    let page = browser.page();
+    page.goto(&server.url("/block.html"), TIMEOUT)
+        .await
+        .expect("goto the block");
+    let shot = page.screenshot(false).await.expect("screenshot");
+    assert_eq!(png_size(&shot), (2560, 1600));
+    let inside = colour_at(browser, &shot, 1000, 800).await;
+    let near = inside
+        .iter()
+        .zip([0x1f, 0x6f, 0x8b])
+        .all(|(a, b)| a.abs_diff(b) <= 8);
+    assert!(
+        near,
+        "the block's middle is {inside:?}: the page is drawn at another scale"
+    );
+}
+
+/// A navigation that commits while a thumbnail is drawn makes Chromium drop the capture
+/// unanswered and lose the page's device metrics: the thumbnail ends at once, not at its
+/// timeout, and the page keeps its size.
+#[test]
+fn a_thumbnail_cut_by_a_goto_ends_at_once() {
+    let profile = Profile::new("thumbnail-goto");
+    let server = Server::start();
+    smol::block_on(async {
+        let browser = start(&profile).await;
+        let page = browser.page();
+        page.goto(&server.url("/app.html"), TIMEOUT)
+            .await
+            .expect("goto");
+        // The goto starts a few milliseconds into the capture.
+        for (round, delay) in [1, 5, 10].into_iter().enumerate() {
+            let target = if round % 2 == 0 {
+                "/solid.html"
+            } else {
+                "/app.html"
+            };
+            let navigate = async {
+                smol::Timer::after(Duration::from_millis(delay)).await;
+                page.goto(&server.url(target), TIMEOUT).await
+            };
+            let thumbnail = async {
+                let started = Instant::now();
+                let _ = page.thumbnail(100).await;
+                started.elapsed()
+            };
+            let (navigated, took) = smol::future::zip(navigate, thumbnail).await;
+            navigated.expect("goto during the thumbnail");
+            // Drawn, or cut short by the navigation: never left to its 2 s timeout.
+            assert!(took < Duration::from_secs(1), "round {round}: {took:?}");
+        }
+        assert_block_in_place(&browser, &server).await;
+        browser.close().await;
+    });
+}
+
+/// A navigation the page starts itself can still commit during a thumbnail: the page's
+/// device metrics are sent again after it, so later renders keep the page's size (without
+/// that, every render drew the page at the thumbnail's scale in a corner until the browser
+/// restarted).
+#[test]
+fn a_page_navigating_during_a_thumbnail_keeps_its_size() {
+    let profile = Profile::new("thumbnail-page-navigation");
+    let server = Server::start();
+    smol::block_on(async {
+        let browser = start(&profile).await;
+        let page = browser.page();
+        for delay in [5, 20, 40] {
+            page.goto(&server.url("/app.html"), TIMEOUT)
+                .await
+                .expect("goto");
+            let leave = format!("setTimeout(() => location.href = '/solid.html', {delay}); 0");
+            evaluate(&browser, &leave).await;
+            // Thumbnails back to back, so the page's navigation commits during one of them.
+            for _ in 0..4 {
+                let _ = page.thumbnail(100).await;
+            }
+        }
+        assert_block_in_place(&browser, &server).await;
+        browser.close().await;
+    });
+}
+
+/// A screenshot asked while a thumbnail is drawn waits for it and for the page's metrics to be
+/// put back: without that, it could be drawn at the thumbnail's scale in a corner.
+#[test]
+fn a_screenshot_during_a_thumbnail_shows_the_page_at_its_size() {
+    let profile = Profile::new("screenshot-during-thumbnail");
+    let server = Server::start();
+    smol::block_on(async {
+        let browser = start(&profile).await;
+        let page = browser.page();
+        page.goto(&server.url("/block.html"), TIMEOUT)
+            .await
+            .expect("goto the block");
+        for delay in [0, 1, 2, 4, 8] {
+            let thumbnail = page.thumbnail(100);
+            let screenshot = async {
+                smol::Timer::after(Duration::from_millis(delay)).await;
+                page.screenshot(false).await
+            };
+            let (thumbnail, shot) = smol::future::zip(thumbnail, screenshot).await;
+            thumbnail.expect("thumbnail");
+            let shot = shot.expect("screenshot");
+            assert_eq!(png_size(&shot), (2560, 1600));
+            let inside = colour_at(&browser, &shot, 1000, 800).await;
+            let near = inside
+                .iter()
+                .zip([0x1f, 0x6f, 0x8b])
+                .all(|(a, b)| a.abs_diff(b) <= 8);
+            assert!(near, "after {delay} ms, the block's middle is {inside:?}");
+        }
+        browser.close().await;
     });
 }

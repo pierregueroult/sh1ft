@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="fr">
+<head><meta charset="utf-8"><title>Brumelonde - Plan du site</title></head>
+<body>
+<h1>Plan du site de l'Hôtel Brumelonde</h1>
+<div id="plan"></div>
+<script>
+  // 200 lists (or `niveaux`), each inside the item of the one above.
+  const levels = Number(new URLSearchParams(location.search).get("niveaux") ?? 200);
+  let parent = document.querySelector("#plan");
+  for (let i = 1; i <= levels; i++) {
+    const list = document.createElement("ul");
+    const item = document.createElement("li");
+    item.append(`Niveau ${i}`);
+    list.append(item);
+    parent.append(list);
+    parent = item;
+  }
+  // The top page only: the same plan, 150 levels, in a frame.
+  if (!location.search) {
+    const frame = document.createElement("iframe");
+    frame.title = "Plan imbriqué";
+    frame.src = "deep.html?niveaux=150";
+    document.body.append(frame);
+  }
+</script>
+</body>
+</html>

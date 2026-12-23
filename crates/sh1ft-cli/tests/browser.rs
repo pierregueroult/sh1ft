@@ -19,7 +19,7 @@ use sh1ft::core::ensure_core;
 use sh1ft::window::{CloseTab, CoreLaunch, NewTab, WindowSettings, WorkspaceWindow};
 use sh1ft::workspace::Workspace;
 use sh1ft_browser::Control;
-use sh1ft_browser::fleet::{files_dir, profile_dir};
+use sh1ft_browser::fleet::{counters_path, files_dir, profile_dir};
 use sh1ft_forge::{ForgeError, MemoryStore};
 use support::{Isolated, chromium, hc_bin, processes_on};
 
@@ -39,6 +39,50 @@ impl Harness {
     /// The `file://` URL of the fixture `name` in `home`.
     fn page(&self, name: &str) -> String {
         format!("file://{}", self.home.join(name).display())
+    }
+}
+
+/// A page of `body` under `head` (a title, a script), in `home`.
+fn page_of(h: &Harness, name: &str, head: &str, body: &str) {
+    let html = format!(
+        "<!doctype html><html lang=\"fr\"><head><meta charset=\"utf-8\">{head}</head>\
+         <body>{body}</body></html>\n"
+    );
+    std::fs::write(h.home.join(name), html).unwrap();
+}
+
+/// The reference of the first line of `snapshot` that holds `role "name"`.
+fn reference(snapshot: &str, role_and_name: &str) -> String {
+    let line = snapshot
+        .lines()
+        .find(|l| l.contains(role_and_name))
+        .unwrap_or_else(|| panic!("no {role_and_name} in {snapshot}"));
+    let start = line.find("[ref=").unwrap() + "[ref=".len();
+    let end = start + line[start..].find(']').unwrap();
+    line[start..end].to_owned()
+}
+
+/// The numbers of every `[ref=eN]` of the main frame in `snapshot`.
+fn reference_numbers(snapshot: &str) -> Vec<u64> {
+    snapshot
+        .split("[ref=e")
+        .skip(1)
+        .filter_map(|rest| rest.split(']').next()?.parse().ok())
+        .collect()
+}
+
+/// Waits until the folder of `task` is gone: closing a task deletes it, files included.
+fn wait_folder_gone(h: &Harness, cx: &mut VisualTestContext, task: &str) {
+    let folder = h.run_dir().join("browser").join(task);
+    let start = Instant::now();
+    while std::fs::symlink_metadata(&folder).is_ok() {
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "{} outlived its task",
+            folder.display()
+        );
+        cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(50));
     }
 }
 
@@ -147,10 +191,20 @@ fn wait_until(
 
 /// A new task with one pane: its address and its task key.
 fn new_task(cx: &mut VisualTestContext, window: &Entity<WorkspaceWindow>) -> (String, String) {
-    let before = window.read_with(cx, |w, _| w.workspace().tabs.len());
+    let (before, previous) = window.read_with(cx, |w, _| {
+        let ws = w.workspace();
+        (ws.tabs.len(), ws.focused_address().map(str::to_owned))
+    });
     cx.dispatch_action(NewTab);
+    // The focus moves to the new pane a little after the tab shows: until then the address
+    // would still be the previous task's pane.
     wait_until(cx, window, "a new pane", |w, _| {
-        w.workspace().tabs.len() == before + 1 && w.selected_view().is_some()
+        let ws = w.workspace();
+        ws.tabs.len() == before + 1
+            && w.selected_view().is_some()
+            && ws
+                .focused_address()
+                .is_some_and(|a| Some(a) != previous.as_deref())
     });
     window.read_with(cx, |w, _| {
         let ws = w.workspace();
@@ -260,7 +314,8 @@ fn a_slow_start_does_not_count_against_the_command(cx: &mut TestAppContext) {
 }
 
 /// A page whose title and dialog carry escape sequences and line breaks: the answer stays two
-/// plain lines, and `--json` holds no escape either.
+/// plain lines, with no bug line for the dialog its own line names, and `--json` holds no
+/// escape either.
 #[gpui::test]
 fn a_hostile_page_cannot_write_to_the_terminal(cx: &mut TestAppContext) {
     let (h, window, cx) = open(cx);
@@ -491,6 +546,23 @@ fn an_owner_in_control_refuses_goto(cx: &mut TestAppContext) {
         err,
         "sh1ft: the owner has taken control of the browser (owner_has_control)\n"
     );
+    let (code, out, _) = run_in_pane(
+        &h,
+        cx,
+        &window,
+        &address,
+        "eval",
+        "sh1ft browser eval document.title",
+    );
+    assert_eq!(code, 1, "{out}");
+    // Reading still works: a snapshot and the logs.
+    for (name, line) in [
+        ("snapshot", "sh1ft browser snapshot"),
+        ("console", "sh1ft browser console"),
+    ] {
+        let (code, _, err) = run_in_pane(&h, cx, &window, &address, name, line);
+        assert_eq!(code, 0, "{name}: {err}");
+    }
     let (code, out, err) = run_in_pane(
         &h,
         cx,
@@ -504,5 +576,365 @@ fn an_owner_in_control_refuses_goto(cx: &mut TestAppContext) {
 
     browser.set_control(Control::Shared);
     drop(browser);
+    close_task(&h, cx, &task);
+}
+
+/// A snapshot prints the page's tree with its references and writes it whole to the task's
+/// files folder; closing the task deletes that folder.
+#[gpui::test]
+fn a_pane_snapshots_its_page(cx: &mut TestAppContext) {
+    let (h, window, cx) = open(cx);
+    let (address, task) = new_task(cx, &window);
+    let files = files_dir(&h.run_dir(), &task).unwrap();
+    let open_line = format!("sh1ft browser open '{}'", h.page("chambres.html"));
+    let (code, _, err) = run_in_pane(&h, cx, &window, &address, "open", &open_line);
+    assert_eq!(code, 0, "{err}");
+
+    let line = "sh1ft browser snapshot --intent 'lire la page'";
+    let (code, out, err) = run_in_pane(&h, cx, &window, &address, "snapshot", line);
+    assert_eq!(code, 0, "{err}");
+    let file = files.join("snapshot-r1.yml");
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(
+        lines[0],
+        format!("Page: {} - Brumelonde - Chambres", h.page("chambres.html"))
+    );
+    assert!(
+        lines[1].starts_with("- heading \"Brumelonde - Chambres\" [level=1] [ref=e"),
+        "{out}"
+    );
+    assert_eq!(
+        lines.last(),
+        Some(&format!("File: {}", file.display()).as_str())
+    );
+    let written = std::fs::read_to_string(&file).unwrap();
+    assert!(written.contains("Brumelonde - Chambres"), "{written}");
+
+    close_task(&h, cx, &task);
+    wait_folder_gone(&h, cx, &task);
+}
+
+/// A tiny HTTP server on 127.0.0.1: `/` is a page that fetches `/api/bookings` once loaded,
+/// which answers 500. Its port.
+fn server_with_a_500() -> u16 {
+    use std::io::{BufRead, BufReader, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let mut reader = BufReader::new(&stream);
+            let mut request = String::new();
+            if reader.read_line(&mut request).is_err() {
+                continue;
+            }
+            // The headers, up to the blank line.
+            let mut header = String::new();
+            while reader.read_line(&mut header).is_ok_and(|n| n > 2) {
+                header.clear();
+            }
+            let (status, body) = if request.starts_with("GET /api/") {
+                (
+                    "500 Internal Server Error",
+                    "{\"error\":\"Brumelonde\"}".to_owned(),
+                )
+            } else {
+                (
+                    "200 OK",
+                    "<!doctype html><html><head><meta charset=\"utf-8\">\
+                     <title>Brumelonde - Réservations</title></head><body><h1>Réservations</h1>\
+                     <script>addEventListener('load', () => fetch('/api/bookings'))</script>\
+                     </body></html>"
+                        .to_owned(),
+                )
+            };
+            let mut stream = &stream;
+            let _ = write!(
+                stream,
+                "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\n\
+                 Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    port
+}
+
+/// A request that answers 500 is said once, on the first answer after it arrived, whichever
+/// command that is; `requests` lists it.
+#[gpui::test]
+fn a_500_shows_in_the_next_answers_bug_line(cx: &mut TestAppContext) {
+    let (h, window, cx) = open(cx);
+    let (address, task) = new_task(cx, &window);
+    let port = server_with_a_500();
+    let open_line = format!("sh1ft browser open http://127.0.0.1:{port}/");
+    let (code, out, err) = run_in_pane(&h, cx, &window, &address, "open", &open_line);
+    assert_eq!(code, 0, "{err}");
+    let bug = "New since last command: 1 failed request (run sh1ft browser requests)\n";
+    let mut answers = vec![out];
+    let start = Instant::now();
+    while !answers.iter().any(|a| a.ends_with(bug)) {
+        assert!(start.elapsed() < Duration::from_secs(20), "{answers:?}");
+        let name = format!("snapshot-{}", answers.len());
+        let (code, out, err) =
+            run_in_pane(&h, cx, &window, &address, &name, "sh1ft browser snapshot");
+        assert_eq!(code, 0, "{err}");
+        answers.push(out);
+    }
+    let said: Vec<&String> = answers.iter().filter(|a| a.contains("New since")).collect();
+    assert_eq!(said.len(), 1, "said once: {answers:?}");
+    let (code, out, err) =
+        run_in_pane(&h, cx, &window, &address, "after", "sh1ft browser requests");
+    assert_eq!(code, 0, "{err}");
+    assert!(!out.contains("New since"), "said once: {out}");
+    assert!(
+        out.lines()
+            .any(|l| l.contains(" GET 500 ") && l.contains("/api/bookings")),
+        "{out}"
+    );
+    close_task(&h, cx, &task);
+}
+
+/// A reference whose element went fails with `stale_ref`, the page's new snapshot in the
+/// detail, written like any snapshot.
+#[gpui::test]
+fn a_stale_ref_carries_the_snapshot(cx: &mut TestAppContext) {
+    let (h, window, cx) = open(cx);
+    let (address, task) = new_task(cx, &window);
+    let files = files_dir(&h.run_dir(), &task).unwrap();
+    page_of(
+        &h,
+        "reserver.html",
+        "<title>Brumelonde - Réserver</title>",
+        "<h1>Réserver</h1><button>Réserver</button><button>Annuler</button>",
+    );
+    let open_line = format!("sh1ft browser open '{}'", h.page("reserver.html"));
+    let (code, _, err) = run_in_pane(&h, cx, &window, &address, "open", &open_line);
+    assert_eq!(code, 0, "{err}");
+    let (code, out, err) = run_in_pane(
+        &h,
+        cx,
+        &window,
+        &address,
+        "snapshot",
+        "sh1ft browser snapshot",
+    );
+    assert_eq!(code, 0, "{err}");
+    let book = reference(&out, "button \"Réserver\"");
+    let line = "sh1ft browser eval \"document.querySelector('button').remove()\"";
+    let (code, _, err) = run_in_pane(&h, cx, &window, &address, "remove", line);
+    assert_eq!(code, 0, "{err}");
+
+    let line = format!("sh1ft browser screenshot {book}");
+    let (code, out, err) = run_in_pane(&h, cx, &window, &address, "stale", &line);
+    assert_eq!(code, 1, "{out}");
+    let mut lines = err.lines();
+    assert_eq!(
+        lines.next(),
+        Some(
+            format!("sh1ft: {book} is not in the page any more: take a new snapshot (stale_ref)")
+                .as_str()
+        ),
+        "{err}"
+    );
+    assert!(err.contains("button \"Annuler\" [ref=e"), "{err}");
+    assert!(!err.contains("button \"Réserver\""), "{err}");
+    let file = files.join("snapshot-r2.yml");
+    assert!(err.contains(&format!("File: {}", file.display())), "{err}");
+    assert!(std::fs::read_to_string(&file).unwrap().contains("Annuler"));
+    close_task(&h, cx, &task);
+}
+
+/// A browser closed then opened again never hands out a reference number given before: the
+/// task's counters outlive its browsers.
+#[gpui::test]
+fn references_survive_a_close_and_open(cx: &mut TestAppContext) {
+    let (h, window, cx) = open(cx);
+    let (address, task) = new_task(cx, &window);
+    let counters = counters_path(&h.run_dir(), &task).unwrap();
+    let open_line = format!("sh1ft browser open '{}'", h.page("chambres.html"));
+    let (code, _, err) = run_in_pane(&h, cx, &window, &address, "open", &open_line);
+    assert_eq!(code, 0, "{err}");
+    let (code, out, err) =
+        run_in_pane(&h, cx, &window, &address, "first", "sh1ft browser snapshot");
+    assert_eq!(code, 0, "{err}");
+    let first = reference_numbers(&out);
+    assert!(!first.is_empty(), "{out}");
+    let saved: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&counters).unwrap()).unwrap();
+    let highest = saved["highest"].as_u64().unwrap();
+    assert!(first.iter().all(|&n| n <= highest), "{first:?} {saved}");
+
+    // An error logged after the last answer is said by the close's answer.
+    let line = "sh1ft browser eval \"setTimeout(() => console.error('Brumelonde'), 300)\"";
+    let (code, _, err) = run_in_pane(&h, cx, &window, &address, "later", line);
+    assert_eq!(code, 0, "{err}");
+    std::thread::sleep(Duration::from_millis(1000));
+    let (code, out, err) = run_in_pane(&h, cx, &window, &address, "close", "sh1ft browser close");
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(
+        out,
+        "Browser closed\nNew since last command: 1 console error (run sh1ft browser console)\n"
+    );
+    // Its logs ended with it: the log readers have nothing to read.
+    let (code, _, err) = run_in_pane(&h, cx, &window, &address, "gone", "sh1ft browser console");
+    assert_eq!(code, 1);
+    assert!(err.contains("(no_browser)"), "{err}");
+
+    let (code, _, err) = run_in_pane(&h, cx, &window, &address, "reopen", &open_line);
+    assert_eq!(code, 0, "{err}");
+    let (code, out, err) = run_in_pane(
+        &h,
+        cx,
+        &window,
+        &address,
+        "second",
+        "sh1ft browser snapshot",
+    );
+    assert_eq!(code, 0, "{err}");
+    let second = reference_numbers(&out);
+    assert!(!second.is_empty(), "{out}");
+    assert!(
+        second.iter().all(|&n| n > highest),
+        "{second:?} after {highest}"
+    );
+    close_task(&h, cx, &task);
+}
+
+/// Each task reads its own console only; a task that never opened a page has none, and its
+/// `console` starts no browser.
+#[gpui::test]
+fn two_tasks_never_see_each_others_logs(cx: &mut TestAppContext) {
+    let (h, window, cx) = open(cx);
+    // The task without a page comes first: each close below takes the selected task, the last
+    // one made.
+    let (third, third_task) = new_task(cx, &window);
+    let (first, first_task) = new_task(cx, &window);
+    let (second, second_task) = new_task(cx, &window);
+    for (name, said) in [("a.html", "Brumelonde A"), ("b.html", "Brumelonde B")] {
+        page_of(
+            &h,
+            name,
+            &format!("<title>{said}</title><script>console.error('{said}')</script>"),
+            "",
+        );
+    }
+    for (address, name, page) in [(&first, "a", "a.html"), (&second, "b", "b.html")] {
+        let line = format!("sh1ft browser open '{}'", h.page(page));
+        let (code, _, err) = run_in_pane(&h, cx, &window, address, name, &line);
+        assert_eq!(code, 0, "{err}");
+    }
+    for (address, name, own, other) in [
+        (&first, "a-console", "Brumelonde A", "Brumelonde B"),
+        (&second, "b-console", "Brumelonde B", "Brumelonde A"),
+    ] {
+        // The console event may land just after `open` answered: read again until it shows.
+        let start = Instant::now();
+        let mut reads = 0;
+        let out = loop {
+            reads += 1;
+            let (code, out, err) = run_in_pane(
+                &h,
+                cx,
+                &window,
+                address,
+                &format!("{name}-{reads}"),
+                "sh1ft browser console error",
+            );
+            assert_eq!(code, 0, "{err}");
+            if out.contains(own) {
+                break out;
+            }
+            assert!(start.elapsed() < Duration::from_secs(10), "{name}: {out}");
+        };
+        assert!(!out.contains(other), "{name}: {out}");
+    }
+    let (code, out, err) = run_in_pane(&h, cx, &window, &third, "c", "sh1ft browser console");
+    assert_eq!(code, 1, "{out}");
+    assert_eq!(
+        err,
+        "sh1ft: this task has no browser: open a page first with 'sh1ft browser open <url>' \
+         (no_browser)\n"
+    );
+    let third_profile = profile_dir(&h.run_dir(), &third_task).unwrap();
+    assert!(
+        processes_on(&third_profile).is_empty(),
+        "no browser started"
+    );
+    assert!(!third_profile.exists(), "no profile made");
+
+    close_task(&h, cx, &second_task);
+    close_task(&h, cx, &first_task);
+    close_task(&h, cx, &third_task);
+}
+
+/// A page's title, a button's name, a console message and an `eval` value holding a bidi
+/// override and a bell: every answer and the snapshot's file show them as escapes.
+#[gpui::test]
+fn page_text_is_cleaned_everywhere(cx: &mut TestAppContext) {
+    let (h, window, cx) = open(cx);
+    let (address, task) = new_task(cx, &window);
+    let files = files_dir(&h.run_dir(), &task).unwrap();
+    page_of(
+        &h,
+        "bidi.html",
+        "<script>document.title = 'Brumelonde \\u202Egpj.exe\\x07';\
+         console.log('Spa \\u202E\\x07 ouvert');</script>",
+        "<button>R\u{202E}server\u{7}</button>",
+    );
+    let raw = |text: &str| text.contains('\u{202e}') || text.contains('\u{7}');
+    let open_line = format!("sh1ft browser open '{}'", h.page("bidi.html"));
+    let (code, out, err) = run_in_pane(&h, cx, &window, &address, "open", &open_line);
+    assert_eq!(code, 0, "{err}");
+    assert!(!raw(&out), "{out:?}");
+    assert!(
+        out.starts_with("Page: ") && out.contains("Brumelonde \\u{202e}gpj.exe"),
+        "{out}"
+    );
+
+    let (code, out, err) = run_in_pane(
+        &h,
+        cx,
+        &window,
+        &address,
+        "snapshot",
+        "sh1ft browser snapshot",
+    );
+    assert_eq!(code, 0, "{err}");
+    assert!(!raw(&out), "{out:?}");
+    assert!(out.contains("R\\u{202e}server"), "{out}");
+    let written = std::fs::read_to_string(files.join("snapshot-r1.yml")).unwrap();
+    assert!(!raw(&written), "{written:?}");
+    assert!(written.contains("R\\u{202e}server"), "{written}");
+
+    let (code, out, err) = run_in_pane(
+        &h,
+        cx,
+        &window,
+        &address,
+        "console",
+        "sh1ft browser console",
+    );
+    assert_eq!(code, 0, "{err}");
+    assert!(!raw(&out), "{out:?}");
+    assert!(out.contains("Spa \\u{202e}"), "{out}");
+
+    let line = "sh1ft browser eval \"'Hôtel \\u202E' + String.fromCharCode(7)\"";
+    let (code, out, err) = run_in_pane(&h, cx, &window, &address, "eval", line);
+    assert_eq!(code, 0, "{err}");
+    assert!(!raw(&out), "{out:?}");
+    assert!(out.contains("Hôtel \\u{202e}"), "{out}");
+    // The bell, as JSON escapes it in the page or as sh1ft does.
+    assert!(out.contains("\\u0007") || out.contains("\\u{7}"), "{out}");
+
+    let (code, out, err) = run_in_pane(
+        &h,
+        cx,
+        &window,
+        &address,
+        "json",
+        "sh1ft browser snapshot --json",
+    );
+    assert_eq!(code, 0, "{err}");
+    assert!(!raw(&out), "{out:?}");
     close_task(&h, cx, &task);
 }

@@ -1,0 +1,54 @@
+- generic [ref=e1]:
+  - banner [ref=e2]:
+    - heading "Hôtel Brumelonde & Spa" [level=1] [ref=e3]
+    - navigation "Principale" [ref=e4]:
+      - link "Chambres" [ref=e5] [cursor=pointer]:
+        - /url: /chambres.html
+      - link "Soins du spa" [ref=e6] [cursor=pointer]:
+        - /url: /spa/soins.html?jour=lundi
+      - link "Plan d'accès" [ref=e7] [cursor=pointer]:
+        - /url: https://plan.brumelonde.invalid/acces
+  - main [ref=e8]:
+    - heading "Connexion" [level=2] [ref=e9]
+    - generic [ref=e10]:
+      - text: Adresse e-mail
+      - textbox "Adresse e-mail" [ref=e11]: leonie@brumelonde.invalid
+      - text: Mot de passe
+      - textbox "Mot de passe" [ref=e12]: Brumelonde-2026
+      - button "Afficher" [active] [ref=e13]
+      - generic [ref=e14]:
+        - checkbox "Se souvenir de moi" [checked] [ref=e15]
+        - text: Se souvenir de moi
+      - textbox "Code du coffre" [ref=e16]: Vaulnaire-88
+    - paragraph [ref=e18]: Décor de la page d'accueil
+    - heading "Accès" [level=2] [ref=e19]
+    - table [ref=e20]:
+      - rowgroup [ref=e21]:
+        - row [ref=e22]:
+          - columnheader "Porte" [ref=e23]
+          - columnheader "Code" [ref=e24]
+        - row [ref=e25]:
+          - cell "Spa" [ref=e26]
+          - cell [ref=e27]:
+            - textbox [ref=e28]: 4729-Marnegrise
+        - row [ref=e29]:
+          - rowheader "Casier Ombre-5521" [ref=e30]:
+            - text: Casier
+            - textbox [ref=e31]: Ombre-5521
+          - cell "Vestiaire" [ref=e32]
+    - button [ref=e33]:
+      - text: Ouvrir le casier
+      - textbox [ref=e34]: Casier-31
+    - generic [ref=e35]:
+      - paragraph [ref=e36]: "Offre du spa : -20 % le lundi."
+      - button "Profiter de l'offre" [ref=e37]
+  - iframe [ref=e38]:
+    - /baseURI: http://127.0.0.1:PORT/frames-child.html
+    - generic [ref=f1e1]:
+      - paragraph [ref=f1e2]: Le spa de l'Hôtel Brumelonde ouvre à 9 h.
+      - button "Réserver un soin" [ref=f1e3]
+  - iframe [ref=e39]:
+    - /baseURI: http://localhost:PORT/frames-child.html
+    - generic [ref=f2e1]:
+      - paragraph [ref=f2e2]: Le spa de l'Hôtel Brumelonde ouvre à 9 h.
+      - button "Réserver un soin" [ref=f2e3]

@@ -4,9 +4,10 @@
 mod support;
 
 use sh1ft_browser::fleet::{Ending, end, profile_dir};
-use sh1ft_browser::{Browser, Viewport};
+use sh1ft_browser::{Browser, TaskRecord, Viewport};
 use std::path::Path;
 use std::process::Command;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use support::{Profile, Server, chromium, evaluate, within};
 
@@ -15,9 +16,15 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 const TASK: &str = "b0e1ed0e5a1c0de5";
 
 async fn start_on(profile: &Path) -> Browser {
+    let counters = profile.with_file_name("counters.json");
     within(
         Duration::from_secs(30),
-        Browser::start(&chromium(), profile, Viewport::DEFAULT),
+        Browser::start(
+            &chromium(),
+            profile,
+            Viewport::DEFAULT,
+            Arc::new(TaskRecord::open(counters)),
+        ),
     )
     .await
     .expect("start")

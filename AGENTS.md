@@ -13,7 +13,7 @@ application before this integration is validated.
 ## Vendored Repositories
 
 This project vendors external repositories under @repos/, with `git subtree --squash` except
-for GPUI (see below).
+for GPUI and Playwright (see below).
 
 | Path | Upstream | Pinned ref |
 | --- | --- | --- |
@@ -21,6 +21,7 @@ for GPUI (see below).
 | `repos/libghostty-rs` | https://github.com/uzaaft/libghostty-rs | tag `v0.2.2` |
 | `repos/ghostty` | https://github.com/ghostty-org/ghostty | `a887df42c56f6de86c0fe6da9c4eeca37931e083` |
 | `repos/gpui` | crates.io `gpui` (source in https://github.com/zed-industries/zed) | `0.2.2` |
+| `repos/playwright` | https://github.com/microsoft/playwright (three folders) | tag `v1.66.1`, `4222ebe7f99e30789ee65f29b14ac9f29f7ff9bd` |
 
 - Use vendored repositories as read-only reference material when working with related libraries
 - Prefer examples and patterns from the vendored source code over generated guesses or web search results
@@ -37,6 +38,9 @@ Library-specific pointers:
   is `repos/libghostty-rs/example/ghostling_rs`
 - ghostty: the C API of libghostty-vt lives in `repos/ghostty/include/`
 - GPUI: read `repos/gpui/examples` and `repos/gpui/docs` before writing any view or element
+- Playwright: the injected script sh1ft runs is `crates/sh1ft-browser/vendor/playwright/injected.js`,
+  built from `repos/playwright/packages/injected/src/`; how the Playwright server calls it is in
+  `repos/playwright/packages/playwright-core/src/server/`
 
 ### Updating a subtree
 
@@ -58,6 +62,23 @@ check its sha256 against the `cksum` of the line whose `vers` is that version in
 then replace `repos/gpui` with the extracted folder. Move to a real subtree once the standalone
 repository is published.
 
+### Playwright is a partial snapshot, not a subtree
+
+The Playwright monorepo is too big for a subtree of the whole. `repos/playwright` holds three
+folders of the tag, reference only, never built: `packages/injected/`, `packages/isomorphic/` and
+`packages/playwright-core/src/server/`, with the repository's `LICENSE` and `NOTICE` (Apache-2.0
+asks for both). It moves with the script's pin in
+`crates/sh1ft-browser/vendor/playwright/pin.toml`, to the tag of the same version
+(`docs/integrations/browser.md`). To update, fetch the tag shallowly, check the commit, then
+replace the folder with an archive of those paths:
+
+```bash
+git fetch --depth 1 --no-tags https://github.com/microsoft/playwright v<version>
+git rev-parse 'FETCH_HEAD^{commit}'   # must be the commit the release names
+git archive FETCH_HEAD LICENSE NOTICE packages/injected packages/isomorphic \
+  packages/playwright-core/src/server | tar -x -C repos/playwright   # into an emptied folder
+```
+
 ## Documentation
 
 Discoveries and decisions live in @docs/. Read the relevant page before touching that area, and
@@ -72,7 +93,7 @@ update it in the same change when a fact changes.
 - `docs/integrations/gpui.md` - which GPUI and why
 - `docs/integrations/agents.md` - agent status through OSC 7501, per agent, the `sh1ft` command, the context hook, hooks and the tty
 - `docs/integrations/config.md` - config files, layering, keys, keyboard modes, copy mode
-- `docs/integrations/browser.md` - the task browser: Chromium on a pipe, profiles, lifecycle, certificates, moving the pin
+- `docs/integrations/browser.md` - the task browser: Chromium on a pipe, profiles, lifecycle, certificates, the injected script, snapshots, targets, eval, console and requests, moving the pins
 - `docs/integrations/forge.md` - GitLab merge requests (`mr.open`), token storage, glab reuse
 - `docs/superpowers/specs/` - approved designs, one per milestone
 - `docs/build/toolchain.md` - Rust, the two Zig versions, build commands

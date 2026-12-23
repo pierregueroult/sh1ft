@@ -45,7 +45,10 @@ impl Frame {
     }
 }
 
-/// `Page.startScreencast` at the pane's size in device pixels.
+/// `Page.startScreencast` at the pane's size in device pixels. Chromium drops a frame drawn
+/// while three wait for their ack; `sendLastFrame` keeps the last one and sends it with the next
+/// ack, or a page that stops drawing (a static page after a navigation) would never reach the
+/// pane.
 pub(crate) fn start_params(max_width: u32, max_height: u32) -> Value {
     json!({
         "format": "jpeg",
@@ -53,6 +56,7 @@ pub(crate) fn start_params(max_width: u32, max_height: u32) -> Value {
         "maxWidth": max_width,
         "maxHeight": max_height,
         "everyNthFrame": EVERY_NTH_FRAME,
+        "sendLastFrame": true,
     })
 }
 
@@ -71,13 +75,21 @@ pub(crate) fn relay(
     cdp: Arc<Cdp>,
     session: String,
     source: Receiver<Event>,
+    size: (u32, u32),
 ) -> (Relay, Receiver<Frame>) {
     cdp.ack_replaced_frames(true);
     let (out, frames) = smol::channel::bounded(1);
     // One receiver for the relay's task and its handle: the consumer's is the only other.
     let slot = Arc::new(frames.clone());
     let task = smol::spawn(run(cdp, session, source, out, slot.clone()));
-    (Relay { _task: task, slot }, frames)
+    (
+        Relay {
+            _task: task,
+            slot,
+            size,
+        },
+        frames,
+    )
 }
 
 /// A running relay. Dropping it ends the consumer's frames at once, the one waiting in the
@@ -85,6 +97,15 @@ pub(crate) fn relay(
 pub(crate) struct Relay {
     _task: Task<()>,
     slot: Arc<Receiver<Frame>>,
+    /// The `maxWidth` and `maxHeight` its screencast was started at.
+    size: (u32, u32),
+}
+
+impl Relay {
+    /// The size its screencast runs at, while a consumer still reads the frames.
+    pub(crate) fn read_at(&self) -> Option<(u32, u32)> {
+        (self.slot.receiver_count() > 1).then_some(self.size)
+    }
 }
 
 impl Drop for Relay {
@@ -147,7 +168,7 @@ mod tests {
         smol::block_on(within(async {
             let (cdp, mut peer) = connected();
             let cdp = Arc::new(cdp);
-            let (_relay, frames) = relay(cdp.clone(), "S1".into(), cdp.frames());
+            let (_relay, frames) = relay(cdp.clone(), "S1".into(), cdp.frames(), (1280, 800));
             peer.send(frame_event(1)).await;
             peer.send(frame_event(2)).await;
             let ack = peer.command().await;
@@ -170,7 +191,7 @@ mod tests {
         smol::block_on(within(async {
             let (cdp, mut peer) = connected();
             let cdp = Arc::new(cdp);
-            let (relay, frames) = relay(cdp.clone(), "S1".into(), cdp.frames());
+            let (relay, frames) = relay(cdp.clone(), "S1".into(), cdp.frames(), (1280, 800));
             peer.send(frame_event(1)).await;
             while frames.is_empty() {
                 smol::Timer::after(std::time::Duration::from_millis(1)).await;
@@ -187,8 +208,10 @@ mod tests {
         smol::block_on(within(async {
             let (cdp, mut peer) = connected();
             let cdp = Arc::new(cdp);
-            let (_relay, frames) = relay(cdp.clone(), "S1".into(), cdp.frames());
+            let (relay, frames) = relay(cdp.clone(), "S1".into(), cdp.frames(), (1280, 800));
+            assert_eq!(relay.read_at(), Some((1280, 800)));
             drop(frames);
+            assert_eq!(relay.read_at(), None, "nobody to restart it for");
             // The relay takes the first; the third replaces the second in the reader's slot.
             for id in [1, 2, 3] {
                 peer.send(frame_event(id)).await;

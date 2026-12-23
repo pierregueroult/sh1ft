@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use sh1ft_api::{BROWSER_TIMEOUT_MAX_MS, BrowserCommand};
+use sh1ft_api::{BROWSER_TIMEOUT_MAX_MS, BrowserCommand, CONSOLE_LEVELS};
 
 /// What the command line asks for. `json` prints the raw result. `child` is a child terminal's
 /// address (`t4`) or name, as the app resolves it.
@@ -117,22 +117,51 @@ commands:
   reload                     reload the page
   go-back                    go back one page in the history
   go-forward                 go forward one page in the history
-  screenshot [--full-page] [--filename F]
-                             a PNG of the viewport, or of the whole page; without --filename
-                             it goes to the task's files folder, outside the repository;
-                             a file already at --filename is overwritten
+  snapshot [target] [--depth N] [--filename F]
+                             the page as an accessibility tree, each element with a ref (e5),
+                             or the part under target; N levels deep; the whole of it is also
+                             written to a file (--filename, else the task's files folder)
+  find <text>                the lines of a snapshot that hold text, with their parents
+  console [level] [--all] [--clear]
+                             the console since the last navigation (--all: since the browser
+                             started), at level or above: error, warning, info (the default),
+                             debug; --clear empties it once printed
+  requests [--filter T] [--static] [--all] [--clear]
+                             the requests since the last navigation, one line each, numbered;
+                             --filter keeps the URLs holding T, --static adds the images,
+                             fonts, scripts, styles and media that loaded fine
+  request <n>                request n with its headers and bodies; a long or binary response
+                             body goes to a file
+  eval <js> [target]         the value of js, an expression or a function, in the page; with a
+                             target, the function gets that element
+  screenshot [target] [--full-page] [--filename F]
+                             a PNG of the viewport, of the whole page, or of target's element;
+                             without --filename it goes to the task's files folder, outside the
+                             repository; a file already at --filename is overwritten
   resize <width> <height>    the viewport's size in CSS pixels (1280 800 to start)
   close                      end the browser and delete its profile
   help                       this text
+
+a target is one of:
+  e5, f1e4                   a ref from the latest snapshot
+  getByRole('button', { name: 'Save' })
+                             a locator: getByRole, getByText, getByLabel, getByPlaceholder,
+                             getByAltText, getByTitle, getByTestId, then .first(), .last(),
+                             .nth(n), .locator('<css>')
+  #save, form button         a CSS selector, anything else
 
 every command takes:
   --intent \"<sentence>\"      what you are trying to do, shown to the owner over the page
   --timeout <ms>             how long to wait on the page (10000; open and goto add 30 s)
   --json                     print the raw result
 
-It prints 'Page: <url> - <title>', then 'File: <path>' when it wrote a file. It exits 0 on
-success, 1 with the reason on stderr: owner_has_control while the owner has taken control
-(screenshots still work), browser_closed when the browser ended under the command.
+It prints 'Page: <url> - <title>', then what the command read, then 'File: <path>' when it
+wrote a file, then 'New since last command: ...' when the page logged errors or failed
+requests since the task's previous command. It exits 0 on success, 1 with the reason on
+stderr: owner_has_control while the owner has taken control (reading still works, eval and
+navigation wait), stale_ref with a new snapshot when a ref is gone, no_match, strict_mode
+with the elements matched, eval_error, unknown_request, no_browser before any page was opened
+or after a close, browser_closed when the browser ended under the command.
 ";
 
 /// How many lines of history `read` asks for without `--lines`.
@@ -359,6 +388,12 @@ enum BrowserVerb {
     Close,
     Screenshot,
     Resize,
+    Snapshot,
+    Find,
+    Console,
+    Requests,
+    Request,
+    Eval,
 }
 
 impl BrowserVerb {
@@ -372,6 +407,12 @@ impl BrowserVerb {
             "close" => BrowserVerb::Close,
             "screenshot" => BrowserVerb::Screenshot,
             "resize" => BrowserVerb::Resize,
+            "snapshot" => BrowserVerb::Snapshot,
+            "find" => BrowserVerb::Find,
+            "console" => BrowserVerb::Console,
+            "requests" => BrowserVerb::Requests,
+            "request" => BrowserVerb::Request,
+            "eval" => BrowserVerb::Eval,
             _ => return None,
         })
     }
@@ -382,6 +423,11 @@ impl BrowserVerb {
             BrowserVerb::Open => (&[], &["url"]),
             BrowserVerb::Goto => (&["url"], &[]),
             BrowserVerb::Resize => (&["width", "height"], &[]),
+            BrowserVerb::Screenshot | BrowserVerb::Snapshot => (&[], &["target"]),
+            BrowserVerb::Find => (&["text"], &[]),
+            BrowserVerb::Console => (&[], &["level"]),
+            BrowserVerb::Request => (&["request number"], &[]),
+            BrowserVerb::Eval => (&["script"], &["target"]),
             _ => (&[], &[]),
         }
     }
@@ -395,6 +441,11 @@ struct BrowserOptions {
     timeout: Option<String>,
     full_page: bool,
     filename: Option<String>,
+    depth: Option<String>,
+    filter: Option<String>,
+    static_too: bool,
+    all: bool,
+    clear: bool,
     operands: Vec<String>,
 }
 
@@ -436,8 +487,21 @@ fn browser<'a>(mut rest: impl Iterator<Item = &'a str>) -> Result<Command, Strin
             (BrowserVerb::Screenshot, "full-page") => {
                 switch(&mut options.full_page, arg, inline)?;
             }
-            (BrowserVerb::Screenshot, "filename") => {
+            (BrowserVerb::Screenshot | BrowserVerb::Snapshot, "filename") => {
                 value(&mut options.filename, name, inline, &mut rest)?;
+            }
+            (BrowserVerb::Snapshot, "depth") => {
+                value(&mut options.depth, name, inline, &mut rest)?;
+            }
+            (BrowserVerb::Requests, "filter") => {
+                value(&mut options.filter, name, inline, &mut rest)?;
+            }
+            (BrowserVerb::Requests, "static") => switch(&mut options.static_too, arg, inline)?,
+            (BrowserVerb::Console | BrowserVerb::Requests, "all") => {
+                switch(&mut options.all, arg, inline)?;
+            }
+            (BrowserVerb::Console | BrowserVerb::Requests, "clear") => {
+                switch(&mut options.clear, arg, inline)?;
             }
             _ => return Err(format!("unknown option '--{name}'")),
         }
@@ -455,6 +519,7 @@ fn browser_command(verb: BrowserVerb, options: BrowserOptions) -> Result<Command
         return Err(format!("browser needs a {missing}"));
     }
     let timeout_ms = options.timeout.as_deref().map(timeout).transpose()?;
+    let filename = options.filename.as_deref().map(absolute).transpose()?;
     let mut operands = options.operands.into_iter();
     let command = match verb {
         BrowserVerb::Open => BrowserCommand::Open {
@@ -467,9 +532,42 @@ fn browser_command(verb: BrowserVerb, options: BrowserOptions) -> Result<Command
         BrowserVerb::GoBack => BrowserCommand::GoBack,
         BrowserVerb::GoForward => BrowserCommand::GoForward,
         BrowserVerb::Close => BrowserCommand::Close,
-        BrowserVerb::Screenshot => BrowserCommand::Screenshot {
-            full_page: options.full_page,
-            filename: options.filename.as_deref().map(absolute).transpose()?,
+        BrowserVerb::Screenshot => {
+            let target = operands.next();
+            if options.full_page && target.is_some() {
+                return Err("'--full-page' captures the page, not a target".to_owned());
+            }
+            BrowserCommand::Screenshot {
+                full_page: options.full_page,
+                filename,
+                target,
+            }
+        }
+        BrowserVerb::Snapshot => BrowserCommand::Snapshot {
+            target: operands.next(),
+            depth: options.depth.as_deref().map(depth).transpose()?,
+            filename,
+        },
+        BrowserVerb::Find => BrowserCommand::Find {
+            text: operands.next().unwrap_or_default(),
+        },
+        BrowserVerb::Console => BrowserCommand::Console {
+            level: operands.next().map(level).transpose()?,
+            all: options.all,
+            clear: options.clear,
+        },
+        BrowserVerb::Requests => BrowserCommand::Requests {
+            filter: options.filter,
+            static_too: options.static_too,
+            all: options.all,
+            clear: options.clear,
+        },
+        BrowserVerb::Request => BrowserCommand::Request {
+            n: request_number(operands.next().as_deref())?,
+        },
+        BrowserVerb::Eval => BrowserCommand::Eval {
+            js: operands.next().unwrap_or_default(),
+            target: operands.next(),
         },
         BrowserVerb::Resize => BrowserCommand::Resize {
             width: pixels("width", operands.next().as_deref())?,
@@ -492,6 +590,33 @@ fn timeout(given: &str) -> Result<u64, String> {
             "'--timeout' takes milliseconds from 1 to {BROWSER_TIMEOUT_MAX_MS}, not '{given}'"
         )),
     }
+}
+
+/// `--depth`, a whole number of levels.
+fn depth(given: &str) -> Result<u32, String> {
+    given
+        .parse()
+        .map_err(|_| format!("'--depth' takes a whole number of levels, not '{given}'"))
+}
+
+/// A console level, one of [`CONSOLE_LEVELS`].
+fn level(given: String) -> Result<String, String> {
+    if CONSOLE_LEVELS.contains(&given.as_str()) {
+        Ok(given)
+    } else {
+        Err(format!(
+            "the level is one of {}, not '{given}'",
+            CONSOLE_LEVELS.join(", ")
+        ))
+    }
+}
+
+/// The number `requests` printed before a request.
+fn request_number(given: Option<&str>) -> Result<u64, String> {
+    let given = given.unwrap_or_default();
+    given
+        .parse()
+        .map_err(|_| format!("request takes the number 'requests' printed, not '{given}'"))
 }
 
 /// A size in CSS pixels, a whole number.
@@ -652,7 +777,10 @@ mod tests {
         );
         // Under the child commands' rules: no word but its options, even past `--`.
         assert!(parsed(&["context", "claude"]).is_err(), "no operand");
-        assert!(parsed(&["context", "--", "claude"]).is_err(), "no operand past --");
+        assert!(
+            parsed(&["context", "--", "claude"]).is_err(),
+            "no operand past --"
+        );
         assert!(USAGE.lines().any(|l| l.trim_start().starts_with("context")));
     }
 
@@ -835,6 +963,7 @@ mod tests {
             Ok(browser(BrowserCommand::Screenshot {
                 full_page: true,
                 filename: Some(cwd.join("shot.png")),
+                target: None,
             }))
         );
         assert_eq!(
@@ -842,6 +971,7 @@ mod tests {
             Ok(browser(BrowserCommand::Screenshot {
                 full_page: false,
                 filename: Some("/r/shot.png".into()),
+                target: None,
             }))
         );
         assert_eq!(
@@ -849,6 +979,7 @@ mod tests {
             Ok(browser(BrowserCommand::Screenshot {
                 full_page: false,
                 filename: None,
+                target: None,
             }))
         );
         assert!(
@@ -860,7 +991,7 @@ mod tests {
 
     #[test]
     fn intent_and_timeout_parse_on_every_command() {
-        let lines: [&[&str]; 8] = [
+        let lines: [&[&str]; 15] = [
             &["open"],
             &["goto", "http://localhost:3000/"],
             &["reload"],
@@ -869,6 +1000,13 @@ mod tests {
             &["close"],
             &["screenshot"],
             &["resize", "800", "600"],
+            &["snapshot"],
+            &["find", "Réserver"],
+            &["console"],
+            &["requests"],
+            &["request", "3"],
+            &["eval", "document.title"],
+            &["screenshot", "e5"],
         ];
         for line in lines {
             let mut args = vec!["browser"];
@@ -907,6 +1045,155 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_takes_a_target_and_depth() {
+        let cwd = std::env::current_dir().unwrap();
+        assert_eq!(
+            parsed(&["browser", "snapshot"]),
+            Ok(browser(BrowserCommand::Snapshot {
+                target: None,
+                depth: None,
+                filename: None,
+            }))
+        );
+        assert_eq!(
+            parsed(&[
+                "browser",
+                "snapshot",
+                "getByRole('dialog')",
+                "--depth",
+                "3",
+                "--filename=page.yml"
+            ]),
+            Ok(browser(BrowserCommand::Snapshot {
+                target: Some("getByRole('dialog')".into()),
+                depth: Some(3),
+                filename: Some(cwd.join("page.yml")),
+            }))
+        );
+        assert!(parsed(&["browser", "snapshot", "--depth", "deep"]).is_err());
+        assert!(parsed(&["browser", "snapshot", "--depth", "-1"]).is_err());
+        assert!(parsed(&["browser", "snapshot", "e1", "e2"]).is_err());
+        assert!(
+            parsed(&["browser", "find", "x", "--depth", "2"]).is_err(),
+            "--depth is snapshot's"
+        );
+        assert_eq!(
+            parsed(&["browser", "find", "Hôtel Brumelonde"]),
+            Ok(browser(BrowserCommand::Find {
+                text: "Hôtel Brumelonde".into()
+            }))
+        );
+        assert!(parsed(&["browser", "find"]).is_err(), "find needs a text");
+    }
+
+    #[test]
+    fn console_level_and_flags() {
+        assert_eq!(
+            parsed(&["browser", "console"]),
+            Ok(browser(BrowserCommand::Console {
+                level: None,
+                all: false,
+                clear: false,
+            }))
+        );
+        assert_eq!(
+            parsed(&["browser", "console", "error", "--all", "--clear"]),
+            Ok(browser(BrowserCommand::Console {
+                level: Some("error".into()),
+                all: true,
+                clear: true,
+            }))
+        );
+        for level in ["error", "warning", "info", "debug"] {
+            assert!(parsed(&["browser", "console", level]).is_ok(), "{level}");
+        }
+        let error = parsed(&["browser", "console", "fatal"]).unwrap_err();
+        assert!(error.contains("error, warning, info, debug"), "{error}");
+        assert!(parsed(&["browser", "console", "--static"]).is_err());
+    }
+
+    #[test]
+    fn requests_flags() {
+        assert_eq!(
+            parsed(&["browser", "requests"]),
+            Ok(browser(BrowserCommand::Requests {
+                filter: None,
+                static_too: false,
+                all: false,
+                clear: false,
+            }))
+        );
+        assert_eq!(
+            parsed(&[
+                "browser", "requests", "--filter", "/api/", "--static", "--all", "--clear"
+            ]),
+            Ok(browser(BrowserCommand::Requests {
+                filter: Some("/api/".into()),
+                static_too: true,
+                all: true,
+                clear: true,
+            }))
+        );
+        assert!(
+            parsed(&["browser", "requests", "api"]).is_err(),
+            "no operand"
+        );
+        assert!(parsed(&["browser", "requests", "--filter"]).is_err());
+    }
+
+    #[test]
+    fn request_needs_a_number() {
+        assert_eq!(
+            parsed(&["browser", "request", "12"]),
+            Ok(browser(BrowserCommand::Request { n: 12 }))
+        );
+        assert!(parsed(&["browser", "request"]).is_err());
+        assert!(parsed(&["browser", "request", "douze"]).is_err());
+        assert!(parsed(&["browser", "request", "-1"]).is_err());
+        assert!(parsed(&["browser", "request", "1", "2"]).is_err());
+    }
+
+    #[test]
+    fn eval_takes_js_then_a_target() {
+        assert_eq!(
+            parsed(&["browser", "eval", "document.title"]),
+            Ok(browser(BrowserCommand::Eval {
+                js: "document.title".into(),
+                target: None,
+            }))
+        );
+        assert_eq!(
+            parsed(&["browser", "eval", "el => el.value", "e12"]),
+            Ok(browser(BrowserCommand::Eval {
+                js: "el => el.value".into(),
+                target: Some("e12".into()),
+            }))
+        );
+        assert_eq!(
+            parsed(&["browser", "eval", "--", "--x", "e1"]),
+            Ok(browser(BrowserCommand::Eval {
+                js: "--x".into(),
+                target: Some("e1".into()),
+            }))
+        );
+        assert!(parsed(&["browser", "eval"]).is_err(), "eval needs js");
+    }
+
+    #[test]
+    fn screenshot_full_page_with_a_target_is_refused() {
+        assert_eq!(
+            parsed(&["browser", "screenshot", "e5"]),
+            Ok(browser(BrowserCommand::Screenshot {
+                full_page: false,
+                filename: None,
+                target: Some("e5".into()),
+            }))
+        );
+        let error = parsed(&["browser", "screenshot", "e5", "--full-page"]).unwrap_err();
+        assert!(error.contains("--full-page"), "{error}");
+    }
+
+    #[test]
     fn browser_without_command_is_a_usage_error() {
         assert!(parsed(&["browser"]).unwrap_err().contains("browser help"));
         assert!(parsed(&["browser", "--json"]).is_err());
@@ -931,6 +1218,12 @@ mod tests {
             "close",
             "screenshot",
             "resize",
+            "snapshot",
+            "find",
+            "console",
+            "requests",
+            "request",
+            "eval",
         ] {
             assert!(
                 BROWSER_USAGE

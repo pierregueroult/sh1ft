@@ -1,0 +1,10 @@
+# Playwright's injected script, from the playwright-core package on npm.
+# `cargo xtask playwright` writes injected.js, LICENSE and NOTICE from it; moving the pin is
+# described in docs/integrations/browser.md. Upstream tag v1.66.1, commit
+# 4222ebe7f99e30789ee65f29b14ac9f29f7ff9bd.
+version = "1.66.1"
+url = "https://registry.npmjs.org/playwright-core/-/playwright-core-1.66.1.tgz"
+# Of the tarball (`shasum -a 512`): the registry's dist.integrity, decoded to hex.
+sha512 = "94fe5e7c097e8185a29c0c58e7bc3d366af1f38286e714f1c0d90ca7ec328041555c72cb8d222856a46a5b40e02652dc4ddaf8a8e2a3ca2c8c6f7b4b1f124102"
+# Of injected.js (`shasum -a 256`).
+script_sha256 = "c4a5431a065449d30ad2c2cfa4e886cdeb9911671f945463c77a917f2588adbe"

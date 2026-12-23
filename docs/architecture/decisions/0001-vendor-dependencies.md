@@ -23,6 +23,11 @@ GPUI is the exception: `zed-industries/gpui` is still an empty placeholder (its 
 "See you in a few weeks"), so `repos/gpui` is the extracted `gpui` 0.2.2 crate from crates.io,
 checked against the sha256 `cksum` of the sparse index.
 
+Playwright is a second exception (2026-12-22): its monorepo is too big for a subtree of the
+whole, so `repos/playwright` is a partial snapshot of the pinned tag (the folders behind the
+injected script, with the license and notice), taken with `git archive` from a shallow fetch;
+the procedure is in AGENTS.md.
+
 ## Consequences
 
 - About 110 MB of vendored source, mostly ghostty; `.git` stays near 35 MB thanks to `--squash`.

@@ -274,6 +274,7 @@ fn api_error(code: ErrorCode, message: impl Into<String>) -> ApiError {
     ApiError {
         code,
         message: message.into(),
+        detail: None,
     }
 }
 

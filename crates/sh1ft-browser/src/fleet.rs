@@ -21,6 +21,12 @@ pub fn files_dir(run: &Path, task: &str) -> Result<PathBuf, BrowserError> {
     Ok(task_dir(run, task)?.join("files"))
 }
 
+/// `<run>/browser/<task>/counters.json`, for a valid task key only (see `is_task_key`): the
+/// task's frame and reference counters, kept past its browsers.
+pub fn counters_path(run: &Path, task: &str) -> Result<PathBuf, BrowserError> {
+    Ok(task_dir(run, task)?.join("counters.json"))
+}
+
 fn task_dir(run: &Path, task: &str) -> Result<PathBuf, BrowserError> {
     if !is_task_key(task) {
         return Err(BrowserError::Refused(format!("not a task key: {task:?}")));
@@ -33,14 +39,31 @@ pub fn is_task_key(task: &str) -> bool {
     task.len() == KEY_LEN && task.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-/// Writes `bytes` to the file `path`, created or replaced, never through a symlink: a `path`
-/// that is one fails as `InvalidInput`, its target left as it was.
+/// Writes `bytes` to the file `path`, created with mode 0600 (as the task's files) or replaced
+/// keeping its mode, never through a symlink: a `path` that is one fails as `InvalidInput`, its
+/// target left as it was.
 pub fn write_no_follow(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    std::fs::OpenOptions::new()
+    open_no_follow(path, Some(0o600))?.write_all(bytes)
+}
+
+/// `write_no_follow`, the file left with mode 0600 whether new or not.
+pub(crate) fn write_private_no_follow(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut file = open_no_follow(path, Some(0o600))?;
+    file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    file.write_all(bytes)
+}
+
+fn open_no_follow(path: &Path, mode: Option<u32>) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options
         .write(true)
         .create(true)
         .truncate(true)
-        .custom_flags(libc::O_NOFOLLOW)
+        .custom_flags(libc::O_NOFOLLOW);
+    if let Some(mode) = mode {
+        options.mode(mode);
+    }
+    options
         .open(path)
         .map_err(|error| match error.raw_os_error() {
             Some(libc::ELOOP) => std::io::Error::new(
@@ -48,8 +71,7 @@ pub fn write_no_follow(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
                 "is a symlink, never written through",
             ),
             _ => error,
-        })?
-        .write_all(bytes)
+        })
 }
 
 /// Creates `dir` and its missing parents with mode 0700, then refuses it unless it is a real
@@ -108,6 +130,16 @@ pub fn sweep(run: &Path, live_tasks: &HashSet<String>) -> Vec<PathBuf> {
         .map(|entry| entry.path())
         .filter(|path| remove(path))
         .collect()
+}
+
+/// Deletes the whole folder of `task`, which closed: its profile, files, counters and any temp
+/// file a crash left. A symlink is unlinked, never followed. True once it is gone or was never
+/// there; false for a name that is not a task key.
+pub fn remove_task(run: &Path, task: &str) -> bool {
+    let Ok(dir) = task_dir(run, task) else {
+        return false;
+    };
+    std::fs::symlink_metadata(&dir).is_err() || remove(&dir)
 }
 
 /// Removes `path` without following it if it is a symlink. True once it is gone.
@@ -406,6 +438,33 @@ mod tests {
         );
         assert!(!profile_dir(&run, ALSO_GONE).expect("key").exists());
         let _ = std::fs::remove_dir_all(&run);
+    }
+
+    /// A closed task's folder goes whole, files and a crash's temp file included; a symlinked
+    /// one is unlinked, its target kept.
+    #[test]
+    fn a_closed_task_folder_goes_whole() {
+        let run = scratch("remove-task");
+        let task = "0123456789abcdef";
+        let dir = run.join("browser").join(task);
+        std::fs::create_dir_all(dir.join("files")).expect("files");
+        std::fs::create_dir_all(dir.join("profile/Default")).expect("profile");
+        std::fs::write(dir.join("files/screenshot-1.png"), "png").expect("shot");
+        std::fs::write(dir.join("counters.json"), "{}").expect("counters");
+        std::fs::write(dir.join(".counters-1-0.tmp"), "{}").expect("temp");
+        assert!(remove_task(&run, task));
+        assert!(!dir.exists());
+        assert!(remove_task(&run, task), "already gone");
+        assert!(!remove_task(&run, "../escape"));
+
+        let target = run.join("elsewhere");
+        std::fs::create_dir_all(&target).expect("target");
+        std::fs::write(target.join("kept"), "Brumelonde").expect("kept");
+        std::os::unix::fs::symlink(&target, &dir).expect("symlink");
+        assert!(remove_task(&run, task));
+        assert!(std::fs::symlink_metadata(&dir).is_err(), "the link went");
+        assert!(target.join("kept").exists(), "its target stays");
+        let _ = std::fs::remove_dir_all(run);
     }
 
     #[test]

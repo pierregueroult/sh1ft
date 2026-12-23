@@ -1,11 +1,15 @@
 //! One task's browser: Chromium on its pipe, the one page, and the pump that answers what
-//! cannot wait (certificate errors, page dialogs) and hands page events to whoever waits.
+//! cannot wait (certificate errors, page dialogs, sessions waiting to run), keeps the frames'
+//! contexts and hands page events to whoever waits.
 
+use crate::cert;
 use crate::dialogs::Dismissed;
+use crate::frames::{Frames, WORLD};
 use crate::group;
 use crate::page::{Page, Viewport};
 use crate::queue::Queue;
-use crate::{BrowserError, Cdp, Event, cert};
+use crate::record::TaskRecord;
+use crate::{BrowserError, Cdp, Event};
 use serde_json::{Value, json};
 use smol::channel::{Receiver, Sender};
 use smol::process::Child;
@@ -14,6 +18,13 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
+
+/// The password watcher, registered in the `sh1ft` world of every page and iframe session.
+const WATCHER: &str = include_str!("watcher.js");
+
+/// The buffers Chromium keeps response bodies in, per page and per response.
+const TOTAL_BUFFER: u64 = 50 * 1024 * 1024;
+const RESOURCE_BUFFER: u64 = 10 * 1024 * 1024;
 
 /// From the launch until the page is ready.
 const START_TIMEOUT: Duration = Duration::from_secs(20);
@@ -46,14 +57,16 @@ pub struct Browser {
 
 impl Browser {
     /// Launches Chromium on `profile` (made private by `fleet::prepare`), opens one page with
-    /// the certificate rule installed and applies `viewport`.
+    /// the certificate rule installed and applies `viewport`. The page's console and requests
+    /// go to `record`, the task's, which the page keeps.
     pub async fn start(
         exe: &Path,
         profile: &Path,
         viewport: Viewport,
+        record: Arc<TaskRecord>,
     ) -> Result<Browser, BrowserError> {
         crate::fleet::prepare(profile)?;
-        let (cdp, child) = Cdp::launch(exe, profile)?;
+        let (cdp, child) = Cdp::launch(exe, profile, record.clone())?;
         let pid = child.id();
         let cdp = Arc::new(cdp);
         let (ready_tx, ready) = smol::channel::unbounded();
@@ -61,22 +74,30 @@ impl Browser {
             cdp: cdp.clone(),
             subscribers: Subscribers::default(),
             dismissed: Arc::default(),
+            frames: Arc::default(),
             ready: ready_tx,
+            record: record.clone(),
         };
-        let subscribers = pump.subscribers.clone();
-        let dismissed = pump.dismissed.clone();
+        let shared = Shared {
+            subscribers: pump.subscribers.clone(),
+            dismissed: pump.dismissed.clone(),
+            frames: pump.frames.clone(),
+        };
         let events = cdp.events();
         let pump = smol::spawn(pump.run(events));
         let (closing, closed) = smol::channel::bounded(1);
 
         let open = async {
             let (target, session) = open_page(&cdp, &ready).await?;
+            // A page's main frame has its target's id.
+            lock(&shared.frames).set_main(&target);
+            record.set_main_session(&session);
             let page = Page::new(
                 cdp.clone(),
                 session,
                 target,
-                subscribers,
-                dismissed,
+                shared,
+                record,
                 viewport,
                 closed,
             );
@@ -228,17 +249,30 @@ struct Ready {
     installed: Result<(), BrowserError>,
 }
 
-/// Before anything loads in a page session: certificate errors come to us (`Security.enable`
-/// first, the browser session refuses the override), dialogs and lifecycle events too.
-async fn install(cdp: &Cdp, session: &str) -> Result<(), BrowserError> {
+/// What a session shows: a page gets the certificate rule, an iframe does not (its session
+/// refuses the `Security` domain; Chromium raises its certificate errors on the page's session,
+/// spike 05).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SessionKind {
+    Page,
+    Iframe,
+}
+
+/// Before anything loads in a page or iframe session: certificate errors come to us (page only;
+/// `Security.enable` first, the browser session refuses the override), dialogs, lifecycle events,
+/// the password watcher's world, contexts, the console and requests; then its own iframes and
+/// workers attach, waiting for us.
+async fn install(cdp: &Cdp, session: &str, kind: SessionKind) -> Result<(), BrowserError> {
     let s = Some(session);
-    cdp.call(s, "Security.enable", json!({})).await?;
-    cdp.call(
-        s,
-        "Security.setOverrideCertificateErrors",
-        json!({"override": true}),
-    )
-    .await?;
+    if kind == SessionKind::Page {
+        cdp.call(s, "Security.enable", json!({})).await?;
+        cdp.call(
+            s,
+            "Security.setOverrideCertificateErrors",
+            json!({"override": true}),
+        )
+        .await?;
+    }
     cdp.call(s, "Page.enable", json!({})).await?;
     cdp.call(
         s,
@@ -246,7 +280,34 @@ async fn install(cdp: &Cdp, session: &str) -> Result<(), BrowserError> {
         json!({"enabled": true}),
     )
     .await?;
+    cdp.call(
+        s,
+        "Page.addScriptToEvaluateOnNewDocument",
+        json!({"source": WATCHER, "worldName": WORLD}),
+    )
+    .await?;
+    cdp.call(s, "Runtime.enable", json!({})).await?;
+    cdp.call(s, "Log.enable", json!({})).await?;
+    cdp.call(
+        s,
+        "Network.enable",
+        json!({"maxTotalBufferSize": TOTAL_BUFFER, "maxResourceBufferSize": RESOURCE_BUFFER}),
+    )
+    .await?;
+    cdp.call(
+        s,
+        "Target.setAutoAttach",
+        json!({"autoAttach": true, "waitForDebuggerOnStart": true, "flatten": true}),
+    )
+    .await?;
     Ok(())
+}
+
+/// What the pump keeps up to date for the page.
+pub(crate) struct Shared {
+    pub(crate) subscribers: Subscribers,
+    pub(crate) dismissed: Arc<Mutex<Dismissed>>,
+    pub(crate) frames: Arc<Mutex<Frames>>,
 }
 
 /// The only reader of `Cdp::events()`.
@@ -254,25 +315,34 @@ struct Pump {
     cdp: Arc<Cdp>,
     subscribers: Subscribers,
     dismissed: Arc<Mutex<Dismissed>>,
+    frames: Arc<Mutex<Frames>>,
     ready: Sender<Ready>,
+    /// Counts each dismissed dialog in the bug line.
+    record: Arc<TaskRecord>,
 }
 
 impl Pump {
     async fn run(self, events: Receiver<Event>) {
         while let Ok(event) = events.recv().await {
-            match event.method.as_str() {
-                "Target.attachedToTarget" => self.attached(&event),
-                "Security.certificateError" => self.answer_certificate(&event),
-                "Page.javascriptDialogOpening" => self.dismiss_dialog(&event),
-                _ => {}
-            }
-            if event.session.is_some() {
-                self.subscribers.publish(&event);
-            }
+            self.handle(event);
         }
     }
 
-    /// Installs the rule in a task of its own, so the pump keeps answering meanwhile.
+    fn handle(&self, event: Event) {
+        lock(&self.frames).observe(&event);
+        match event.method.as_str() {
+            "Target.attachedToTarget" => self.attached(&event),
+            "Security.certificateError" => self.answer_certificate(&event),
+            "Page.javascriptDialogOpening" => self.dismiss_dialog(&event),
+            _ => {}
+        }
+        if event.session.is_some() {
+            self.subscribers.publish(&event);
+        }
+    }
+
+    /// Installs a page or an iframe, then lets the session run; any other target (a worker, a
+    /// service worker) only runs. In a task of its own, so the pump keeps answering meanwhile.
     fn attached(&self, event: &Event) {
         let info = &event.params["targetInfo"];
         let (Some(session), Some(target)) = (
@@ -281,25 +351,38 @@ impl Pump {
         ) else {
             return;
         };
-        if info["type"] != "page" {
-            return;
-        }
+        let kind = match info["type"].as_str() {
+            Some("page") => Some(SessionKind::Page),
+            Some("iframe") => Some(SessionKind::Iframe),
+            _ => None,
+        };
         let (cdp, ready) = (self.cdp.clone(), self.ready.clone());
         let (session, target) = (session.to_owned(), target.to_owned());
         smol::spawn(async move {
-            let installed = install(&cdp, &session).await;
-            // Nobody waits for a page opened after the start.
-            let _ = ready.try_send(Ready {
-                target,
-                session,
-                installed,
-            });
+            let installed = match kind {
+                Some(kind) => Some((kind, install(&cdp, &session, kind).await)),
+                None => None,
+            };
+            // Also when the install failed: a session left waiting would hang its target.
+            let _ = cdp
+                .call(Some(&session), "Runtime.runIfWaitingForDebugger", json!({}))
+                .await;
+            if let Some((SessionKind::Page, installed)) = installed {
+                // Nobody waits for a page opened after the start.
+                let _ = ready.try_send(Ready {
+                    target,
+                    session,
+                    installed,
+                });
+            }
         })
         .detach();
     }
 
     /// `continue` only for the exact local hosts, `cancel` for any other, redirects included:
-    /// each request of a chain raises its own error with its own URL.
+    /// each request of a chain raises its own error with its own URL. Sent at once, nothing
+    /// awaited before it: a commit elsewhere in the page while the error waits makes Chromium
+    /// drop it (spike 05), and the frame then stays on its error until it is loaded again.
     fn answer_certificate(&self, event: &Event) {
         let accepted = event.params["requestURL"]
             .as_str()
@@ -317,6 +400,7 @@ impl Pump {
     fn dismiss_dialog(&self, event: &Event) {
         let message = event.params["message"].as_str().unwrap_or_default();
         lock(&self.dismissed).record(message);
+        self.record.record_dialogs(1);
         self.cdp.fire(
             event.session.as_deref(),
             "Page.handleJavaScriptDialog",
@@ -390,7 +474,8 @@ mod tests {
         let missing = dir.join("no-chromium");
         let new = dir.join("Hôtel Brumelonde/profile");
         let start = |profile: &Path| {
-            smol::block_on(Browser::start(&missing, profile, Viewport::DEFAULT)).err()
+            let record = Arc::new(TaskRecord::open(dir.join("counters.json")));
+            smol::block_on(Browser::start(&missing, profile, Viewport::DEFAULT, record)).err()
         };
 
         assert!(matches!(start(&new), Some(BrowserError::Launch(_))));

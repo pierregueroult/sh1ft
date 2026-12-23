@@ -1,16 +1,22 @@
 //! The task browser's page: navigation, history, viewport, screenshots, the screencast and the
 //! owner's input.
 
-use crate::browser::{Control, Subscribers};
+use crate::browser::{Control, Shared, Subscribers};
 use crate::dialogs::Dismissed;
+use crate::frames::{FrameInfo, Frames};
+use crate::inject::Instances;
 use crate::input::OwnerInput;
 use crate::queue::{Queue, QueueGuard};
+use crate::record::TaskRecord;
+use crate::scope::Scope;
 use crate::screencast::{self, Frame, Relay};
-use crate::{BrowserError, Cdp, Event, base64, cert};
+use crate::target::{self, Element};
+use crate::{BrowserError, Cdp, Event, base64, cert, element_shot, eval, snapshot};
 use serde_json::{Value, json};
 use smol::Timer;
 use smol::channel::{Receiver, Sender};
 use std::future::Future;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -19,6 +25,11 @@ const RETRY_REFUSED: Duration = Duration::from_secs(30);
 const RETRY_EVERY: Duration = Duration::from_millis(250);
 /// For the calls that take no timeout of their own.
 const CALL_TIMEOUT: Duration = Duration::from_secs(10);
+/// Chromium draws a thumbnail in tens of milliseconds.
+const THUMBNAIL_TIMEOUT: Duration = Duration::from_secs(2);
+/// What follows a capture (the viewport sent again, the screencast's restart), the waits for
+/// their turns included: it runs after the capture's own deadline.
+const RENEW_TIMEOUT: Duration = Duration::from_secs(2);
 /// While another navigation commits, Chromium may answer a history read with "Not attached to
 /// an active page": the read is tried this many times, this far apart.
 const DETACHED_TRIES: usize = 5;
@@ -80,6 +91,12 @@ pub struct Page {
     target: String,
     subscribers: Subscribers,
     dismissed: Arc<Mutex<Dismissed>>,
+    /// The frames' contexts, kept by the pump.
+    frames: Arc<Mutex<Frames>>,
+    /// The injected script's instances and the frames' numbers; never locked by the pump.
+    instances: Mutex<Instances>,
+    /// The task's logs and counters, which outlive this page.
+    record: Arc<TaskRecord>,
     viewport: Mutex<Viewport>,
     /// Never receives: it closes when the browser does.
     closed: Receiver<()>,
@@ -90,6 +107,17 @@ pub struct Page {
     latest: Mutex<Option<Latest>>,
     /// The relay of the running screencast; dropping it ends the consumer's frames.
     screencast: Mutex<Option<Relay>>,
+    /// Held while the screencast starts, stops or starts again, so they never interleave.
+    screencast_turn: smol::lock::Mutex<()>,
+    /// Held while the viewport is sent, so a resize and a restore never interleave.
+    viewport_turn: smol::lock::Mutex<()>,
+    /// Held through a capture and what follows it, and through a resize, so no capture,
+    /// override or restore lands inside another capture. Taken first: then the agent slot (only
+    /// to send, or a resize's), then `viewport_turn` or `screencast_turn`.
+    capture_turn: smol::lock::Mutex<()>,
+    /// Set while a capture drawn at another size or scale has not been followed by
+    /// `after_capture` (it was cut short): the next capture or `settle` runs it.
+    unsettled: AtomicBool,
 }
 
 impl Page {
@@ -97,23 +125,36 @@ impl Page {
         cdp: Arc<Cdp>,
         session: String,
         target: String,
-        subscribers: Subscribers,
-        dismissed: Arc<Mutex<Dismissed>>,
+        shared: Shared,
+        record: Arc<TaskRecord>,
         viewport: Viewport,
         closed: Receiver<()>,
     ) -> Page {
+        let Shared {
+            subscribers,
+            dismissed,
+            frames,
+        } = shared;
+        record.reset_owner_control();
         Page {
             cdp,
             session,
             target,
             subscribers,
             dismissed,
+            frames,
+            instances: Mutex::default(),
+            record,
             viewport: Mutex::new(viewport),
             closed,
             queue: Queue::default(),
             control: Mutex::new(Control::Shared),
             latest: Mutex::new(None),
             screencast: Mutex::new(None),
+            screencast_turn: smol::lock::Mutex::new(()),
+            viewport_turn: smol::lock::Mutex::new(()),
+            capture_turn: smol::lock::Mutex::new(()),
+            unsettled: AtomicBool::new(false),
         }
     }
 
@@ -126,12 +167,69 @@ impl Page {
     }
 
     pub(crate) fn set_control(&self, control: Control) {
-        *lock(&self.control) = control;
+        let mut current = lock(&self.control);
+        self.record.set_owner_control(control == Control::Owner);
+        *current = control;
+    }
+
+    /// The task's record: its console, requests, bug counts and counters.
+    pub fn record(&self) -> &TaskRecord {
+        &self.record
     }
 
     /// The flat CDP session of the page.
     pub fn session(&self) -> &str {
         &self.session
+    }
+
+    /// The id of the page's main frame, its target's.
+    pub fn main_frame_id(&self) -> &str {
+        &self.target
+    }
+
+    /// A frame of the page and its contexts, as the pump last saw them.
+    pub fn frame(&self, frame_id: &str) -> Option<FrameInfo> {
+        lock(&self.frames).by_frame(frame_id).cloned()
+    }
+
+    pub fn main_frame(&self) -> Option<FrameInfo> {
+        lock(&self.frames).main().cloned()
+    }
+
+    pub(crate) fn instances(&self) -> MutexGuard<'_, Instances> {
+        lock(&self.instances)
+    }
+
+    pub(crate) fn cdp(&self) -> &Cdp {
+        &self.cdp
+    }
+
+    /// A new object group for the remote objects of one command, released when it drops.
+    pub fn scope(&self) -> Scope {
+        Scope::new(self.cdp.clone())
+    }
+
+    /// A CDP call of a command that reads the page, sent in the queue's agent slot held only
+    /// while it is sent: the owner's input keeps its place, the reply is awaited outside the
+    /// slot. The owner's control is not checked: reading the page is always allowed.
+    pub(crate) async fn queued(
+        &self,
+        session: Option<&str>,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, BrowserError> {
+        let sent = {
+            // Never held while Chromium answers (spec, the queue): the slot ends before the await.
+            let _slot = self.queue.agent().await?;
+            self.cdp.call(session, method, params)
+        };
+        sent.await
+    }
+
+    /// The events of every session of the page from now on, once the pump has applied them to
+    /// the frames; closed with the browser.
+    pub(crate) fn subscribe(&self) -> Receiver<Event> {
+        self.subscribers.subscribe()
     }
 
     /// Navigates, retrying a refused connection every 250 ms for 30 s (or `timeout` if longer),
@@ -173,6 +271,58 @@ impl Page {
         }
     }
 
+    /// Playwright's aria snapshot in its `ai` mode as YAML, iframes merged, within `timeout`:
+    /// of the page, waited for while the document has no root yet, or of `target`'s element
+    /// (`Page::resolve`). `depth` limits the levels shown.
+    pub async fn snapshot(
+        &self,
+        target: Option<&str>,
+        depth: Option<u32>,
+        timeout: Duration,
+    ) -> Result<String, BrowserError> {
+        let deadline = Instant::now() + timeout;
+        let take = snapshot::take(self, target, depth, deadline);
+        self.guarded(before(deadline, take, || "the snapshot".to_owned()))
+            .await
+    }
+
+    /// The element `target` names (a reference, a locator or a CSS selector of the main frame),
+    /// a selector being looked for until `timeout` while it matches nothing.
+    pub async fn resolve(&self, target: &str, timeout: Duration) -> Result<Element, BrowserError> {
+        let deadline = Instant::now() + timeout;
+        let element = target::element(self, target, deadline);
+        self.guarded(before(deadline, element, || target.to_owned()))
+            .await
+    }
+
+    /// The value of `js`, an expression or a function, in the page's main world, as text; a
+    /// function is called with `target`'s element. Refused while the owner has control.
+    pub async fn eval(
+        &self,
+        js: &str,
+        target: Option<&str>,
+        timeout: Duration,
+    ) -> Result<String, BrowserError> {
+        let deadline = Instant::now() + timeout;
+        self.guarded(eval::run(self, js, target, deadline)).await
+    }
+
+    /// A PNG of `target`'s element once it is visible and stable, and the element's label
+    /// (`e5`, or `element` for a selector).
+    pub async fn element_screenshot(
+        &self,
+        target: &str,
+        timeout: Duration,
+    ) -> Result<(Vec<u8>, String), BrowserError> {
+        let deadline = Instant::now() + timeout;
+        let shot = element_shot::capture(self, target, deadline);
+        let shot = self
+            .guarded(before(deadline, shot, || target.to_owned()))
+            .await;
+        self.settle().await;
+        shot
+    }
+
     /// The text selected in the page, for the owner's copy: Chromium's own clipboard is not
     /// the system's.
     pub async fn selection(&self) -> Result<String, BrowserError> {
@@ -208,11 +358,14 @@ impl Page {
             height,
             scale,
         };
+        let deadline = Instant::now() + CALL_TIMEOUT;
         let resize = async {
+            // Its override never lands inside a capture.
+            let _turn = self.capture_turn(deadline, "the resize").await?;
             let _slot = self.agent_slot().await?;
             self.apply_viewport(viewport).await
         };
-        self.guarded(self.within_call_timeout("the resize", resize))
+        self.guarded(before(deadline, resize, || "the resize".to_owned()))
             .await
     }
 
@@ -224,11 +377,17 @@ impl Page {
         max_width: u32,
         max_height: u32,
     ) -> Result<Receiver<Frame>, BrowserError> {
+        let _turn = self.screencast_turn.lock().await;
         // Chromium refuses a start while a screencast runs ("Screencast is already active"),
         // and only a stop forgets the frames the old one left in flight.
-        self.stop_screencast().await;
-        let (relay, frames) =
-            screencast::relay(self.cdp.clone(), self.session.clone(), self.cdp.frames());
+        self.end_relay();
+        self.send_stop().await;
+        let (relay, frames) = screencast::relay(
+            self.cdp.clone(),
+            self.session.clone(),
+            self.cdp.frames(),
+            (max_width, max_height),
+        );
         *lock(&self.screencast) = Some(relay);
         let start = self.call(
             "Page.startScreencast",
@@ -251,7 +410,163 @@ impl Page {
 
     /// Stops the screencast: its receiver closes, and no frame of it is left for the next one.
     pub async fn stop_screencast(&self) {
+        let _turn = self.screencast_turn.lock().await;
         self.end_relay();
+        self.send_stop().await;
+    }
+
+    /// After a capture that renders the page at another size or scale (a thumbnail's clip, an
+    /// element, a page taller than the viewport), within `RENEW_TIMEOUT`: the page's viewport
+    /// is sent again, then the screencast starts again.
+    async fn after_capture(&self) {
+        let deadline = Instant::now() + RENEW_TIMEOUT;
+        let restore = before(deadline, self.restore_viewport(), || {
+            "the viewport's restore".to_owned()
+        });
+        // A restore that fails or does not answer in time is not tried again here (the capture
+        // still counts as settled): the next scaled capture's own restore or a resize sends the
+        // viewport again.
+        let _ = self.guarded(restore).await;
+        self.renew_screencast(deadline).await;
+    }
+
+    /// `Page.captureScreenshot` with `params` in the capture turn, answered by `deadline` (then
+    /// `Timeout(what())`), `after_capture` following it when `scaled` (a clip, or the page beyond
+    /// the viewport). The agent slot is held only while the capture is sent, behind the owner's
+    /// input; never while Chromium draws it. A navigation that commits during a scaled capture
+    /// makes Chromium drop it unanswered and lose the page's device metrics (see
+    /// `restore_viewport`): it ends the wait at once with an error.
+    async fn capture(
+        &self,
+        params: Value,
+        scaled: bool,
+        deadline: Instant,
+        what: &str,
+    ) -> Result<Value, BrowserError> {
+        let _turn = self.capture_turn(deadline, what).await?;
+        self.capture_in_turn(params, scaled, deadline, what).await
+    }
+
+    /// The capture turn, had by `deadline` (then `Timeout(what)`), with what a capture cut short
+    /// left undone run first.
+    pub(crate) async fn capture_turn(
+        &self,
+        deadline: Instant,
+        what: &str,
+    ) -> Result<smol::lock::MutexGuard<'_, ()>, BrowserError> {
+        let turn = async { Ok(self.capture_turn.lock().await) };
+        let turn = self
+            .guarded(before(deadline, turn, || what.to_owned()))
+            .await?;
+        self.settle_in_turn().await;
+        Ok(turn)
+    }
+
+    /// `capture`, the capture turn already held.
+    pub(crate) async fn capture_in_turn(
+        &self,
+        params: Value,
+        scaled: bool,
+        deadline: Instant,
+        what: &str,
+    ) -> Result<Value, BrowserError> {
+        // Set before the send: a capture cut short meanwhile leaves it for the next one.
+        self.unsettled.store(scaled, Ordering::Release);
+        let (shot, events) = {
+            let _slot = self.queue.agent().await?;
+            let events = self.subscribers.subscribe();
+            (self.call("Page.captureScreenshot", params), events)
+        };
+        let navigated = async {
+            if scaled {
+                self.main_frame_navigated(&events).await
+            } else {
+                smol::future::pending().await
+            }
+        };
+        let shot = before(deadline, smol::future::or(shot, navigated), || {
+            what.to_owned()
+        });
+        let reply = self.guarded(shot).await;
+        self.settle_in_turn().await;
+        reply
+    }
+
+    /// `after_capture` if a scaled capture left it undone, the capture turn held. The flag is
+    /// cleared only once it has run: dropped halfway (a command's deadline between the
+    /// screencast's stop and start), it runs again at the next turn.
+    async fn settle_in_turn(&self) {
+        if self.unsettled.load(Ordering::Acquire) {
+            self.after_capture().await;
+            self.unsettled.store(false, Ordering::Release);
+        }
+    }
+
+    /// `after_capture`, in the capture turn, if a capture cut short left it undone; skipped if
+    /// the turn is not had within `RENEW_TIMEOUT`, the next capture running it then.
+    async fn settle(&self) {
+        let turn = async { Ok(self.capture_turn.lock().await) };
+        let deadline = Instant::now() + RENEW_TIMEOUT;
+        let Ok(_turn) = before(deadline, turn, String::new).await else {
+            return;
+        };
+        self.settle_in_turn().await;
+    }
+
+    /// Ends with an error when the main frame commits a new document: a capture it cuts short
+    /// is never answered.
+    async fn main_frame_navigated<T>(&self, events: &Receiver<Event>) -> Result<T, BrowserError> {
+        while let Ok(event) = events.recv().await {
+            if event.method == "Page.frameNavigated" && event.params["frame"]["id"] == self.target {
+                return Err(BrowserError::Protocol {
+                    code: 0,
+                    message: "the page navigated during the capture".into(),
+                });
+            }
+        }
+        Err(BrowserError::Closed)
+    }
+
+    /// Chromium renders a capture's clip and scale through a device metrics override of its
+    /// own, then puts the page's back; a navigation that commits meanwhile loses that, and every
+    /// later render (the screencast, a plain screenshot) draws the page at the capture's scale
+    /// in a corner while the page still measures its own size (measured, Chromium 159). Sending
+    /// the page's override again repairs it, and changes nothing otherwise (no `resize` event).
+    async fn restore_viewport(&self) -> Result<(), BrowserError> {
+        let _turn = self.viewport_turn.lock().await;
+        let viewport = *self.lock_viewport();
+        self.send_viewport(viewport).await
+    }
+
+    /// Chromium streams a capture's render as a frame, and may draw none after it, so the pane
+    /// would keep it. A running screencast starts again at its size, the same consumer reading
+    /// on: the first frame of a start is always sent. A stop or a start that fails or does not
+    /// answer by `deadline` ends the consumer's frames, so the pane starts a stream of its own
+    /// instead of freezing.
+    async fn renew_screencast(&self, deadline: Instant) {
+        let turn = async { Ok(self.screencast_turn.lock().await) };
+        // A start or stop running meanwhile sends a fresh first frame itself.
+        let Ok(_turn) = before(deadline, turn, String::new).await else {
+            return;
+        };
+        let Some((width, height)) = lock(&self.screencast).as_ref().and_then(Relay::read_at) else {
+            return;
+        };
+        let restart = async {
+            self.call("Page.stopScreencast", json!({})).await?;
+            self.cdp.clear_frames();
+            let start = screencast::start_params(width, height);
+            self.call("Page.startScreencast", start).await
+        };
+        let restarted = before(deadline, restart, || "the screencast's restart".to_owned());
+        if self.guarded(restarted).await.is_err() {
+            self.end_relay();
+        }
+    }
+
+    /// `Page.stopScreencast`, then the frames it left in the reader's slot acknowledged and
+    /// dropped.
+    async fn send_stop(&self) {
         let stop = self.call("Page.stopScreencast", json!({}));
         // A browser that has closed or does not answer has stopped streaming to us anyway.
         let _ = self
@@ -274,12 +589,10 @@ impl Page {
 
     /// A PNG of the viewport, or of the whole page, at the device scale.
     pub async fn screenshot(&self, full_page: bool) -> Result<Vec<u8>, BrowserError> {
-        let shot = self.call(
-            "Page.captureScreenshot",
-            json!({"format": "png", "captureBeyondViewport": full_page}),
-        );
+        let params = json!({"format": "png", "captureBeyondViewport": full_page});
+        let deadline = Instant::now() + CALL_TIMEOUT;
         let reply = self
-            .guarded(self.within_call_timeout("the screenshot", shot))
+            .capture(params, full_page, deadline, "the screenshot")
             .await?;
         reply["data"]
             .as_str()
@@ -290,12 +603,18 @@ impl Page {
             })
     }
 
-    /// A small JPEG of what the viewport shows, `width` pixels wide, for the sidebar. An agent's
-    /// slot is held only while the capture is queued, behind the owner's input; never while
-    /// Chromium draws it.
+    /// A small JPEG of what the viewport shows, `width` pixels wide, for the sidebar, through
+    /// `capture`. The viewport is measured in the capture turn: another capture's override
+    /// would change it.
     pub async fn thumbnail(&self, width: u32) -> Result<Vec<u8>, BrowserError> {
+        const WHAT: &str = "the thumbnail";
+        let deadline = Instant::now() + THUMBNAIL_TIMEOUT;
+        let _turn = self.capture_turn(deadline, WHAT).await?;
         let capture = async {
-            let metrics = self.call("Page.getLayoutMetrics", json!({})).await?;
+            let metrics = self.call("Page.getLayoutMetrics", json!({}));
+            let metrics = self
+                .guarded(before(deadline, metrics, || WHAT.to_owned()))
+                .await?;
             let shown = &metrics["cssVisualViewport"];
             let number = |key: &str| shown[key].as_f64().unwrap_or_default();
             let (shown_width, shown_height) = (number("clientWidth"), number("clientHeight"));
@@ -314,18 +633,10 @@ impl Page {
                 "height": shown_height,
                 "scale": scale,
             });
-            let shot = {
-                let _slot = self.queue.agent().await?;
-                self.call(
-                    "Page.captureScreenshot",
-                    json!({"format": "jpeg", "quality": 75, "clip": clip}),
-                )
-            };
-            shot.await
+            let params = json!({"format": "jpeg", "quality": 75, "clip": clip});
+            self.capture_in_turn(params, true, deadline, WHAT).await
         };
-        let reply = self
-            .guarded(self.within_call_timeout("the thumbnail", capture))
-            .await?;
+        let reply = capture.await?;
         reply["data"]
             .as_str()
             .and_then(base64::decode)
@@ -375,6 +686,13 @@ impl Page {
     }
 
     pub(crate) async fn apply_viewport(&self, viewport: Viewport) -> Result<(), BrowserError> {
+        let _turn = self.viewport_turn.lock().await;
+        self.send_viewport(viewport).await?;
+        *self.lock_viewport() = viewport;
+        Ok(())
+    }
+
+    async fn send_viewport(&self, viewport: Viewport) -> Result<(), BrowserError> {
         self.call(
             "Emulation.setDeviceMetricsOverride",
             json!({
@@ -384,9 +702,8 @@ impl Page {
                 "mobile": false,
             }),
         )
-        .await?;
-        *self.lock_viewport() = viewport;
-        Ok(())
+        .await
+        .map(drop)
     }
 
     fn lock_viewport(&self) -> MutexGuard<'_, Viewport> {
@@ -400,14 +717,14 @@ impl Page {
 
     /// The queue's slot for an agent command that acts on the page, unless the owner has
     /// control, before or while it waited.
-    async fn agent_slot(&self) -> Result<QueueGuard, BrowserError> {
+    pub(crate) async fn agent_slot(&self) -> Result<QueueGuard, BrowserError> {
         self.agents_may_act()?;
         let slot = self.queue.agent().await?;
         self.agents_may_act()?;
         Ok(slot)
     }
 
-    fn agents_may_act(&self) -> Result<(), BrowserError> {
+    pub(crate) fn agents_may_act(&self) -> Result<(), BrowserError> {
         match self.control() {
             Control::Shared => Ok(()),
             Control::Owner => Err(BrowserError::OwnerHasControl),
@@ -764,7 +1081,7 @@ fn is_detached(error: &BrowserError) -> bool {
 }
 
 /// `work`, or `Timeout(what())` at `deadline`.
-async fn before<T>(
+pub(crate) async fn before<T>(
     deadline: Instant,
     work: impl Future<Output = Result<T, BrowserError>>,
     what: impl FnOnce() -> String,

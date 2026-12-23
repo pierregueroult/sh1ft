@@ -2777,7 +2777,24 @@ fn browser_close_from_a_pane_ends_its_tasks_browser(cx: &mut TestAppContext) {
         }
         got.is_some()
     });
-    assert_eq!(got.into_inner().unwrap(), Some(Ok(serde_json::json!({}))));
+    // A close names no page, and carries the bug counts like every answer.
+    let closed = serde_json::json!({
+        "url": "",
+        "title": "",
+        "file": null,
+        "restarted": false,
+        "dismissed_dialogs": [],
+        "more_dialogs": 0,
+        "text": null,
+        "new": {
+            "console_errors": 0,
+            "console_warnings": 0,
+            "exceptions": 0,
+            "failed_requests": 0,
+            "dialogs": 0,
+        },
+    });
+    assert_eq!(got.into_inner().unwrap(), Some(Ok(closed)));
     assert_eq!(
         processes_on(&profile),
         "",

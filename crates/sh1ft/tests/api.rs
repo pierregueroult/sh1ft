@@ -562,6 +562,7 @@ mod app {
         ApiError {
             code: ErrorCode::Internal,
             message: "not available yet".into(),
+            detail: None,
         }
     }
 

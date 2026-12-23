@@ -17,6 +17,32 @@ pub enum BrowserError {
     Navigation { url: String, reason: String },
     /// The owner has taken control of the browser: agent commands that act on the page fail.
     OwnerHasControl,
+    /// `request <n>` named a request the task's log does not keep; `kept` is the range it does.
+    UnknownRequest {
+        asked: u64,
+        kept: Option<(u64, u64)>,
+    },
+    /// A reference no element of the page carries any more (removed, renamed, another
+    /// document, another browser).
+    StaleRef { reference: String },
+    /// No element matches the target; `hint` says where else to look.
+    NoMatch {
+        target: String,
+        hint: Option<String>,
+    },
+    /// Several elements match the target; `detail` is Playwright's message, which lists them
+    /// (more than a line, so out of the one-line reason).
+    StrictMode {
+        target: String,
+        count: u64,
+        detail: String,
+    },
+    /// The page's script threw: its message.
+    Eval(String),
+    /// The task has no browser to read from.
+    NoBrowser,
+    /// The page navigated during the command, which read nothing of the new document.
+    Navigated,
 }
 
 impl fmt::Display for BrowserError {
@@ -31,6 +57,30 @@ impl fmt::Display for BrowserError {
             Self::Refused(reason) => write!(f, "refused: {reason}"),
             Self::Navigation { url, reason } => write!(f, "could not load {url}: {reason}"),
             Self::OwnerHasControl => f.write_str("the owner has taken control of the browser"),
+            Self::UnknownRequest {
+                asked,
+                kept: Some((first, last)),
+            } => write!(f, "unknown request {asked} (kept: {first} to {last})"),
+            Self::UnknownRequest { asked, kept: None } => {
+                write!(f, "unknown request {asked} (no request is kept)")
+            }
+            Self::StaleRef { reference } => {
+                write!(
+                    f,
+                    "{reference} is not in the page any more: take a new snapshot"
+                )
+            }
+            Self::NoMatch { target, hint: None } => write!(f, "no element matches {target}"),
+            Self::NoMatch {
+                target,
+                hint: Some(hint),
+            } => write!(f, "no element matches {target}: {hint}"),
+            Self::StrictMode { target, count, .. } => {
+                write!(f, "{target} matches {count} elements")
+            }
+            Self::Eval(message) => write!(f, "the script threw: {message}"),
+            Self::NoBrowser => f.write_str("the task has no browser"),
+            Self::Navigated => f.write_str("the page navigated during the command: run it again"),
         }
     }
 }

@@ -4,18 +4,23 @@
 mod support;
 
 use sh1ft_browser::{Browser, BrowserError, OwnerInput};
+use std::future::Future;
 use std::time::{Duration, Instant};
 use support::{Profile, Server, start, within};
 
 const TIMEOUT: Duration = Duration::from_secs(10);
 
-/// The owner's inputs during an agent's goto to `url`, which takes about 2 s: each must pass
-/// within 50 ms, so the agent holds the slot only while its command is written.
-async fn owner_passes_during(browser: &Browser, url: &str, title: &str) {
+/// Ten owner's inputs while `agent` runs, the first after `first`, then every `every`: the
+/// agent's answer and the slowest input.
+async fn owner_inputs_during<T>(
+    browser: &Browser,
+    agent: impl Future<Output = T>,
+    first: Duration,
+    every: Duration,
+) -> (T, Duration) {
     let page = browser.page();
-    let agent = page.goto(url, TIMEOUT);
     let owner = async {
-        smol::Timer::after(Duration::from_millis(500)).await;
+        smol::Timer::after(first).await;
         let mut slowest = Duration::ZERO;
         for step in 0..10 {
             let started = Instant::now();
@@ -24,12 +29,25 @@ async fn owner_passes_during(browser: &Browser, url: &str, title: &str) {
                 .await
                 .expect("owner input");
             slowest = slowest.max(started.elapsed());
-            smol::Timer::after(Duration::from_millis(100)).await;
+            smol::Timer::after(every).await;
         }
         slowest
     };
+    smol::future::zip(agent, owner).await
+}
+
+/// The owner's inputs during an agent's goto to `url`, which takes about 2 s: each must pass
+/// within 50 ms, so the agent holds the slot only while its command is written.
+async fn owner_passes_during(browser: &Browser, url: &str, title: &str) {
+    let agent = browser.page().goto(url, TIMEOUT);
     let started = Instant::now();
-    let (info, slowest) = smol::future::zip(agent, owner).await;
+    let (info, slowest) = owner_inputs_during(
+        browser,
+        agent,
+        Duration::from_millis(500),
+        Duration::from_millis(100),
+    )
+    .await;
     let info = info.expect("goto");
     assert!(
         started.elapsed() >= Duration::from_millis(1500),
@@ -56,6 +74,74 @@ fn an_agent_waiting_for_load_holds_no_slot() {
         // An image served after 2 s: the wait for `load`.
         let late_load = server.url("/late-load.html");
         owner_passes_during(&browser, &late_load, "Brumelonde - lent à charger").await;
+        browser.close().await;
+    });
+}
+
+/// An eval whose promise settles after 2 s: Chromium answers it only then, and the owner's
+/// inputs pass meanwhile.
+#[test]
+fn an_agent_waiting_for_an_eval_holds_no_slot() {
+    let profile = Profile::new("queue-eval");
+    let server = Server::start();
+    smol::block_on(async {
+        let browser = start(&profile).await;
+        let page = browser.page();
+        page.goto(&server.url("/index.html"), TIMEOUT)
+            .await
+            .expect("goto");
+        let js = "new Promise(r => setTimeout(() => r(1), 2000))";
+        let agent = page.eval(js, None, TIMEOUT);
+        let started = Instant::now();
+        let (value, slowest) = owner_inputs_during(
+            &browser,
+            agent,
+            Duration::from_millis(300),
+            Duration::from_millis(100),
+        )
+        .await;
+        assert_eq!(value.expect("eval"), "1");
+        assert!(started.elapsed() >= Duration::from_millis(1900));
+        assert!(
+            slowest < Duration::from_millis(50),
+            "the owner waited {slowest:?} behind the eval"
+        );
+        browser.close().await;
+    });
+}
+
+/// An element shot of a 1200 x 780 patterned block, which Chromium takes about 0.5 s to
+/// capture and encode (measured): the owner's inputs pass meanwhile. The block fits the
+/// viewport: a capture beyond it makes Chromium itself hold input back for as long (measured
+/// 450 ms on a raw call, with no slot involved).
+#[test]
+fn an_agent_waiting_for_an_element_shot_holds_no_slot() {
+    let profile = Profile::new("queue-element-shot");
+    let server = Server::start();
+    smol::block_on(async {
+        let browser = start(&profile).await;
+        let page = browser.page();
+        page.goto(&server.url("/heavy.html"), TIMEOUT)
+            .await
+            .expect("goto");
+        let agent = page.element_screenshot("#plan", TIMEOUT);
+        let started = Instant::now();
+        let (shot, slowest) = owner_inputs_during(
+            &browser,
+            agent,
+            Duration::from_millis(50),
+            Duration::from_millis(40),
+        )
+        .await;
+        shot.expect("element shot");
+        assert!(
+            started.elapsed() >= Duration::from_millis(500),
+            "the capture came too early to test anything"
+        );
+        assert!(
+            slowest < Duration::from_millis(50),
+            "the owner waited {slowest:?} behind the element shot"
+        );
         browser.close().await;
     });
 }

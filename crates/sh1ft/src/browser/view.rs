@@ -21,7 +21,7 @@ use gpui::{
 };
 use sh1ft_browser::{Browser, Frame, MouseButton as PageButton, Navigation, OwnerInput};
 
-use super::overlay::Overlay;
+use super::overlay::{BugChip, Overlay};
 use super::{Fit, capped, fit, paint};
 use crate::theme;
 
@@ -42,10 +42,23 @@ const URL_MAX: usize = 2048;
 pub enum BrowserViewEvent {
     /// The owner's navigation from the address field.
     Navigate(Navigation),
-    /// The title, the address or the address field changed: the bar draws them.
+    /// The address field changed: the bar draws it.
     Changed,
+    /// The page's title or address changed: the bar draws them, and the page's bugs may have
+    /// started over.
+    Navigated,
     /// The owner clicked the take control pill: take the page, or give it back.
     ToggleControl,
+    /// The owner clicked a bug chip: its panel opened and waits for its text.
+    OpenBug(BugChip),
+}
+
+/// The text panel over the frame that a bug chip opened.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BugPanel {
+    pub chip: BugChip,
+    /// `None` until the window has read it.
+    pub text: Option<String>,
 }
 
 /// A decoded frame not painted yet, and the browser to acknowledge it to.
@@ -152,12 +165,18 @@ pub struct BrowserView {
     url: String,
     info_at: Option<Instant>,
     info: Option<Task<()>>,
+    /// A read planned for when `INFO_EVERY` has passed since the last one.
+    info_later: Option<Task<()>>,
     /// The address field's text, while the owner types in it.
     editing: Option<String>,
     frames: u64,
     /// What is drawn over the frame, and the keys of the take control action.
     overlay: Overlay,
     control_caps: Option<Vec<String>>,
+    /// While open, the page gets no mouse input and Escape closes it.
+    panel: Option<BugPanel>,
+    /// An Escape closed the panel: its key up never goes to the page either.
+    escape_closed: bool,
 }
 
 impl EventEmitter<BrowserViewEvent> for BrowserView {}
@@ -194,10 +213,13 @@ impl BrowserView {
             url: String::new(),
             info_at: None,
             info: None,
+            info_later: None,
             editing: None,
             frames: 0,
             overlay: Overlay::default(),
             control_caps: None,
+            panel: None,
+            escape_closed: false,
         }
     }
 
@@ -218,6 +240,41 @@ impl BrowserView {
     /// The take control pill was clicked: the window takes the page, or gives it back.
     pub(crate) fn toggle_control(&mut self, cx: &mut Context<Self>) {
         cx.emit(BrowserViewEvent::ToggleControl);
+    }
+
+    /// A bug chip was clicked: its panel opens over the frame, the pane focused for Escape,
+    /// and the window reads its text.
+    pub(crate) fn open_panel(
+        &mut self,
+        chip: BugChip,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        window.focus(&self.focus);
+        self.panel = Some(BugPanel {
+            chip: chip.clone(),
+            text: None,
+        });
+        cx.emit(BrowserViewEvent::OpenBug(chip));
+        cx.notify();
+    }
+
+    /// The text of the panel `chip` opened, unless it closed or another chip's opened since.
+    pub(crate) fn fill_panel(&mut self, chip: &BugChip, text: String, cx: &mut Context<Self>) {
+        if let Some(panel) = self.panel.as_mut().filter(|panel| panel.chip == *chip) {
+            panel.text = Some(text);
+            cx.notify();
+        }
+    }
+
+    /// Closes the bug panel; whether one was open.
+    pub(crate) fn close_panel(&mut self, cx: &mut Context<Self>) -> bool {
+        self.escape_closed = false;
+        let open = self.panel.take().is_some();
+        if open {
+            cx.notify();
+        }
+        open
     }
 
     /// The page's title, empty before it is known.
@@ -276,6 +333,7 @@ impl BrowserView {
         if !visible {
             self.stop_stream(cx);
             self.close_address(cx);
+            self.close_panel(cx);
         }
         self.update_stream(cx);
     }
@@ -347,6 +405,13 @@ impl BrowserView {
                 .await
             };
             let Ok(frames) = started else {
+                // No stream, so the pane's next change (size, visibility, browser) starts one;
+                // nothing starts it from here, so a browser that refuses never loops. Still the
+                // pane's stream: a newer one would have dropped this task.
+                let _ = this.update(cx, |view, _| {
+                    view.stream = None;
+                    view.streamed = None;
+                });
                 return;
             };
             while let Ok(frame) = frames.recv().await {
@@ -369,10 +434,19 @@ impl BrowserView {
                     browser: browser.clone(),
                 };
                 if this.update(cx, |view, cx| view.adopt(decoded, cx)).is_err() {
-                    break;
+                    return;
                 }
             }
+            let _ = this.update(cx, |view, cx| view.stream_ended(cx));
         }));
+    }
+
+    /// The frames ended while the pane still streams (the browser gave up a restart after a
+    /// capture): a new stream starts. A start that fails ends without coming here (it only
+    /// clears the stream), so a browser that refuses never loops.
+    fn stream_ended(&mut self, cx: &mut Context<Self>) {
+        self.stop_stream(cx);
+        self.update_stream(cx);
     }
 
     /// A decoded frame waits for the next paint; an unpainted one it replaces is acknowledged
@@ -380,18 +454,21 @@ impl BrowserView {
     fn adopt(&mut self, decoded: Decoded, cx: &mut Context<Self>) {
         self.frames += 1;
         self.screen.borrow_mut().waiting.put(decoded, Decoded::ack);
-        if self.info_at.is_none_or(|at| at.elapsed() >= INFO_EVERY) {
-            self.refresh_info(cx);
+        match info_wait(self.info_at, Instant::now()) {
+            None => self.refresh_info(cx),
+            Some(wait) => self.refresh_info_after(wait, cx),
         }
         cx.notify();
     }
 
-    /// Reads the page's title and address again, off the UI thread.
+    /// Reads the page's title and address again, off the UI thread; a read still running is
+    /// followed by another, which sees what changed meanwhile.
     fn refresh_info(&mut self, cx: &mut Context<Self>) {
         let Some(browser) = self.browser.clone() else {
             return;
         };
         if self.info.is_some() {
+            self.refresh_info_after(INFO_EVERY, cx);
             return;
         }
         self.info_at = Some(Instant::now());
@@ -408,8 +485,23 @@ impl BrowserView {
                 if view.title != title || view.url != url {
                     view.title = title;
                     view.url = url;
-                    cx.emit(BrowserViewEvent::Changed);
+                    cx.emit(BrowserViewEvent::Navigated);
                 }
+            });
+        }));
+    }
+
+    /// One read after `wait`, the next frames waiting with it: the last frame of a page that
+    /// stops drawing is always read for, so the header never keeps a title read mid-navigation.
+    fn refresh_info_after(&mut self, wait: Duration, cx: &mut Context<Self>) {
+        if self.browser.is_none() || self.info_later.is_some() {
+            return;
+        }
+        self.info_later = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(wait).await;
+            let _ = this.update(cx, |view, cx| {
+                view.info_later = None;
+                view.refresh_info(cx);
             });
         }));
     }
@@ -495,6 +587,10 @@ impl BrowserView {
     }
 
     fn mouse_down(&mut self, e: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        // A click outside the bug panel closes it, and goes no further.
+        if self.close_panel(cx) {
+            return;
+        }
         // A click in the page leaves the address field: the keys go to the page again.
         self.close_address(cx);
         window.focus(&self.focus);
@@ -543,12 +639,19 @@ impl BrowserView {
     }
 
     fn mouse_move(&mut self, e: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if self.panel.is_some() {
+            return;
+        }
         if let Some((x, y)) = self.page_point(e.position) {
             self.send(OwnerInput::MouseMove { x, y }, cx);
         }
     }
 
     fn wheel(&mut self, e: &ScrollWheelEvent, _: &mut Window, cx: &mut Context<Self>) {
+        // The panel's own scroll takes the wheel.
+        if self.panel.is_some() {
+            return;
+        }
         let Some(fit) = self.screen.borrow().fit else {
             return;
         };
@@ -563,6 +666,12 @@ impl BrowserView {
 
     fn key_down(&mut self, e: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         cx.stop_propagation();
+        // Only the key up right after the Escape that closed the panel is swallowed.
+        self.escape_closed = false;
+        if closes_panel(&e.keystroke) && self.close_panel(cx) {
+            self.escape_closed = true;
+            return;
+        }
         if self.editing.is_some() {
             self.address_key(&e.keystroke, cx);
             return;
@@ -580,8 +689,10 @@ impl BrowserView {
     }
 
     fn key_up(&mut self, e: &KeyUpEvent, _: &mut Window, cx: &mut Context<Self>) {
-        // A cut sends its own key up, after its key down.
-        if self.editing.is_some() || is_cut(&e.keystroke) {
+        // A cut sends its own key up, after its key down; the Escape that closed the panel
+        // never went down in the page.
+        let closed = closes_panel(&e.keystroke) && std::mem::take(&mut self.escape_closed);
+        if self.editing.is_some() || is_cut(&e.keystroke) || closed {
             return;
         }
         if let Some(input) = owner_key(&e.keystroke, false) {
@@ -737,8 +848,13 @@ impl Render for BrowserView {
                 cx,
             )
         });
-        let chips = &self.overlay.history_chips;
-        let strip = (!chips.is_empty()).then(|| paint::history_strip(chips, mono, &c));
+        let panel = self
+            .panel
+            .as_ref()
+            .map(|panel| paint::bug_panel(panel, frame, mono.clone(), &c, cx));
+        let o = &self.overlay;
+        let strip = (!o.history_chips.is_empty() || !o.bug_chips.is_empty())
+            .then(|| paint::history_strip(o, mono, &c, cx));
         let screen = self.screen.clone();
         let view = cx.entity().downgrade();
         let empty = screen.borrow().shown.is_none() && screen.borrow().waiting.next.is_none();
@@ -800,10 +916,24 @@ impl Render for BrowserView {
                             .text_size(px(theme::TEXT_BODY))
                             .text_color(c.muted)
                             .child(note)
-                    })),
+                    }))
+                    .children(panel),
             )
             .children(strip)
     }
+}
+
+/// How long a frame waits before the page's title and address are read again: `None` reads
+/// them now, else the rest of `INFO_EVERY` since the last read.
+fn info_wait(last: Option<Instant>, now: Instant) -> Option<Duration> {
+    let since = now.saturating_duration_since(last?);
+    INFO_EVERY.checked_sub(since).filter(|left| !left.is_zero())
+}
+
+/// A bare Escape: it closes the bug panel while one is open.
+fn closes_panel(key: &Keystroke) -> bool {
+    let m = key.modifiers;
+    key.key == "escape" && !(m.platform || m.control || m.alt || m.shift || m.function)
 }
 
 /// `cmd-x` alone: the cut that goes through the system clipboard.
@@ -981,6 +1111,16 @@ mod tests {
 
     fn stroke(text: &str) -> Keystroke {
         Keystroke::parse(text).unwrap()
+    }
+
+    #[test]
+    fn a_frame_soon_after_a_read_reads_again_once_the_time_is_up() {
+        let now = Instant::now();
+        assert_eq!(info_wait(None, now), None, "never read: read now");
+        let read = now - Duration::from_millis(100);
+        assert_eq!(info_wait(Some(read), now), Some(Duration::from_millis(400)));
+        assert_eq!(info_wait(Some(now - INFO_EVERY), now), None);
+        assert_eq!(info_wait(Some(now - Duration::from_secs(3)), now), None);
     }
 
     #[test]

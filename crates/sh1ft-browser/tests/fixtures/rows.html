@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="fr">
+<head><meta charset="utf-8"><title>Brumelonde - Réservations</title></head>
+<body>
+<h1>Réservations de l'Hôtel Brumelonde</h1>
+<table>
+<thead><tr><th>Numéro</th><th>Client</th><th>Chambre</th><th>Arrivée</th><th>Nuits</th><th>Statut</th><th>Fiche</th></tr></thead>
+<tbody id="rows"></tbody>
+</table>
+<script>
+  // 5,000 invented bookings, the same on every load.
+  const first = ["Léonie", "Gaspard", "Maëlys", "Anatole", "Solène", "Ernest", "Odile", "Barnabé"];
+  const last = ["Vaulnaire", "Marnegrise", "Brumelonde", "Ombrecourt", "Fenouillet", "Galmier"];
+  const states = ["Confirmée", "En attente", "Annulée", "Arrivée"];
+  const rows = [];
+  for (let i = 1; i <= 5000; i++) {
+    const day = String(1 + (i % 28)).padStart(2, "0");
+    const month = String(1 + (i % 12)).padStart(2, "0");
+    rows.push(
+      `<tr><td>R-${String(i).padStart(5, "0")}</td>` +
+      `<td>${first[i % first.length]} ${last[i % last.length]}</td>` +
+      `<td>${100 + (i % 240)}</td><td>2027-${month}-${day}</td><td>${1 + (i % 9)}</td>` +
+      `<td>${states[i % states.length]}</td><td><a href="#r${i}">Voir</a></td></tr>`
+    );
+  }
+  document.getElementById("rows").innerHTML = rows.join("");
+</script>
+</body>
+</html>

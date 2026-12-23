@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="fr">
+<head><meta charset="utf-8"><title>Brumelonde - Glisse</title>
+<style>
+  body { margin: 0; font: 16px sans-serif; }
+  button { display: block; width: 120px; height: 40px; border: 0; background: #2a9d8f; color: white; }
+  #glisse { margin: 30px; transform: translateX(-400px); transition: transform 800ms linear; }
+  #glisse.arrive { transform: none; }
+  #espace { height: 1500px; }
+  #haute { width: 300px; height: 1200px; background: linear-gradient(#264653, #e9c46a); }
+  iframe { display: block; border: 6px solid #e76f51; padding: 4px; width: 400px; height: 120px; margin: 20px; }
+</style></head>
+<body>
+<button id="glisse" type="button">Réserver</button>
+<div id="espace"></div>
+<button id="bas" type="button">Confirmer</button>
+<div id="haute"></div>
+<script>
+  // The button starts sliding in once the page has loaded.
+  addEventListener("load", () => requestAnimationFrame(() => {
+    document.getElementById("glisse").classList.add("arrive");
+  }));
+  const cross = new URLSearchParams(location.search).get("cross");
+  if (cross && /^http:\/\/localhost:\d+\/[\w.-]*$/.test(cross)) {
+    const frame = document.createElement("iframe");
+    frame.id = "cross";
+    frame.title = "Autre origine";
+    frame.src = cross;
+    document.body.prepend(frame);
+  }
+</script>
+</body>
+</html>

@@ -1,0 +1,12 @@
+<!doctype html>
+<html lang="fr">
+<head><meta charset="utf-8"><title>Brumelonde - en attente</title></head>
+<body><h1>Hôtel Brumelonde &amp; Spa</h1>
+<script>
+  // A dedicated worker answers the page; its answer becomes the title.
+  const worker = new Worker("worker.js");
+  worker.onmessage = (message) => { document.title = message.data; };
+  worker.postMessage("Brumelonde");
+</script>
+</body>
+</html>

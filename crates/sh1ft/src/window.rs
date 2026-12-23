@@ -1,5 +1,6 @@
 //! The main window: the native tab list on the left, the selected terminal in the center.
 
+mod browser_commands;
 pub(crate) mod browsers;
 mod children;
 mod forge;
@@ -7,6 +8,7 @@ mod launcher;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use futures::StreamExt;
@@ -236,6 +238,9 @@ pub struct WorkspaceWindow {
     banner: Option<diff::mr::Banner>,
     /// Each task's browser, by task key.
     browsers: HashMap<String, browsers::BrowserSlot>,
+    /// Each task's record (console, requests, bug counts, reference counters), by task key:
+    /// made by its first browser start, handed to each of its browsers, gone with the task.
+    records: HashMap<String, Arc<sh1ft_browser::TaskRecord>>,
     /// The browser panes in a tab, by task key, and their events.
     browser_views: HashMap<String, (Entity<BrowserView>, gpui::Subscription)>,
     /// The tasks whose browser pane is shown.
@@ -467,6 +472,7 @@ impl WorkspaceWindow {
             mr_offer: None,
             banner: None,
             browsers: HashMap::new(),
+            records: HashMap::new(),
             browser_views: HashMap::new(),
             browsers_shown: HashSet::new(),
             hovered_chip: None,
@@ -1104,6 +1110,7 @@ impl WorkspaceWindow {
                     None => Err(ApiError {
                         code: ErrorCode::Internal,
                         message: "this terminal has no pane in the window".into(),
+                        detail: None,
                     }),
                 };
                 let _ = reply.send(answer);

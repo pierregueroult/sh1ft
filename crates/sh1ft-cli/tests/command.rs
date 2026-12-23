@@ -169,6 +169,24 @@ fn context(args: &[&str], in_pane: bool) -> Output {
     command.output().unwrap()
 }
 
+/// The step 2 commands and the three target forms, printed by the command alone.
+#[test]
+fn browser_help_lists_step_2() {
+    let out = sh1ft(&["browser", "help"], None);
+    assert_eq!(out.status.code(), Some(0));
+    let text = String::from_utf8_lossy(&out.stdout);
+    for command in ["snapshot", "find", "console", "requests", "request", "eval"] {
+        assert!(
+            text.lines().any(|l| l.trim_start().starts_with(command)),
+            "{command}: {text}"
+        );
+    }
+    for form in ["e5", "getByRole(", "CSS selector"] {
+        assert!(text.contains(form), "{form}: {text}");
+    }
+    assert!(out.stderr.is_empty());
+}
+
 #[test]
 fn context_prints_the_text_in_a_pane() {
     let out = context(&[], true);
@@ -176,6 +194,10 @@ fn context_prints_the_text_in_a_pane() {
     let text = String::from_utf8(out.stdout).unwrap();
     assert!(text.contains("sh1ft diff"), "{text}");
     assert!(text.contains("sh1ft mr open"), "{text}");
+    assert!(
+        text.contains("`snapshot` (elements get refs like e5)"),
+        "{text}"
+    );
     assert!(
         text.chars().count() < 2000,
         "{} characters",

@@ -27,8 +27,14 @@ cargo xtask core
 # Downloads about 157 MB the first time; returns at once when the app and its stamp are there.
 cargo xtask chromium
 
+# Playwright's injected script, LICENSE and NOTICE into crates/sh1ft-browser/vendor/playwright/,
+# from the pin there (docs/integrations/browser.md). Committed: run it only to move the pin.
+# --check rebuilds them into target/playwright-check/ and fails if they differ.
+cargo xtask playwright [--check]
+
 # target/sh1ft.app: release client (Zig 0.15 found through Homebrew) plus the core and Chromium
-# as helper apps, both sh1ft Info.plist checked with plutil. Layout in decision 0003. Not signed.
+# as helper apps, both sh1ft Info.plist checked with plutil, and the licenses Chromium and
+# Playwright's script need. Layout in decision 0003. Not signed.
 cargo xtask bundle
 
 # target/sh1ft.dmg (UDZO) holding sh1ft.app; runs bundle first, then signs the bundle ad hoc,
