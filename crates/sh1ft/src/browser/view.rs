@@ -405,6 +405,13 @@ impl BrowserView {
                 .await
             };
             let Ok(frames) = started else {
+                // No stream, so the pane's next change (size, visibility, browser) starts one;
+                // nothing starts it from here, so a browser that refuses never loops. Still the
+                // pane's stream: a newer one would have dropped this task.
+                let _ = this.update(cx, |view, _| {
+                    view.stream = None;
+                    view.streamed = None;
+                });
                 return;
             };
             while let Ok(frame) = frames.recv().await {
@@ -435,8 +442,8 @@ impl BrowserView {
     }
 
     /// The frames ended while the pane still streams (the browser gave up a restart after a
-    /// capture): a new stream starts. A start that fails ends without coming here, so a
-    /// browser that refuses never loops.
+    /// capture): a new stream starts. A start that fails ends without coming here (it only
+    /// clears the stream), so a browser that refuses never loops.
     fn stream_ended(&mut self, cx: &mut Context<Self>) {
         self.stop_stream(cx);
         self.update_stream(cx);

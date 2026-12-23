@@ -100,7 +100,7 @@ fn console_of(
     if query.clear {
         record.clear_console(log.first + log.entries.len() as u64);
     }
-    answer(dropped, &blocks)
+    answer(dropped, &blocks, "a level (error, warning)")
 }
 
 /// What `requests` prints, oldest first.
@@ -123,7 +123,7 @@ pub fn requests(record: &TaskRecord, query: &RequestsQuery) -> String {
     if query.clear {
         record.clear_requests(last);
     }
-    answer(None, &blocks)
+    answer(None, &blocks, "--filter")
 }
 
 /// What `request <n>` prints, and the response body to write as `response-<n>.<ext>` when it
@@ -225,11 +225,11 @@ fn navigation(url: &str) -> String {
 }
 
 /// The newest blocks that fit in an answer, in order, under `head`, and how many entries did
-/// not fit.
-fn answer(head: Option<String>, blocks: &[(String, bool)]) -> String {
+/// not fit, with the option that narrows the command (`narrow`).
+fn answer(head: Option<String>, blocks: &[(String, bool)], narrow: &str) -> String {
     let length = |text: &str| text.chars().count() + 1;
     let room = ANSWER_LIMIT - head.as_deref().map_or(0, length);
-    let older = |n: usize| format!("{n} older entries: run with --filter or a level");
+    let older = |n: usize| format!("{n} older entries: run with {narrow}");
     let fits = |room: usize| {
         let mut taken = 0;
         blocks
@@ -567,7 +567,30 @@ mod tests {
         assert!(text.contains(" n99 ") && !text.contains(&format!(" n{} ", 99 - kept)));
         assert_eq!(
             text.lines().last(),
-            Some(format!("{} older entries: run with --filter or a level", 100 - kept).as_str())
+            Some(
+                format!(
+                    "{} older entries: run with a level (error, warning)",
+                    100 - kept
+                )
+                .as_str()
+            )
+        );
+    }
+
+    #[test]
+    fn requests_cut_name_their_filter() {
+        let record = record("requests-cut");
+        for i in 0..100 {
+            let id = i.to_string();
+            let url = format!("http://localhost/{}", "é".repeat(1_000));
+            send(&record, &id, &url, "Fetch");
+            answer(&record, &id, 200);
+        }
+        let text = requests(&record, &all_requests());
+        let kept = text.lines().count() - 1;
+        assert_eq!(
+            text.lines().last(),
+            Some(format!("{} older entries: run with --filter", 100 - kept).as_str())
         );
     }
 

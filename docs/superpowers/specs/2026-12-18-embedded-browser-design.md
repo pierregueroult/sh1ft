@@ -1036,7 +1036,8 @@ characters.
   500 requests of 4 KB of URL and 16 KB of headers each, about 13 MB; 52 MB for 4 browsers.
   Bodies stay in Chromium's buffer.
 - An answer prints at most 40,000 characters of snapshot, `console` or `requests` (the newest
-  entries that fit, then `N older entries: run with --filter or a level`), and 20,000 of a body
+  entries that fit, then `N older entries: run with` a level for `console`, `--filter` for
+  `requests`), and 20,000 of a body
   or an `eval` value.
 
 ### Parity cases for step 2

@@ -216,6 +216,7 @@ impl Page {
         params: Value,
     ) -> Result<Value, BrowserError> {
         let sent = {
+            // Never held while Chromium answers (spec, the queue): the slot ends before the await.
             let _slot = self.queue.agent().await?;
             self.cdp.call(session, method, params)
         };
@@ -419,7 +420,9 @@ impl Page {
         let restore = before(deadline, self.restore_viewport(), || {
             "the viewport's restore".to_owned()
         });
-        // Not restored: the next capture or resize tries again.
+        // A restore that fails or does not answer in time is not tried again here (the capture
+        // still counts as settled): the next scaled capture's own restore or a resize sends the
+        // viewport again.
         let _ = self.guarded(restore).await;
         self.renew_screencast(deadline).await;
     }

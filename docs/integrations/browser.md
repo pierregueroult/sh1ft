@@ -428,7 +428,8 @@ it, all within the command's timeout (`--timeout`, 10 s by default): a read past
 "Console" and "Requests"). The text is the page's, raw: whoever prints it escapes it.
 
 - `console` and `requests` answers hold 40,000 characters at most: the newest entries that fit,
-  then `N older entries: run with --filter or a level`. An empty log prints nothing.
+  then `N older entries: run with a level (error, warning)` for `console`, `N older entries: run
+  with --filter` for `requests`. An empty log prints nothing.
 - `--clear` empties the whole log as it was read, the entries the level or the filter hid
   included; one that arrives during the command stays, and so does a request still in flight.
   Navigation marks and request numbers stay.

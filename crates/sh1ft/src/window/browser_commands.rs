@@ -492,7 +492,8 @@ fn writable_parent(path: &Path) -> Result<(), ApiError> {
     }
 }
 
-/// Writes `bytes` to `path`, replacing a file there; a symlink is refused, never followed.
+/// Writes `bytes` to `path`, created private (0600) or replacing a file there; a symlink is
+/// refused, never followed.
 pub(super) fn write_file(path: &Path, bytes: &[u8]) -> Result<PathBuf, ApiError> {
     fleet::write_no_follow(path, bytes).map_err(|error| match error.kind() {
         std::io::ErrorKind::InvalidInput => ApiError {
@@ -866,6 +867,23 @@ mod tests {
         std::fs::write(&plain, "old").unwrap();
         assert_eq!(write_file(&plain, b"png").unwrap(), plain);
         assert_eq!(std::fs::read(&plain).unwrap(), b"png");
+    }
+
+    /// A `--filename` file is created private, as the task's own files, whatever the umask; a
+    /// file already there keeps the mode its owner gave it.
+    #[test]
+    fn a_new_filename_is_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        let dir = tempfile::tempdir().unwrap();
+        let shot = dir.path().join("shot.png");
+        write_file(&shot, b"png").unwrap();
+        assert_eq!(mode(&shot), 0o600);
+        let shared = dir.path().join("shared.png");
+        std::fs::write(&shared, "old").unwrap();
+        std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o644)).unwrap();
+        write_file(&shared, b"png").unwrap();
+        assert_eq!(mode(&shared), 0o644);
     }
 
     fn page_event(method: &str, params: serde_json::Value) -> sh1ft_browser::Event {

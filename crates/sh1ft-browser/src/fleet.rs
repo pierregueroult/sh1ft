@@ -39,10 +39,11 @@ pub fn is_task_key(task: &str) -> bool {
     task.len() == KEY_LEN && task.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-/// Writes `bytes` to the file `path`, created or replaced, never through a symlink: a `path`
-/// that is one fails as `InvalidInput`, its target left as it was.
+/// Writes `bytes` to the file `path`, created with mode 0600 (as the task's files) or replaced
+/// keeping its mode, never through a symlink: a `path` that is one fails as `InvalidInput`, its
+/// target left as it was.
 pub fn write_no_follow(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    open_no_follow(path, None)?.write_all(bytes)
+    open_no_follow(path, Some(0o600))?.write_all(bytes)
 }
 
 /// `write_no_follow`, the file left with mode 0600 whether new or not.
