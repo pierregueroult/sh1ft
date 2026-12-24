@@ -151,9 +151,14 @@ impl Browser {
 
     /// Whether the Chromium process has ended, killed or closed. A caller that finds it ended
     /// starts the task's browser again on the kept profile and says "restarted". It never reaps
-    /// the process: only `close` does, so the pid stays ours until then.
+    /// the process: only `close` does (smol reaps a child only while its status is awaited), so
+    /// the pid stays ours while the child's lock holds it. From the moment `close` takes it,
+    /// this says only what that close saw: false until it has reaped Chromium.
     pub fn exited(&self) -> bool {
-        self.reaped.load(Ordering::Acquire) || group::has_exited(self.pid)
+        let child = lock(&self.child);
+        exited_now(child.is_some(), self.reaped.load(Ordering::Acquire), || {
+            group::has_exited(self.pid)
+        })
     }
 
     /// Whether `close` reaped Chromium and saw no helper of its left: nothing of it can still
@@ -194,6 +199,14 @@ impl Browser {
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Whether Chromium has ended: `probe`d by its pid while `held` (the child still in the
+/// browser, so not reaped and its pid still ours), else what `close` saw when it reaped it.
+/// Once `close` has taken the child, it may reap it at any moment, and the pid may then name
+/// another process, even a child of ours.
+fn exited_now(held: bool, reaped: bool, probe: impl FnOnce() -> bool) -> bool {
+    if held { probe() } else { reaped }
 }
 
 /// Attaches to every page as it appears, opens ours and closes the blank one Chromium starts
@@ -462,6 +475,25 @@ mod tests {
             .permissions()
             .mode()
             & 0o777
+    }
+
+    /// Once `close` has taken the child, it may reap it at any moment, and its pid may then
+    /// name another process: only the reap's own answer counts, the pid is never probed.
+    #[test]
+    fn a_taken_child_is_never_probed_by_its_pid() {
+        let probed = std::cell::Cell::new(false);
+        let probe = || {
+            probed.set(true);
+            true
+        };
+        assert!(!exited_now(false, false, probe), "not reaped yet");
+        assert!(
+            !probed.get(),
+            "the pid was probed after the child was taken"
+        );
+        assert!(exited_now(false, true, || unreachable!("probed")));
+        assert!(exited_now(true, false, || true), "a held child is probed");
+        assert!(!exited_now(true, false, || false));
     }
 
     /// Without a Chromium to run, `start` fails after the profile is prepared.

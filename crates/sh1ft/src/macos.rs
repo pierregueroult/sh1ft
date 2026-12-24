@@ -193,3 +193,79 @@ fn center() -> Option<Retained<AnyObject>> {
     // SAFETY: the documented class method, in a bundled app.
     unsafe { msg_send![class, currentNotificationCenter] }
 }
+
+/// Whether a window of the app can be seen (`NSApplicationOcclusionStateVisible`): false while
+/// the app is hidden, its windows minimized, covered or on another Space.
+pub fn app_visible() -> bool {
+    let Some(class) = AnyClass::get(c"NSApplication") else {
+        return true;
+    };
+    // NSApplicationOcclusionStateVisible.
+    const VISIBLE: usize = 1 << 1;
+    // SAFETY: AppKit's documented selectors, called on the main thread like every UI call here.
+    unsafe {
+        let app: *mut AnyObject = msg_send![class, sharedApplication];
+        if app.is_null() {
+            return true;
+        }
+        let state: usize = msg_send![app, occlusionState];
+        state & VISIBLE != 0
+    }
+}
+
+/// Calls back with [`app_visible`] on each change of the app's occlusion state, until dropped.
+pub struct OcclusionWatch {
+    token: Retained<AnyObject>,
+}
+
+impl OcclusionWatch {
+    pub fn new(on_change: impl Fn(bool) + 'static) -> Option<OcclusionWatch> {
+        let class = AnyClass::get(c"NSNotificationCenter")?;
+        let name = NSString::from_str("NSApplicationDidChangeOcclusionStateNotification");
+        let block = RcBlock::new(move |_note: *mut AnyObject| on_change(app_visible()));
+        // SAFETY: the documented selectors; a nil queue runs the block on the posting thread,
+        // the main one, and the center keeps a copy of the block until the observer goes.
+        unsafe {
+            let center: *mut AnyObject = msg_send![class, defaultCenter];
+            if center.is_null() {
+                return None;
+            }
+            let token: Option<Retained<AnyObject>> = msg_send![
+                center,
+                addObserverForName: &*name,
+                object: std::ptr::null::<AnyObject>(),
+                queue: std::ptr::null::<AnyObject>(),
+                usingBlock: &*block
+            ];
+            token.map(|token| OcclusionWatch { token })
+        }
+    }
+}
+
+impl Drop for OcclusionWatch {
+    fn drop(&mut self) {
+        let Some(class) = AnyClass::get(c"NSNotificationCenter") else {
+            return;
+        };
+        // SAFETY: the documented selectors; the token is the one the center returned.
+        unsafe {
+            let center: *mut AnyObject = msg_send![class, defaultCenter];
+            if !center.is_null() {
+                let _: () = msg_send![center, removeObserver: &*self.token];
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::OcclusionWatch;
+
+    /// The observer registers (the block and the selectors match AppKit's) and goes on drop.
+    #[test]
+    fn an_occlusion_watch_registers_and_goes() {
+        let watch = OcclusionWatch::new(|_| {});
+        assert!(watch.is_some(), "the center returned an observer");
+        drop(watch);
+    }
+}

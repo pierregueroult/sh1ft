@@ -3,6 +3,7 @@
 //! one. Every text the page chose leaves here escaped ([`text::clean`]), printed or written.
 
 use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -530,7 +531,8 @@ fn files_folder(files: Option<&Path>) -> Result<&Path, ApiError> {
 }
 
 /// Writes `png` as `screenshot-<n>[-full].png` in `files`, `n` the first number no screenshot
-/// of the task has: an existing file is never replaced.
+/// of the task has, private (0600) as the task's other files: an existing file is never
+/// replaced.
 fn write_new_screenshot(
     files: Option<&Path>,
     full_page: bool,
@@ -547,6 +549,7 @@ fn write_new_screenshot(
             match std::fs::File::options()
                 .write(true)
                 .create_new(true)
+                .mode(0o600)
                 .open(&path)
             {
                 Ok(mut out) => {
@@ -884,6 +887,22 @@ mod tests {
         std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o644)).unwrap();
         write_file(&shared, b"png").unwrap();
         assert_eq!(mode(&shared), 0o644);
+    }
+
+    /// A numbered screenshot in the task's files is private (0600) whatever the umask, as the
+    /// task's other files are, and never replaces a file there.
+    #[test]
+    fn a_numbered_screenshot_is_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        let dir = tempfile::tempdir().unwrap();
+        let files = dir.path().join("files");
+        let first = write_new_screenshot(Some(&files), false, b"png").unwrap();
+        let full = write_new_screenshot(Some(&files), true, b"png").unwrap();
+        assert_eq!(first, files.join("screenshot-1.png"));
+        assert_eq!(full, files.join("screenshot-2-full.png"));
+        assert_eq!(mode(&first), 0o600);
+        assert_eq!(mode(&full), 0o600);
     }
 
     fn page_event(method: &str, params: serde_json::Value) -> sh1ft_browser::Event {

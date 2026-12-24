@@ -362,3 +362,52 @@ fn a_failed_restart_ends_the_frames() {
         browser.close().await;
     });
 }
+
+/// A capture drawn at another size (a full page, a thumbnail's clip) is streamed by Chromium as
+/// a frame of its own (measured: a 341x800 frame of the whole 1280x3000 page, then the page
+/// again 120 to 200 ms later). The pane keeps its last frame meanwhile: no frame of another
+/// size than the page's viewport reaches it.
+#[test]
+fn a_capture_at_another_size_never_reaches_the_pane() {
+    let profile = Profile::new("screencast-capture-hidden");
+    let server = Server::start();
+    smol::block_on(async {
+        let browser = start(&profile).await;
+        let page = browser.page();
+        page.goto(&server.url("/tall.html"), TIMEOUT)
+            .await
+            .expect("goto");
+        let frames = page
+            .start_screencast(PANE.0, PANE.1)
+            .await
+            .expect("screencast");
+        collect(&frames, Duration::from_millis(500), |frame| {
+            page.ack(frame.id)
+        })
+        .await;
+        for round in 1..=3 {
+            let collecting = collect(&frames, Duration::from_millis(1000), |frame| {
+                page.ack(frame.id)
+            });
+            let captures = async {
+                page.screenshot(true).await.expect("full page");
+                page.thumbnail(240).await.expect("thumbnail");
+            };
+            let (seen, ()) = smol::future::zip(collecting, captures).await;
+            assert!(
+                !seen.is_empty(),
+                "round {round}: the restart sends the page again"
+            );
+            for frame in &seen {
+                let size = (frame.page_width, frame.page_height, jpeg_size(&frame.jpeg));
+                assert_eq!(
+                    size,
+                    (1280., 800., PANE),
+                    "round {round}: a frame of another size reached the pane"
+                );
+            }
+        }
+        page.stop_screencast().await;
+        browser.close().await;
+    });
+}

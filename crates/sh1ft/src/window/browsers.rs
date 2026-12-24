@@ -412,7 +412,7 @@ impl WorkspaceWindow {
     }
 
     /// The browsers whose Chromium still runs, for the cap and the idle stop; one whose pane
-    /// is shown is on screen.
+    /// is shown is on screen (never while the app cannot be seen: no pane is shown then).
     fn browser_uses(&self) -> Vec<Use> {
         self.browsers
             .iter()
@@ -1080,6 +1080,29 @@ impl WorkspaceWindow {
         finished.shared()
     }
 
+    /// Whether the app can be seen at all; read from macOS as it changes.
+    pub fn set_app_seen(&mut self, seen: bool, cx: &mut Context<Self>) {
+        if self.app_seen == seen {
+            return;
+        }
+        self.app_seen = seen;
+        // A hidden window is not drawn: its panes are told here, not at the next render.
+        self.update_browser_visibility(cx);
+        cx.notify();
+    }
+
+    /// Whether `task`'s live browser counts as on screen, for the cap and the idle stop.
+    pub fn browser_on_screen(&self, task: &str) -> bool {
+        self.browser_uses()
+            .iter()
+            .any(|u| u.task == task && u.on_screen)
+    }
+
+    /// When `task`'s browser was last used, for the idle stop.
+    pub fn browser_last_used(&self, task: &str) -> Option<Instant> {
+        self.browsers.get(task).map(|slot| slot.last_used)
+    }
+
     /// The pane of `task`'s browser, if its leaf is in a tab.
     pub fn browser_view(&self, task: &str) -> Option<&Entity<BrowserView>> {
         self.browser_views.get(task).map(|(view, _)| view)
@@ -1259,11 +1282,13 @@ impl WorkspaceWindow {
     }
 
     /// Only the panes of the selected task's tree stream, and of it only the filled one while
-    /// one fills it. A window in the background still shows its panes.
+    /// one fills it. A window in the background still shows its panes; an app that cannot be
+    /// seen (hidden, minimized, covered) shows none.
     pub(super) fn update_browser_visibility(&mut self, cx: &mut Context<Self>) {
         let shown: HashSet<String> = self
             .workspace
             .selected_tab()
+            .filter(|_| self.app_seen)
             .map(|tab| {
                 let leaves = if tab.zoomed {
                     vec![tab.focused.as_str()]
@@ -1281,6 +1306,14 @@ impl WorkspaceWindow {
             let visible = shown.contains(task);
             if view.read(cx).visible() != visible {
                 view.update(cx, |view, cx| view.set_visible(visible, cx));
+            }
+        }
+        // The idle clock of a browser that leaves the screen starts now: one watched for an
+        // hour without input is not stopped the minute the app is hidden.
+        let now = Instant::now();
+        for task in self.browsers_shown.difference(&shown) {
+            if let Some(slot) = self.browsers.get_mut(task) {
+                slot.last_used = slot.last_used.max(now);
             }
         }
         self.browsers_shown = shown;

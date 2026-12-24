@@ -115,6 +115,11 @@ struct Pipe {
     _reserved: [OwnedFd; 2],
 }
 
+/// macOS has no `pipe2`, so the two ends are made close-on-exec by `fcntl` after `pipe` returns.
+/// In between, a spawn on another thread of the app (git, glab) inherits them: `SPAWNING` only
+/// serializes our own launches. Such a child would hold Chromium's pipe open, and a Chromium
+/// that died would not read as gone until that child exits too. The window is a few system
+/// calls long; accepted on macOS. The Linux port takes `pipe2(O_CLOEXEC)`, which has none.
 fn pipe() -> std::io::Result<Pipe> {
     let mut fds = [0; 2];
     // SAFETY: `fds` has room for the two descriptors `pipe` writes.

@@ -13,6 +13,14 @@ and the fleet of browsers: `crates/sh1ft/src/browser/` and `window/browsers.rs`.
 - sh1ft speaks the Chrome DevTools Protocol itself, on `smol`, in the client process.
 - **A pipe, never a port.** Chromium reads commands on fd 3 and writes on fd 4. Each message is
   one JSON text ended by a NUL byte. When sh1ft ends, the pipe closes and Chromium exits.
+- The pipe's ends are close-on-exec, set by `fcntl` after `pipe`: macOS has no `pipe2`. In
+  between, a process the app spawns on another thread (git, glab) can inherit them and hold
+  Chromium's pipe open, so a Chromium that died reads as gone only once that child exits too. A
+  few system calls wide, accepted on macOS; the Linux port takes `pipe2(O_CLOEXEC)`
+  (`launch.rs`, `pipe`).
+- Whether a browser has exited is asked of its pid only while sh1ft still holds the child: once
+  taken (by the close that waits for it), the answer is whether it was reaped, never the pid,
+  which the system may have given to another process (`Browser::exited`).
 - Launch flags (`launch.rs`): `--headless`, `--remote-debugging-pipe`, `--use-mock-keychain`,
   `--no-first-run`, `--no-default-browser-check`, `--force-device-scale-factor=2`,
   `--user-data-dir=<profile>`, then `about:blank`. Never passed: `--remote-debugging-port`,
@@ -107,7 +115,16 @@ it with the whole folder. A write that fails never stops the command: the record
 - **One browser per task**, shared by its panes, started by the first command.
 - **At most 4 browsers.** Starting a fifth stops the one idle the longest.
 - **Idle stop**: a browser off screen with no command and no owner input for 15 minutes is
-  stopped, checked every minute. Its profile stays.
+  stopped, checked every minute. Its profile stays. Off screen: its pane is not shown, or no
+  window of the app can be seen (hidden, minimized, covered, on another Space: macOS's
+  `NSApplicationDidChangeOcclusionStateNotification`, `window::watch_app_seen`). A window that
+  is only in the background still shows its panes. The app's occlusion is the whole app's: the
+  settings window in sight keeps the browsers on screen.
+- **Never frozen**: a page off screen is not put in `Page.setWebLifecycleState` `frozen`. Frozen,
+  it runs no timer, so an agent command that waits on one hangs; set `active` again it stays
+  `hidden` and runs no animation frame (Chromium 159, `tests/lifecycle_probe.rs`). An evaluation,
+  a screenshot, a snapshot and a `goto` still answered on a frozen page (probe, 2026-12-23). The
+  CPU it saves was within the noise of a loaded machine, on a page that already streams nothing.
 - **Restart**: after a crash or a stop, the next command starts Chromium again on the kept
   profile. The answer says so once (`Browser restarted (cookies kept, tabs lost)`).
 - **Closing the task ends its browser and deletes its whole folder** (profile, files, counters),
@@ -386,7 +403,9 @@ never in sh1ft's world. It acts on the page: refused while the owner has control
 
 `Page::element_screenshot(target, timeout)` (`element_shot.rs`) is Playwright's
 `screenshotElement` (`screenshotter.ts`, `dom.ts`): the element's box, at the page's scale, as
-PNG. Reading only: allowed while the owner has control.
+PNG. Reading only: allowed while the owner has control. It still scrolls the element into view
+(`DOM.scrollIntoViewIfNeeded`), so `screenshot <target>` can move the page under the owner's
+eyes while the owner has control (allowed: the page's content is left as it was).
 
 - **Each try**: the element (`target::element`), whether each owner iframe up the chain is
   visible (`DOM.getFrameOwner` in the parent's session, its `visible` state), a scroll into
@@ -500,8 +519,10 @@ keeps the logs, the bug counts and the request numbers; a normal end empties the
   (measured 2026-12-23), and the pane kept the thumbnail, stretched to a blank smudge. After a
   thumbnail, an element shot or a full-page screenshot, `Page::renew_screencast` stops and
   starts a running screencast at its size, the same consumer reading on: a start always sends
-  its first frame. The capture's frame can still show for the few tens of milliseconds before
-  it. The restart takes 2 s at most (`RENEW_TIMEOUT`, after the capture's own deadline); a stop
+  its first frame. Until the restart, the relay drops the frames of a capture at another size
+  (an element or full-page shot; `Relay::hold`), so the pane keeps its last frame: before, a
+  full-page shot's frame (the 1280x3000 page drawn 341x800) showed for 120 to 200 ms. The
+  thumbnail's frame is not held: it is at the pane's size. The restart takes 2 s at most (`RENEW_TIMEOUT`, after the capture's own deadline); a stop
   or start that fails or does not answer ends the pane's frames, and the pane starts a stream
   of its own (`browser/view.rs`, `stream_ended`) rather than freeze on the capture's frame.
 - Chromium draws a capture's clip and scale (the thumbnail's, an element's) through a device
@@ -526,10 +547,8 @@ keeps the logs, the bug counts and the request numbers; a normal end empties the
   restore's flag is cleared only once the restore and the restart have run. A `resize` waits
   for the turn within its own 10 s, so one sent behind a slow element or full-page capture can
   now time out (an agent command: it says so, and the agent sends it again).
-- Each restart is a new screencast with no frame in flight: in a hidden, minimized or occluded
-  window, which acknowledges nothing, it lets Chromium send up to 3 more full-size frames, each
-  encoded by Chromium and decoded by sh1ft. So at most 3 per agent command (its thumbnail),
-  then the stream stalls again.
+- Each restart is a new screencast with no frame in flight. A pane that no longer shows (an app
+  that cannot be seen included) stops its screencast, so no restart runs for it.
 - The pane reads the page's title and address again on a frame, at most every 500 ms. A frame
   inside those 500 ms plans one read when they are up (`browser/view.rs`, `info_wait`), so the
   last frame of a navigation always gets the new title, and a read asked while one runs follows
@@ -538,7 +557,10 @@ keeps the logs, the bug counts and the request numbers; a normal end empties the
   so an ack counts frames, it does not name one.
 - A hidden or minimized window stops painting (GPUI stops its display link), so no ack goes out
   and the stream stalls by itself. Chromium still renders the page: about 50% of one core on an
-  animated page with sh1ft hidden (measured once, 2026-12-21).
+  animated page with sh1ft hidden (measured once, 2026-12-21). An app that cannot be seen now
+  stops the screencast of its panes (`set_app_seen`). Measured 2026-12-23 on the animated page,
+  Chromium's process tree, a loaded machine (load 4 to 9), 3 runs of 5 s: screencast running
+  39 to 40% of one core, whether acknowledged or stalled; no screencast 13 to 14%.
 - Measured once (2026-12-21), over 5 minutes with one visible pane at 60 fps: sh1ft 260.5 to 261.2 MB, no leak;
   CPU about 27% (sh1ft) and 45% (Chromium tree) of one core.
 
@@ -612,7 +634,9 @@ keeps the logs, the bug counts and the request numbers; a normal end empties the
 [target]`, `console [level] [--all] [--clear]`, `requests [--filter TEXT] [--static] [--all]
 [--clear]`, `request <n>`, `resize <width> <height>`, `close`. Every one takes `--intent`,
 `--timeout` and `--json`. The intent is shown to the owner over the page. A `goto` retries a refused connection
-for 30 s, so a dev server still starting is waited for.
+for 30 s, so a dev server still starting is waited for. Its retries, the load and the final
+read of the page share one deadline: its timeout plus those 30 s (`Page::navigate`), within the
+call's budget (`BrowserCommand::budget`).
 
 How the window runs them (`crates/sh1ft/src/window/browser_commands.rs`, `rules`):
 

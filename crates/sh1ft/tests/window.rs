@@ -2993,6 +2993,31 @@ fn a_task_not_shown_stops_the_screencast(cx: &mut TestAppContext) {
     wait_until_ended(cx, &profile_of(&iso, &task));
 }
 
+/// An app that cannot be seen (hidden, minimized, covered) shows no browser pane: the
+/// screencast stops and the browser counts as off screen, for the idle stop.
+#[gpui::test]
+fn a_hidden_app_stops_the_screencast(cx: &mut TestAppContext) {
+    let (iso, window, cx) = open_with_browsers(cx);
+    let (task, _, _requests) = task_with_an_open_browser(cx, &window);
+    wait_for_frames(cx, &window, &task, 3);
+    assert!(window.read_with(cx, |w, _| w.browser_on_screen(&task)));
+    // The idle clock starts when the pane leaves the screen, not at the last command.
+    let hidden_at = Instant::now();
+    window.update(cx, |w, cx| w.set_app_seen(false, cx));
+    let since = window.read_with(cx, |w, _| w.browser_last_used(&task));
+    assert!(since.is_some_and(|t| t >= hidden_at), "idle since the hide");
+    assert_no_frame_for_a_second(cx, &window, &task);
+    assert!(
+        !window.read_with(cx, |w, _| w.browser_on_screen(&task)),
+        "a hidden app shows no browser"
+    );
+    window.update(cx, |w, cx| w.set_app_seen(true, cx));
+    wait_for_frames(cx, &window, &task, 3);
+    assert!(window.read_with(cx, |w, _| w.browser_on_screen(&task)));
+    cx.dispatch_action(CloseTab);
+    wait_until_ended(cx, &profile_of(&iso, &task));
+}
+
 #[gpui::test]
 fn closing_the_pane_keeps_the_browser_on_the_shelf(cx: &mut TestAppContext) {
     let (iso, window, cx) = open_with_browsers(cx);
