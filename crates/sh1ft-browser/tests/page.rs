@@ -100,6 +100,35 @@ fn goto_gives_up_after_its_timeout() {
     });
 }
 
+/// A `goto` ends by its budget, its timeout plus the 30 s of retry (what the window gives it),
+/// however its time went: here a server that starts listening near the end of the retry,
+/// answers 2 s late, then never lets `load` fire. Each step getting a fresh timeout took about
+/// 2 s more.
+#[test]
+fn goto_ends_by_its_budget() {
+    const RETRY: Duration = Duration::from_secs(30);
+    let profile = Profile::new("budget");
+    smol::block_on(async {
+        let browser = start(&profile).await;
+        let timeout = Duration::from_secs(4);
+        let server = Server::start_after(Duration::from_millis(29_400));
+        let url = server.url("/late/slow-load.html");
+        let started = Instant::now();
+        let result = browser.page().goto(&url, timeout).await;
+        let elapsed = started.elapsed();
+        match result {
+            Err(BrowserError::Timeout(what)) => assert!(what.contains(&url), "{what}"),
+            other => panic!("{other:?}"),
+        }
+        let budget = RETRY + timeout;
+        assert!(
+            elapsed < budget + Duration::from_millis(500),
+            "{elapsed:?} for a budget of {budget:?}"
+        );
+        browser.close().await;
+    });
+}
+
 #[test]
 fn a_page_without_load_times_out_and_the_browser_still_works() {
     let profile = Profile::new("slow");

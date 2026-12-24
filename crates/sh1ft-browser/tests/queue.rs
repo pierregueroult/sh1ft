@@ -146,6 +146,96 @@ fn an_agent_waiting_for_an_element_shot_holds_no_slot() {
     });
 }
 
+/// A resize sent while the page's main thread is busy for 2 s: Chromium answers the override
+/// only then, and the owner's slot is free meanwhile. The slot is taken from the queue itself:
+/// an input would wait on the busy page whoever held the slot.
+#[test]
+fn an_agent_waiting_for_a_resize_holds_no_slot() {
+    let profile = Profile::new("queue-resize");
+    let server = Server::start();
+    smol::block_on(async {
+        let browser = start(&profile).await;
+        let page = browser.page();
+        page.goto(&server.url("/index.html"), TIMEOUT)
+            .await
+            .expect("goto");
+        let busy =
+            "setTimeout(() => { const t = Date.now(); while (Date.now() - t < 2000) {} }, 100)";
+        page.eval(busy, None, TIMEOUT).await.expect("eval");
+        smol::Timer::after(Duration::from_millis(300)).await;
+        let started = Instant::now();
+        let agent = page.resize(1000, 700);
+        let owner = async {
+            smol::Timer::after(Duration::from_millis(300)).await;
+            let asked = Instant::now();
+            let slot = browser.queue().owner().await.expect("owner slot");
+            let waited = asked.elapsed();
+            drop(slot);
+            waited
+        };
+        let (resized, waited) = smol::future::zip(agent, owner).await;
+        resized.expect("resize");
+        assert!(
+            started.elapsed() >= Duration::from_millis(1000),
+            "the resize came too early to test anything: {:?}",
+            started.elapsed()
+        );
+        assert!(
+            waited < Duration::from_millis(50),
+            "the owner waited {waited:?} behind the resize"
+        );
+        browser.close().await;
+    });
+}
+
+/// A full snapshot of 5,000 rows, which Chromium takes about 0.5 s to compute (each of its
+/// calls goes through `Page::queued`): the owner's slot is free all along. Taken from the queue
+/// itself, as for the resize: an input would wait on the busy page whoever held the slot.
+#[test]
+fn an_agent_waiting_for_a_snapshot_holds_no_slot() {
+    let profile = Profile::new("queue-snapshot");
+    let server = Server::start();
+    smol::block_on(async {
+        let browser = start(&profile).await;
+        let page = browser.page();
+        page.goto(&server.url("/rows.html"), TIMEOUT)
+            .await
+            .expect("goto");
+        let started = Instant::now();
+        let agent = page.snapshot(None, None, TIMEOUT);
+        let owner = async {
+            let mut slowest = Duration::ZERO;
+            let mut asked = 0;
+            smol::Timer::after(Duration::from_millis(20)).await;
+            while started.elapsed() < Duration::from_millis(400) {
+                let at = Instant::now();
+                let slot = browser.queue().owner().await.expect("owner slot");
+                slowest = slowest.max(at.elapsed());
+                drop(slot);
+                asked += 1;
+                smol::Timer::after(Duration::from_millis(10)).await;
+            }
+            (slowest, asked)
+        };
+        let (yaml, (slowest, asked)) = smol::future::zip(agent, owner).await;
+        assert!(
+            yaml.expect("snapshot").contains("row"),
+            "a snapshot of the rows"
+        );
+        assert!(
+            started.elapsed() >= Duration::from_millis(400),
+            "the snapshot came too early to test anything: {:?}",
+            started.elapsed()
+        );
+        assert!(asked >= 10, "the owner asked only {asked} times");
+        assert!(
+            slowest < Duration::from_millis(50),
+            "the owner waited {slowest:?} behind the snapshot"
+        );
+        browser.close().await;
+    });
+}
+
 #[test]
 fn two_agents_from_one_task_both_finish() {
     let profile = Profile::new("queue-two");

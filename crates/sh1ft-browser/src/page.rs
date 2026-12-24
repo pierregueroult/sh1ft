@@ -113,7 +113,7 @@ pub struct Page {
     viewport_turn: smol::lock::Mutex<()>,
     /// Held through a capture and what follows it, and through a resize, so no capture,
     /// override or restore lands inside another capture. Taken first: then the agent slot (only
-    /// to send, or a resize's), then `viewport_turn` or `screencast_turn`.
+    /// to send), then `viewport_turn` or `screencast_turn`.
     capture_turn: smol::lock::Mutex<()>,
     /// Set while a capture drawn at another size or scale has not been followed by
     /// `after_capture` (it was cut short): the next capture or `settle` runs it.
@@ -212,6 +212,11 @@ impl Page {
     /// A CDP call of a command that reads the page, sent in the queue's agent slot held only
     /// while it is sent: the owner's input keeps its place, the reply is awaited outside the
     /// slot. The owner's control is not checked: reading the page is always allowed.
+    ///
+    /// The slot is not reentrant: no caller holds it around a call that comes here (an
+    /// injection, `inject::instance`, sends its script through this), or it would wait on
+    /// itself until the command's deadline. `an_agent_waiting_for_a_snapshot_holds_no_slot`
+    /// (`tests/queue.rs`) checks the owner's slot stays free during a slow snapshot.
     pub(crate) async fn queued(
         &self,
         session: Option<&str>,
@@ -362,8 +367,14 @@ impl Page {
         let resize = async {
             // Its override never lands inside a capture.
             let _turn = self.capture_turn(deadline, "the resize").await?;
-            let _slot = self.agent_slot().await?;
-            self.apply_viewport(viewport).await
+            let slot = self.agent_slot().await?;
+            let _viewport = self.viewport_turn.lock().await;
+            let sent = self.viewport_call(viewport);
+            // The slot is held only while the override is sent, never while Chromium applies it.
+            drop(slot);
+            sent.await?;
+            *self.lock_viewport() = viewport;
+            Ok(())
         };
         self.guarded(before(deadline, resize, || "the resize".to_owned()))
             .await
@@ -428,6 +439,15 @@ impl Page {
         // viewport again.
         let _ = self.guarded(restore).await;
         self.renew_screencast(deadline).await;
+        // Already let through before the restart, unless the restart was skipped or failed.
+        self.hold_frames(false);
+    }
+
+    /// Holds the running screencast's frames back from the pane, or lets them through again.
+    fn hold_frames(&self, held: bool) {
+        if let Some(relay) = lock(&self.screencast).as_ref() {
+            relay.hold(held);
+        }
     }
 
     /// `Page.captureScreenshot` with `params` in the capture turn, answered by `deadline` (then
@@ -472,6 +492,11 @@ impl Page {
     ) -> Result<Value, BrowserError> {
         // Set before the send: a capture cut short meanwhile leaves it for the next one.
         self.unsettled.store(scaled, Ordering::Release);
+        if scaled {
+            // Chromium streams the capture's own render as a frame: the pane keeps its last one
+            // until the screencast starts again (`renew_screencast`).
+            self.hold_frames(true);
+        }
         let (shot, events) = {
             let _slot = self.queue.agent().await?;
             let events = self.subscribers.subscribe();
@@ -555,6 +580,8 @@ impl Page {
         let restart = async {
             self.call("Page.stopScreencast", json!({})).await?;
             self.cdp.clear_frames();
+            // The capture's frames are gone: the start's first frame is the page's.
+            self.hold_frames(false);
             let start = screencast::start_params(width, height);
             self.call("Page.startScreencast", start).await
         };
@@ -693,6 +720,14 @@ impl Page {
     }
 
     async fn send_viewport(&self, viewport: Viewport) -> Result<(), BrowserError> {
+        self.viewport_call(viewport).await.map(drop)
+    }
+
+    /// `Emulation.setDeviceMetricsOverride` for `viewport`, queued for the writer when called.
+    fn viewport_call(
+        &self,
+        viewport: Viewport,
+    ) -> impl Future<Output = Result<Value, BrowserError>> + Send + use<> {
         self.call(
             "Emulation.setDeviceMetricsOverride",
             json!({
@@ -702,8 +737,6 @@ impl Page {
                 "mobile": false,
             }),
         )
-        .await
-        .map(drop)
     }
 
     fn lock_viewport(&self) -> MutexGuard<'_, Viewport> {
@@ -818,20 +851,27 @@ impl Page {
         before(Instant::now() + CALL_TIMEOUT, work, || what.to_owned()).await
     }
 
+    /// The whole navigation ends by one deadline, its budget (`timeout` plus `RETRY_REFUSED`,
+    /// what the window gives a `goto`): each attempt and the wait for `load` get `timeout` at
+    /// most, and never past it.
     async fn navigate(
         &self,
         url: &str,
         timeout: Duration,
         actor: Actor,
     ) -> Result<PageInfo, BrowserError> {
+        let started = Instant::now();
+        let budget = timeout + RETRY_REFUSED;
+        let deadline = started + budget;
+        let step_end = || (Instant::now() + timeout).min(deadline);
         let retry_for = timeout.max(RETRY_REFUSED);
-        let retry_until = Instant::now() + retry_for;
+        let retry_until = started + retry_for;
         let mut previous = None;
         let (events, loader, replaced) = loop {
             // A fresh subscription per attempt: the error pages of refused attempts stay out.
             let events = self.subscribers.subscribe();
             let (reply, replaced) = before(
-                Instant::now() + timeout,
+                step_end(),
                 self.send_navigation(url, previous.as_ref(), actor, || {
                     self.call("Page.navigate", json!({"url": url}))
                 }),
@@ -874,12 +914,16 @@ impl Page {
         let settle = async {
             // No loader: a navigation inside the document, which fires no `load`.
             if let Some(loader) = loader {
-                self.wait_load(&events, &loader, Instant::now() + timeout, || {
+                self.wait_load(&events, &loader, step_end(), || {
                     format!("{url}: load did not fire within {timeout:?}")
                 })
                 .await?;
             }
-            self.current(Some(&replaced), actor).await
+            let current = self.current(Some(&replaced), actor);
+            before(deadline, current, || {
+                format!("{url}: no answer within {budget:?}")
+            })
+            .await
         };
         // Polled first: once replaced, this navigation never answers with the later one's page.
         smol::future::or(self.until_replaced(&replaced), settle).await
@@ -963,7 +1007,11 @@ impl Page {
             if let Some(loader) = loader {
                 self.wait_load(&events, &loader, deadline, late).await?;
             }
-            self.current(Some(&replaced), actor).await
+            let current = self.current(Some(&replaced), actor);
+            before(deadline, current, || {
+                format!("{what}: no answer within {timeout:?}")
+            })
+            .await
         };
         smol::future::or(self.until_replaced(&replaced), settle).await
     }

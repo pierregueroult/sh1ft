@@ -768,7 +768,9 @@ fn references_survive_a_close_and_open(cx: &mut TestAppContext) {
     let line = "sh1ft browser eval \"setTimeout(() => console.error('Brumelonde'), 300)\"";
     let (code, _, err) = run_in_pane(&h, cx, &window, &address, "later", line);
     assert_eq!(code, 0, "{err}");
-    std::thread::sleep(Duration::from_millis(1000));
+    // Wide margin over the 300 ms timer: a loaded machine or a page Chromium counts as hidden
+    // (timers aligned to 1 s) logs it late.
+    std::thread::sleep(Duration::from_millis(2500));
     let (code, out, err) = run_in_pane(&h, cx, &window, &address, "close", "sh1ft browser close");
     assert_eq!(code, 0, "{err}");
     assert_eq!(

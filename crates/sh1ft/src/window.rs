@@ -245,6 +245,12 @@ pub struct WorkspaceWindow {
     browser_views: HashMap<String, (Entity<BrowserView>, gpui::Subscription)>,
     /// The tasks whose browser pane is shown.
     browsers_shown: HashSet<String>,
+    /// Whether any of the app's windows can be seen: hidden, minimized or covered, the app
+    /// shows no browser pane.
+    app_seen: bool,
+    /// Tells `app_seen` of its changes, while the window lives.
+    #[cfg(target_os = "macos")]
+    _app_seen_watch: Option<crate::macos::OcclusionWatch>,
     /// The browser chip under the mouse: `cmd-w` closes its browser.
     hovered_chip: Option<String>,
     /// This window, for the work that ends outside of its updates.
@@ -428,6 +434,8 @@ impl WorkspaceWindow {
         let center = center_of(window, width);
         let run = settings.core.as_ref().map(|core| run_dir(&core.paths));
         let browser_work = browsers::BrowserWork::at_launch(&workspace, run, cx);
+        #[cfg(target_os = "macos")]
+        let app_seen_watch = watch_app_seen(cx);
         WorkspaceWindow {
             client,
             workspace,
@@ -475,6 +483,9 @@ impl WorkspaceWindow {
             records: HashMap::new(),
             browser_views: HashMap::new(),
             browsers_shown: HashSet::new(),
+            app_seen: true,
+            #[cfg(target_os = "macos")]
+            _app_seen_watch: app_seen_watch,
             hovered_chip: None,
             handle: window.window_handle(),
             browser_work,
@@ -2536,6 +2547,25 @@ impl Focusable for WorkspaceWindow {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.focus.clone()
     }
+}
+
+/// Tells the window when the app can be seen or not, on macOS's occlusion changes; the watch
+/// ends with the window, and the task with it.
+#[cfg(target_os = "macos")]
+fn watch_app_seen(cx: &mut Context<WorkspaceWindow>) -> Option<crate::macos::OcclusionWatch> {
+    let (changes, received) = smol::channel::unbounded();
+    let watch = crate::macos::OcclusionWatch::new(move |seen| {
+        let _ = changes.try_send(seen);
+    })?;
+    cx.spawn(async move |this, cx| {
+        while let Ok(seen) = received.recv().await {
+            if this.update(cx, |w, cx| w.set_app_seen(seen, cx)).is_err() {
+                break;
+            }
+        }
+    })
+    .detach();
+    Some(watch)
 }
 
 impl Render for WorkspaceWindow {

@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 use smol::Task;
 use smol::channel::{Receiver, Sender};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// The gate's settings: JPEG at quality 75, every repaint.
 const QUALITY: u32 = 75;
@@ -81,12 +82,14 @@ pub(crate) fn relay(
     let (out, frames) = smol::channel::bounded(1);
     // One receiver for the relay's task and its handle: the consumer's is the only other.
     let slot = Arc::new(frames.clone());
-    let task = smol::spawn(run(cdp, session, source, out, slot.clone()));
+    let held = Arc::new(AtomicBool::new(false));
+    let task = smol::spawn(run(cdp, session, source, out, slot.clone(), held.clone()));
     (
         Relay {
             _task: task,
             slot,
             size,
+            held,
         },
         frames,
     )
@@ -99,12 +102,20 @@ pub(crate) struct Relay {
     slot: Arc<Receiver<Frame>>,
     /// The `maxWidth` and `maxHeight` its screencast was started at.
     size: (u32, u32),
+    /// While set, frames are acknowledged at once and never reach the consumer.
+    held: Arc<AtomicBool>,
 }
 
 impl Relay {
     /// The size its screencast runs at, while a consumer still reads the frames.
     pub(crate) fn read_at(&self) -> Option<(u32, u32)> {
         (self.slot.receiver_count() > 1).then_some(self.size)
+    }
+
+    /// Holds the frames back, each acknowledged at once so Chromium goes on, or lets them
+    /// through again: the consumer keeps its last frame meanwhile.
+    pub(crate) fn hold(&self, held: bool) {
+        self.held.store(held, Ordering::Release);
     }
 }
 
@@ -122,6 +133,7 @@ async fn run(
     source: Receiver<Event>,
     out: Sender<Frame>,
     slot: Arc<Receiver<Frame>>,
+    held: Arc<AtomicBool>,
 ) {
     while let Ok(event) = source.recv().await {
         let Some(frame) = Frame::from_event(&event) else {
@@ -134,7 +146,7 @@ async fn run(
             cdp.fire(Some(&session), "Page.stopScreencast", json!({}));
             return;
         }
-        if frame.jpeg.is_empty() {
+        if frame.jpeg.is_empty() || held.load(Ordering::Acquire) {
             ack(&cdp, &session, frame.id);
             continue;
         }
